@@ -16,11 +16,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::entity_ids::entity_of_raw_id;
+use nw_messages::faction_state::FACTION_TYPE_INDEX;
 use nw_messages::fishing::StateTransition;
 use nw_messages::game_mode::{DEATH_RECAP_FOR_ALL_TYPE_INDEX, character_text};
 use nw_messages::game_mode_participant::GameModeParticipantState;
 use nw_messages::game_mode_state::{GAME_MODE_TYPE_INDEX, GameModeState, Keyed, ParticipantRef};
 use nw_messages::gde::LOOT_BAG_ASSET;
+use nw_messages::land_claim::{LAND_CLAIM_MANAGER_TYPE_INDEX, LandClaimManagerState};
+use nw_messages::social::group_finder::GroupFinderGroupDataState;
 use nw_messages::social::states::GroupsState;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -53,8 +56,12 @@ pub enum ViewError {
 enum CombatEvent {
     /// 2071: a hit the entity made.
     Dealt { attacker: Option<u64> },
-    /// 3601: a hit the entity took.
-    Taken { target: Option<u64> },
+    /// 3601: a hit the entity took from `attacker`, of `damage` health in all its parts.
+    Taken {
+        target: Option<u64>,
+        attacker: Option<u64>,
+        damage: f32,
+    },
     /// 4299: the entity died.
     Died { player: Option<u64> },
 }
@@ -137,6 +144,8 @@ fn decode(received: &Received, holder: IdHolder, cards: Cards) -> Result<Read, V
             type_index,
             event: CombatEvent::Taken {
                 target: entity_of_facet(hit.head_b),
+                attacker: entity_of_facet(hit.u64_c),
+                damage: hit.items.iter().map(|item| item.amount).sum(),
             },
         },
         ServerMessage::DeathRecap(death) => Read::Combat {
@@ -329,6 +338,9 @@ pub struct CombatView {
     mobs: BTreeMap<u64, Option<WorldPosition>>,
     hits_dealt: u64,
     hits_taken: u64,
+    /// The hits this bot took from each attacker (by entity number): how many, and the damage
+    /// of all of them.
+    hits_from: BTreeMap<u64, (u64, f32)>,
     deaths: u64,
     /// The bot's own newest vitals said it is dead: no health left, or the dead block.
     own_dead: bool,
@@ -496,9 +508,20 @@ impl CombatView {
                 }
             }
             Read::Combat { event, .. } => {
+                if let CombatEvent::Taken {
+                    target: Some(target),
+                    attacker: Some(attacker),
+                    damage,
+                } = event
+                    && self.own.is_own(target)
+                {
+                    let (hits, taken) = self.hits_from.entry(attacker).or_default();
+                    *hits += 1;
+                    *taken += damage;
+                }
                 let (counter, number) = match event {
                     CombatEvent::Dealt { attacker } => (&mut self.hits_dealt, attacker),
-                    CombatEvent::Taken { target } => (&mut self.hits_taken, target),
+                    CombatEvent::Taken { target, .. } => (&mut self.hits_taken, target),
                     CombatEvent::Died { player } => (&mut self.deaths, player),
                 };
                 if number.is_some_and(|number| self.own.is_own(number)) {
@@ -584,6 +607,11 @@ impl CombatView {
     /// 3601 messages for hits this bot took.
     pub const fn hits_taken(&self) -> u64 {
         self.hits_taken
+    }
+
+    /// The hits (3601) this bot took from entity `attacker`: how many, and their damage.
+    pub fn hits_from(&self, attacker: u64) -> (u64, f32) {
+        self.hits_from.get(&attacker).copied().unwrap_or_default()
     }
 
     /// 4299 messages for this bot's deaths.
@@ -783,6 +811,15 @@ pub struct WorldView {
     /// The invite in the own generic invite state (3408): its id and activity; `None` when the
     /// state names none.
     generic_invite: Option<([u8; RAW_ID_LEN], u32)>,
+    /// The newest Group Finder listing state (1091) the server sent: the listing the own player
+    /// leads or is a member of (the server sends each change as the whole state).
+    group_finder: Option<GroupFinderGroupDataState>,
+    /// The own free-for-all flag (`ffaFlag` of the own faction state, 3152), once a state
+    /// named it.
+    ffa_flag: Option<bool>,
+    /// The faction control point list of the claims (`replicatedFactionControlPointData` of
+    /// the land claim manager state, 3086): one byte per two entries.
+    control_points: Vec<u8>,
 }
 
 /// One change of a game mode's script state ([`GameModeView::states`]): the state and the
@@ -899,6 +936,11 @@ pub struct Matchmaking {
     pub active: Vec<u32>,
     /// `lastTeamIndex`: the team of the player's match.
     pub team: Option<u8>,
+    /// `queuingForGameModes`: the game modes the player queues for, the CRC-32 of each
+    /// lowercase `GameModeId`.
+    pub queuing: Vec<u32>,
+    /// `matchmakingServiceActivity`: the activity of the queue (7 for a random expedition).
+    pub activity: Option<u8>,
 }
 
 impl Matchmaking {
@@ -916,7 +958,73 @@ impl Matchmaking {
         if let Some(team) = state.last_team {
             self.team = Some(team);
         }
+        if let Some(queuing) = &state.queuing {
+            self.queuing = queuing.elements.iter().map(|entry| entry.mode).collect();
+        }
+        if let Some(activity) = state.service.activity {
+            self.activity = Some(activity);
+        }
     }
+}
+
+/// The slot bits of the faction state (3152): the owner's slot 1 and the public slot 2.
+const FACTION_OWNER_SLOT: u8 = 0x02;
+const FACTION_PUBLIC_SLOT: u8 = 0x04;
+/// The child bits of a children byte, and its bit that says another byte follows.
+const CHILD_BITS: u8 = 0x7f;
+const MORE_CHILDREN: u8 = 0x80;
+/// The byte sizes of the children of the faction state's owner slot (`pvpFlagPending`,
+/// `notifyPending`, `pvpFlagPendingEndTime`, `lastFactionChangeTimepoint`,
+/// `factionChangeCount`, `ffaPendingEndTime`, `ffaAntiGroupingIsCursing`) and of its public slot
+/// (`faction`, `pvpFlag`, `hasSanctuary`, `ffaFlag`), as `nw_messages::faction_state` writes
+/// them.
+const FACTION_OWNER_SIZES: [usize; 7] = [1, 1, 8, 8, 2, 8, 1];
+const FACTION_PUBLIC_SIZES: [usize; 4] = [1, 1, 1, 1];
+/// The public child `ffaFlag`.
+const FFA_FLAG_CHILD: usize = 3;
+
+/// The `ffaFlag` that a faction state body (3152) names; `None` when it names none.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] for a body that ends early or names a child this reader does not
+/// know.
+pub fn ffa_flag_of(body: &[u8]) -> Result<Option<bool>, MessageError> {
+    let mut reader = nw_messages::wire::Reader::new(body);
+    let slots = reader.u8()?;
+    let mut flag = None;
+    for (slot, sizes) in [
+        (FACTION_OWNER_SLOT, &FACTION_OWNER_SIZES[..]),
+        (FACTION_PUBLIC_SLOT, &FACTION_PUBLIC_SIZES[..]),
+    ] {
+        if slots & slot == 0 {
+            continue;
+        }
+        let children = reader.u8()?;
+        if children & MORE_CHILDREN != 0 {
+            return Err(MessageError::UnknownBits {
+                field: "faction state",
+                bits: children,
+            });
+        }
+        let bits = children & CHILD_BITS;
+        for (child, size) in sizes.iter().enumerate() {
+            if bits & (1 << child) == 0 {
+                continue;
+            }
+            let value = reader.bytes(*size)?;
+            if slot == FACTION_PUBLIC_SLOT && child == FFA_FLAG_CHILD {
+                flag = value.first().map(|byte| *byte != 0);
+            }
+        }
+        if bits >> sizes.len() != 0 {
+            return Err(MessageError::UnknownBits {
+                field: "faction state",
+                bits,
+            });
+        }
+    }
+    Ok(flag)
 }
 
 /// Two views are equal when they saw the same; their id holders differ.
@@ -971,10 +1079,13 @@ impl WorldView {
                         self.read_own_groups(update);
                         self.read_own_matchmaking(update);
                         self.read_own_invite(update);
+                        self.read_own_faction(update);
                     }
                     if let Some(entity) = entity {
                         self.read_game_mode(entity, update);
                     }
+                    self.read_group_finder(update);
+                    self.read_land_claims(update);
                 }
             }
             Read::Entry { type_index, .. }
@@ -1014,6 +1125,75 @@ impl WorldView {
                 }
             }
         }
+    }
+
+    /// Keeps the Group Finder listing state (1091) in `update`.
+    fn read_group_finder(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            if let MemberState::GroupFinderData(state) = &member.state {
+                self.group_finder = Some(state.as_ref().clone());
+            }
+        }
+    }
+
+    /// Keeps the own free-for-all flag from the own faction state (3152) in `update`; a state
+    /// that does not read is left out.
+    fn read_own_faction(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            if let MemberState::Recorded {
+                class: FACTION_TYPE_INDEX,
+                body,
+            } = &member.state
+                && let Ok(Some(flag)) = ffa_flag_of(body)
+            {
+                self.ffa_flag = Some(flag);
+            }
+        }
+    }
+
+    /// The own free-for-all flag, once the own faction state named it.
+    pub const fn ffa_flag(&self) -> Option<bool> {
+        self.ffa_flag
+    }
+
+    /// Keeps the faction control point list of the land claim manager state (3086) in
+    /// `update`: a whole list, or its changed bytes.
+    fn read_land_claims(&mut self, update: &SlotUpdate) {
+        for member in &update.members {
+            if let MemberState::Recorded {
+                class: LAND_CLAIM_MANAGER_TYPE_INDEX,
+                body,
+            } = &member.state
+                && let Ok(state) = LandClaimManagerState::decode(body)
+            {
+                match state.faction_control_point_data {
+                    Some(ReplicatedList::Full(list)) => self.control_points = list.elements,
+                    Some(ReplicatedList::Changes(changes)) => {
+                        for change in changes {
+                            let index = usize::try_from(change.index).unwrap_or(usize::MAX);
+                            let len = self.control_points.len();
+                            match self.control_points.get_mut(index) {
+                                Some(byte) => *byte = change.value,
+                                None if index == len => self.control_points.push(change.value),
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// The faction control point list of the claims, one byte per two entries (empty before
+    /// the first land claim manager state).
+    pub fn control_points(&self) -> &[u8] {
+        &self.control_points
+    }
+
+    /// The newest Group Finder listing state (1091) the server sent.
+    pub const fn group_finder(&self) -> Option<&GroupFinderGroupDataState> {
+        self.group_finder.as_ref()
     }
 
     /// Keeps the invite of the own generic invite state (3408) in `update`.
@@ -1199,6 +1379,47 @@ mod tests {
     use nw_reflect::{Envelope, TypeId};
 
     use super::*;
+
+    /// The faction state reader reads back what the sim writes: the `ffaFlag` of the public
+    /// slot after every owner child, and none when the public slot leaves it out.
+    #[test]
+    fn the_ffa_flag_reads_from_the_faction_state_the_sim_writes() {
+        use nw_messages::faction_state::FactionStateChange;
+        const PENDING_END_NS: u64 = 1_787_299_672_100_000_000;
+        const CHANGES: u16 = 3;
+        const FACTION: u8 = 2;
+        let flagged = FactionStateChange {
+            pvp_flag_pending: Some(false),
+            notify_pending: Some(true),
+            pvp_flag_pending_end_ns: Some(PENDING_END_NS),
+            last_faction_change_ns: Some(PENDING_END_NS),
+            faction_change_count: Some(CHANGES),
+            ffa_pending_end_ns: Some(0),
+            ffa_anti_grouping_cursing: Some(false),
+            faction: Some(FACTION),
+            pvp_flag: Some(true),
+            has_sanctuary: Some(false),
+            ffa_flag: Some(true),
+        };
+        let body = flagged.body().expect("the state writes");
+        assert_eq!(ffa_flag_of(&body).expect("it reads"), Some(true));
+        let off = FactionStateChange {
+            ffa_flag: Some(false),
+            ..FactionStateChange::default()
+        };
+        assert_eq!(
+            ffa_flag_of(&off.body().expect("the state writes")).expect("it reads"),
+            Some(false)
+        );
+        let countdown = FactionStateChange {
+            ffa_pending_end_ns: Some(PENDING_END_NS),
+            ..FactionStateChange::default()
+        };
+        assert_eq!(
+            ffa_flag_of(&countdown.body().expect("the state writes")).expect("it reads"),
+            None
+        );
+    }
 
     const OWN: u64 = 1;
     const OTHER: u64 = 2;

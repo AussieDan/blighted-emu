@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
+use crate::fill::parse_bool;
 use crate::progression::LEVEL_TABLE;
 
 /// The attributes, by their id: the client enum `CharacterAttributeType` (`FUN_142797540`:
@@ -34,8 +35,9 @@ pub const DEXTERITY: u32 = 3;
 pub const INTELLIGENCE: u32 = 4;
 /// The `IsAbility` cell of a progression point that is an ability-tree point.
 const IS_ABILITY: &str = "1";
-/// The `Category` of a territory standing bonus pool (`ProgressionPoolData`).
-const TERRITORY_CATEGORY: &str = "Territory";
+/// The `Category` of a territory standing bonus pool (`ProgressionPoolData`) and the
+/// `PoolCategory` of a territory standing bonus (`ProgressionPointData`).
+pub const TERRITORY_CATEGORY: &str = "Territory";
 /// The ability tables (CRC-32 of the lowercase `AbilityData` table id) in the client's order: the
 /// order of the tables in retail's ability state (type 185, general-other-01, the own card at
 /// 501 ms). The client names a table by its position in this order in its slot changes (2701)
@@ -149,13 +151,43 @@ pub struct TerritoryPool {
     pub initial: u32,
 }
 
-/// One territory standing bonus (`ProgressionPointData` of a territory pool).
+impl TerritoryPool {
+    /// The points the pool holds at standing rank `rank` (zero-based): its `InitialPoints` and
+    /// one per rank, at most its `PointCap`. Observed (retail `MSQ10-lv40` at 1,789,576,112 s):
+    /// territory 2 at rank 8, a pool without `InitialPoints`, held 8 unspent points and took 8
+    /// paid bonuses down to 0.
+    pub fn points_at(&self, rank: u16) -> u32 {
+        self.initial.saturating_add(u32::from(rank)).min(self.cap)
+    }
+}
+
+/// One territory standing bonus (`ProgressionPointData` of `PoolCategory` `Territory`: every
+/// `TB_` row; no row names a `PointPoolId`, so each is a bonus of every territory pool).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerritoryBonus {
-    /// The CRC-32 of the lowercase `PointPoolId`.
-    pub pool: u32,
     /// `MaxLevel`.
     pub max_level: u16,
+    /// Whether taking it uses a point of the pool: `DoNotSpendPoint` is off. Observed (retail
+    /// `MSQ10-lv40` at 1,789,576,112 s): `TB_PurchaseHouse` (`DoNotSpendPoint` `TRUE`) left the
+    /// pool's unspent count as it was, each paid bonus after it lowered the count by one.
+    pub spends_point: bool,
+    /// `RequiredCategoricalProgressionLevel`: the standing rank it needs (0 for none).
+    pub required_rank: u16,
+}
+
+/// One `ProgressionPointData` row, as [`CharacterPoints::with_territory_pools`] takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerritoryBonusRow<'a> {
+    /// `ProgressionPointId`.
+    pub id: &'a str,
+    /// `PoolCategory`.
+    pub category: Option<&'a str>,
+    /// `MaxLevel`.
+    pub max_level: i64,
+    /// `DoNotSpendPoint`.
+    pub do_not_spend_point: Option<&'a str>,
+    /// `RequiredCategoricalProgressionLevel`.
+    pub required_rank: Option<i64>,
 }
 
 /// The rules of a character's points.
@@ -284,25 +316,25 @@ impl CharacterPoints {
                 .progression_point_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                .filter_map(|row| {
-                    Some((
-                        row.progression_point_id.as_str(),
-                        row.point_pool_id.as_deref()?,
-                        row.max_level,
-                    ))
+                .map(|row| TerritoryBonusRow {
+                    id: &row.progression_point_id,
+                    category: row.pool_category.as_deref(),
+                    max_level: row.max_level,
+                    do_not_spend_point: row.do_not_spend_point.as_deref(),
+                    required_rank: row.required_categorical_progression_level,
                 }),
         )
     }
 
     /// These rules with the territory standing bonus `pools` (`ProgressionPoolId`, `PointCap`,
-    /// `InitialPoints`) and the bonuses of them among `points` (`ProgressionPointId`,
-    /// `PointPoolId`, `MaxLevel`); a pool id without the territory prefix, or an
-    /// `InitialPoints` cell that is no number, is skipped or 0.
+    /// `InitialPoints`) and the territory bonuses among `points` (the rows of `PoolCategory`
+    /// `Territory`); a pool id without the territory prefix, or an `InitialPoints` cell that is
+    /// no number, is skipped or 0.
     #[must_use]
     pub fn with_territory_pools<'a>(
         mut self,
         pools: impl IntoIterator<Item = (&'a str, i64, Option<&'a str>)>,
-        points: impl IntoIterator<Item = (&'a str, &'a str, i64)>,
+        points: impl IntoIterator<Item = TerritoryBonusRow<'a>>,
     ) -> Self {
         for (id, cap, initial) in pools {
             let Some(territory) = id.strip_prefix(TERRITORY_POOL_PREFIX) else {
@@ -319,17 +351,18 @@ impl CharacterPoints {
                 },
             );
         }
-        for (id, pool, max_level) in points {
-            let pool = lowercase_crc32(pool);
-            if self.territory_pools.contains_key(&pool) {
-                self.territory_bonuses.insert(
-                    lowercase_crc32(id),
-                    TerritoryBonus {
-                        pool,
-                        max_level: small(max_level),
-                    },
-                );
-            }
+        for row in points
+            .into_iter()
+            .filter(|row| row.category == Some(TERRITORY_CATEGORY))
+        {
+            self.territory_bonuses.insert(
+                lowercase_crc32(row.id),
+                TerritoryBonus {
+                    max_level: small(row.max_level),
+                    spends_point: !row.do_not_spend_point.and_then(parse_bool).unwrap_or(false),
+                    required_rank: row.required_rank.map_or(0, small),
+                },
+            );
         }
         self
     }
@@ -676,27 +709,63 @@ pub(crate) mod tests {
         assert!(rules.ability_tables().is_empty());
     }
 
+    /// The retail rows (content bundle 25810808) of `TB_GainStanding` and `TB_PurchaseHouse`:
+    /// no `PointPoolId`, `PoolCategory` `Territory`.
+    const GAIN_STANDING: TerritoryBonusRow<'static> = TerritoryBonusRow {
+        id: "TB_GainStanding",
+        category: Some(TERRITORY_CATEGORY),
+        max_level: 102,
+        do_not_spend_point: None,
+        required_rank: None,
+    };
+    const PURCHASE_HOUSE: TerritoryBonusRow<'static> = TerritoryBonusRow {
+        id: "TB_PurchaseHouse",
+        category: Some(TERRITORY_CATEGORY),
+        max_level: 1,
+        do_not_spend_point: Some("TRUE"),
+        required_rank: Some(1),
+    };
+
     #[test]
-    fn territory_bonuses_belong_to_their_territory_pool() {
+    fn territory_bonuses_are_the_territory_rows() {
         const POOL: &str = "TerritoryRankBonus_2";
-        const BONUS: &str = "TB_GainStanding_2";
+        let weapon_upgrade = TerritoryBonusRow {
+            id: UPGRADE,
+            category: None,
+            max_level: 1,
+            do_not_spend_point: None,
+            required_rank: None,
+        };
         let rules = CharacterPoints::default().with_territory_pools(
-            [(POOL, 30, Some("1")), (TABLE, 18, None)],
-            [(BONUS, POOL, 14), (UPGRADE, TABLE, 1)],
+            [(POOL, 300, None), (TABLE, 18, None)],
+            [GAIN_STANDING, PURCHASE_HOUSE, weapon_upgrade],
         );
+        let pool = rules
+            .territory_pool(lowercase_crc32(POOL))
+            .expect("the pool");
         assert_eq!(
-            rules.territory_pool(lowercase_crc32(POOL)),
-            Some(&TerritoryPool {
+            pool,
+            &TerritoryPool {
                 territory: "2".to_owned(),
-                cap: 30,
-                initial: 1,
+                cap: 300,
+                initial: 0,
+            }
+        );
+        assert_eq!(pool.points_at(8), 8, "retail: rank 8, 8 points");
+        assert_eq!(
+            rules.territory_bonus(lowercase_crc32(GAIN_STANDING.id)),
+            Some(&TerritoryBonus {
+                max_level: 102,
+                spends_point: true,
+                required_rank: 0,
             })
         );
         assert_eq!(
-            rules.territory_bonus(lowercase_crc32(BONUS)),
+            rules.territory_bonus(lowercase_crc32(PURCHASE_HOUSE.id)),
             Some(&TerritoryBonus {
-                pool: lowercase_crc32(POOL),
-                max_level: 14,
+                max_level: 1,
+                spends_point: false,
+                required_rank: 1,
             })
         );
         assert_eq!(
@@ -705,5 +774,17 @@ pub(crate) mod tests {
             "a weapon pool"
         );
         assert_eq!(rules.territory_bonus(lowercase_crc32(UPGRADE)), None);
+    }
+
+    #[test]
+    fn a_pool_holds_its_initial_points_and_one_per_rank_up_to_its_cap() {
+        let pool = TerritoryPool {
+            territory: "2".to_owned(),
+            cap: 10,
+            initial: 1,
+        };
+        assert_eq!(pool.points_at(0), 1);
+        assert_eq!(pool.points_at(4), 5);
+        assert_eq!(pool.points_at(u16::MAX), 10, "at most the cap");
     }
 }

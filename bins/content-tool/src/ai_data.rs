@@ -1733,12 +1733,17 @@ pub fn build_ai_data(
             reference.tree = decoder.tree_by_path(&path).map(|(index, _)| index);
         }
     }
-    fill_missing_trees(&mut decoder, &mut archetypes, &grids, &builder.actions).map_err(
-        |source| AiDataError::Decode {
-            path: "stand-in".to_owned(),
-            source,
-        },
-    )?;
+    fill_missing_trees(
+        &mut decoder,
+        &mut archetypes,
+        &grids,
+        &builder.actions,
+        &damage_table_rows,
+    )
+    .map_err(|source| AiDataError::Decode {
+        path: "stand-in".to_owned(),
+        source,
+    })?;
     let trees = decoder.finish();
     for archetype in &mut archetypes {
         for reference in &archetype.trees {
@@ -2593,7 +2598,7 @@ mod tests {
         const HALF_RIGHT_FRAMES: i32 = 66;
         const TURN_SPEED: f64 = 2.0;
         const QUARTER_RAD: f32 = 1.575;
-        const HALF_RAD: f32 = 3.150_000_1;
+        const HALF_RAD: f32 = 3.15;
         const COMB: &str = r#"<CombinedBlendSpace>
  <Dimensions><Param name="DesiredFacing" ChooseBlendSpace="1" locked="1"/></Dimensions>
  <AdditionalExtraction><Param name="MoveSpeed"/></AdditionalExtraction>

@@ -50,6 +50,15 @@ impl GatewayTracker {
         });
     }
 
+    /// The sim itself did not run for `held`: it could read no heartbeat in that time, so no
+    /// gateway counts as silent for it. Live 2026-11-27 22:38:02Z: the tick stood for 2 s, the
+    /// sim then called its gateway silent and dropped all 38 players.
+    pub fn sim_was_held(&mut self, held: Duration) {
+        for seen in self.gateways.values_mut() {
+            seen.last_seen += held;
+        }
+    }
+
     /// The gateways silent for longer than the limit at `now`, in id order; they are forgotten.
     pub fn silent(&mut self, now: Instant) -> Vec<BusId> {
         let silent: Vec<BusId> = self
@@ -91,6 +100,23 @@ mod tests {
         assert!(!gateways.beat(&beat("gw-1", STARTED_AT_MS), start));
         assert!(!gateways.beat(&beat("gw-1", STARTED_AT_MS), start + INTERVAL));
         assert!(gateways.beat(&beat("gw-1", STARTED_AT_MS + 1), start + INTERVAL));
+    }
+
+    #[test]
+    fn a_gateway_is_not_silent_for_the_time_the_sim_itself_was_held() {
+        const HELD: Duration = Duration::from_secs(5);
+        let start = Instant::now();
+        let silence = heartbeat_silence(INTERVAL, MISSES);
+        let mut gateways = GatewayTracker::new(INTERVAL, MISSES);
+        gateways.beat(&beat("gw-1", STARTED_AT_MS), start);
+        // The sim stood for 5 s and read no heartbeat: longer than the limit of 3 s.
+        gateways.sim_was_held(HELD);
+        assert!(gateways.silent(start + HELD + INTERVAL).is_empty());
+        assert_eq!(
+            gateways.silent(start + HELD + silence + INTERVAL),
+            vec![id("gw-1")],
+            "a gateway that still does not beat after it is silent"
+        );
     }
 
     #[test]

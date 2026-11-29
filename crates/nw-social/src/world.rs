@@ -24,7 +24,8 @@ use crate::player_raids::{RAID_LEADER_AFK_MOVE_M, RaidVote, stored_player_raids}
 use crate::privacy::PrivacyByAccount;
 use crate::profanity::ProfanityFilter;
 use crate::raids::{Raid, RaidInvite};
-use crate::throttle::ChatThrottle;
+use crate::reports::RecentChat;
+use crate::throttle::Throttle;
 use crate::views::{GroupVitals, SentViews, vitals_of};
 use crate::voice::VoiceService;
 
@@ -83,8 +84,12 @@ pub(crate) struct Person {
     pub(crate) company: Option<(Uuid, u8)>,
     /// Its group.
     pub(crate) group: Option<Uuid>,
-    /// Its recent chat lines.
-    pub(crate) throttle: ChatThrottle,
+    /// The times of its recent chat lines ([`crate::throttle::CHAT_LIMIT`]).
+    pub(crate) throttle: Throttle,
+    /// Its last chat lines, for the proof of a report of it.
+    pub(crate) chat: RecentChat,
+    /// The times of its recent player reports ([`crate::throttle::REPORT_LIMIT`]).
+    pub(crate) reports: Throttle,
     /// What its group shows of its health.
     pub(crate) vitals: GroupVitals,
     /// The role it chose for its groups (5390, [`crate::groups`]); kept for the service's run.
@@ -116,7 +121,9 @@ impl Person {
             online: None,
             company: None,
             group: None,
-            throttle: ChatThrottle::default(),
+            throttle: Throttle::default(),
+            chat: RecentChat::default(),
+            reports: Throttle::default(),
             vitals: GroupVitals::default(),
             group_role: ROLE_NONE,
             raid: None,
@@ -624,7 +631,7 @@ impl SocialWorld {
         }
         match call {
             SocialCall::Chat(call) => self.chat_call(character, call, now_ms),
-            SocialCall::Player(call) => self.player_call(character, header, call),
+            SocialCall::Player(call) => self.player_call(character, header, call, now_ms),
             SocialCall::Group(call) => self.group_call(character, call, now_ms),
             SocialCall::GroupFinder(call) => self.group_finder_call(character, call),
             SocialCall::Guild(call) => self.guild_call(character, header, call, now_ms),

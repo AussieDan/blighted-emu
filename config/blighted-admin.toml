@@ -128,3 +128,13 @@ restart_timeout_s = 600
 #   client_secret_env = "NW_SECRET_DISCORD_CLIENT_SECRET"
 [access]
 mode = "local"
+
+# The staff page (/staff): the player reports queue, the world audit log, the coin and item rows
+# of a character, and warn, mute, kick, jail, bans and rollbacks. Leave this section out and the
+# staff routes are off. It needs [live] (its world and the sims) and the global database of
+# [access] (bans, mutes, jails, closed reports and rolled back rows are kept there). The site
+# reads the reports and the audit rows from the world database of the [live] world:
+#   [staff]
+#   world_database = { url = "postgres://nw@127.0.0.1:5432/nw_world_1", max_connections = 2 }
+#   world_database_password_env = "NW_SECRET_WORLD_1_DATABASE_PASSWORD"
+# Use the world_database of config/sim.toml. The public website never reads these databases.

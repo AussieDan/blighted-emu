@@ -347,6 +347,14 @@ pub fn settlement_storage(outpost: u64) -> [u8; nw_messages::wire::RAW_ID_LEN] {
 /// (Inferred: retail uses lay 10 to 46 m from it, 4 of 4; a settlement's radius is Unknown).
 pub const SETTLEMENT_REACH_M: f32 = 100.0;
 
+/// How far from a settlement's capital its storage may be opened, metres, across the ground.
+/// Observed (probe `respawnstore` of the tools repository, 2026-11-28): 35 retail opens of a
+/// settlement or outpost storage (interaction 26) in 38 ledgers, each of the settlement whose
+/// capital is nearest, 10.7 to 109.8 m from it (`Playthrough-06` 6840.622 s, Edengrove,
+/// 100.3 m; `RS_offensive_war` 60.833 s, Durevos, 109.8 m). Inferred: a margin over the
+/// farthest.
+pub const STORAGE_REACH_M: f32 = 150.0;
+
 /// A settlement or outpost of the level: its wire id and its capital's place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settlement {
@@ -388,6 +396,11 @@ impl Settlements {
         Self { all }
     }
 
+    /// Whether the level has no settlement (an instance).
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
     /// Whether `outpost` is the wire id of a settlement of the level (an order posted before
     /// settlements were named carries a territory number instead).
     pub fn contains(&self, outpost: u64) -> bool {
@@ -400,10 +413,16 @@ impl Settlements {
     /// capital, 46 m from Ebonscale Reach, 15 m from North Windsward, 10 m from the Brimstone
     /// outpost; 4 of 4).
     pub fn nearest(&self, x: f32, y: f32) -> Option<u64> {
+        self.nearest_within(x, y, SETTLEMENT_REACH_M)
+    }
+
+    /// The wire id of the settlement whose capital is nearest to `(x, y)`, within `reach_m`;
+    /// `None` far from every one.
+    pub fn nearest_within(&self, x: f32, y: f32, reach_m: f32) -> Option<u64> {
         let distance = |s: &Settlement| (s.x - x).hypot(s.y - y);
         self.all
             .iter()
-            .filter(|settlement| distance(settlement) <= SETTLEMENT_REACH_M)
+            .filter(|settlement| distance(settlement) <= reach_m)
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
             .map(|settlement| settlement.id)
     }

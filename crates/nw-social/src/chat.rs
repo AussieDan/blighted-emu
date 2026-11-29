@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 use crate::companies::RANK_CONSUL;
 use crate::effects::StoreOp;
+use crate::reports::ChatLine;
+use crate::throttle::CHAT_LIMIT;
 use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld, TAKEN};
 
 /// The platform of a sender without platform data (the player data's `-1`): this server has
@@ -152,10 +154,16 @@ impl SocialWorld {
         let Some(person) = self.people.get_mut(&sender) else {
             return;
         };
-        if !person.throttle.allow(now_ms) {
+        if !person.throttle.allow(now_ms, CHAT_LIMIT) {
             metrics::counter!(METRIC_LINES, RESULT_LABEL => THROTTLED).increment(1);
             return;
         }
+        person.chat.note(ChatLine {
+            at_ms: now_ms,
+            channel,
+            body: body.clone(),
+            recipient: recipient_name.to_owned(),
+        });
         let sender_name = person.name.clone();
         let listeners: Vec<Uuid> = listeners
             .into_iter()

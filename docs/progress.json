@@ -270,6 +270,14 @@
             {
               "check": "A load test world runs next to the real-client stack (2026-11-24, bots): `LIVE_STACK_INSTANCE=2` starts a second world with its own ports, edge config and remote config copy. Before, its sims did not start.",
               "proof": "bots"
+            },
+            {
+              "check": "A sim that stood still does not drop its players (2026-11-28, tests only). Bug: after a stall of its own tick (2 s, seen with 38 bots) the sim counted its gateway's heartbeats as missed and dropped every player. Now the time the sim itself did not run does not count against a gateway.",
+              "proof": "tests"
+            },
+            {
+              "check": "A sim holds less memory (2026-11-28, measured at the start of a sim): an open world sim 1,871 MB (2,226 MB before), a tutorial or instance sim 580 MB (834 MB before). The mobs use the players' collision index when the level has no solids for only one of them (the open world's 2,146,861 bodies were held twice), and the process gives freed memory back to the system (the content tables read at the start). A sim start logs the memory after each load step. Open: the world file, the collision and the player content are still one copy in each sim, so four open world sims need about 7.5 GB.",
+              "proof": "tests"
             }
           ]
         },
@@ -418,6 +426,116 @@
             {
               "check": "The capture scan finds an attached ledger under any name that ends in `ledger` (`opr_ledger-<hash>.bin` too), so the capture index holds every shared retail capture (2026-11-24, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "`!gearup` gives only a weapon that can attack (2026-11-28, bots). Bug: a destroyer got the two-handed axe and hammer with the highest gear score, two mob weapons whose stance has no attack, and landed no hit in two story passes. Now, of a kind that has a weapon with a light attack, only such a weapon is taken; a kind with none (tools, shields) takes its best item. A character that already wears a weapon with no attack gets one that attacks. Bots on the PC: a new destroyer ended 29 story quests with hits, and an old destroyer that wore the mob axe (0 hits before) landed 8 hits and ended its quest.",
+              "proof": "bots"
+            }
+          ]
+        },
+        {
+          "name": "Anti-cheat and player reports",
+          "proof": "tests",
+          "checks": [
+            {
+              "check": "The sims write every GM command of a game master to a world audit log (who, command, target, time, result).",
+              "proof": "tests"
+            },
+            {
+              "check": "Refused moves that are too fast and refused attacks that are too fast add to a flag score of the player; a lag burst stays under the flag level, and a flag writes one audit row and one warning at most each 5 minutes.",
+              "proof": "tests"
+            },
+            {
+              "check": "A GM command or GM call from a player without the game master rank flags that player at once.",
+              "proof": "tests"
+            },
+            {
+              "check": "The flag score is not tested with bots on a bad connection yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Admin site staff page: the player reports queue with proof, the world audit log and a character's coin and item rows.",
+              "proof": "tests"
+            },
+            {
+              "check": "Staff actions with a reason and an audit row: warn, mute and kick (moderator); jail, temporary ban and permanent ban (game master); roll back of coin and item rows (admin).",
+              "proof": "tests"
+            },
+            {
+              "check": "A rolled-back item comes back as a base item, without its perks or gear score.",
+              "proof": "none"
+            },
+            {
+              "check": "Jail is a place in the open sea (Inferred) and holds only in the open world.",
+              "proof": "none"
+            },
+            {
+              "check": "A refused move far longer than the move budget and far faster than the speed limit flags the player at once as a teleport; a lag stall that ends in one long move, and moves on their way at a server warp (5 s grace), do not.",
+              "proof": "tests"
+            },
+            {
+              "check": "A teleporter use and an inn check-in need the player within 50 m of the place (Inferred reach, not measured on retail).",
+              "proof": "tests"
+            },
+            {
+              "check": "An open-world respawn at a public point more than 2,000 m from the death place is refused, and the player comes back at the nearest known point (retail captures: chosen points up to about 1,420 m away).",
+              "proof": "tests"
+            },
+            {
+              "check": "Respawn rules for a house or a player camp are not checked against retail: no capture shows one.",
+              "proof": "none"
+            },
+            {
+              "check": "Fly and no-clip checks are not built: the mob walk map rule does not fit player bodies.",
+              "proof": "none"
+            },
+            {
+              "check": "A player who is in a handoff to another sim cannot trade, post, buy or complete orders on the old sim (a dupe window); a try flags the player, and what the player receives waits in the database for the next sim.",
+              "proof": "tests"
+            },
+            {
+              "check": "A storage chest opens only at its own settlement, within 150 m of its capital (retail captures: up to about 110 m); item moves need a chest opened where the player stands, and a chest id that does not exist flags the player.",
+              "proof": "tests"
+            },
+            {
+              "check": "The storage rule inside instances comes from one raid capture only (Inferred).",
+              "proof": "none"
+            },
+            {
+              "check": "A player trade and a trading post order still save in two database transactions; a sim crash in that short time can lose or double a change.",
+              "proof": "none"
+            },
+            {
+              "check": "A weapon hit above the top possible hit of the server's own damage formula is clamped and flags the player; damage in 10 s far above the attacker's paced attacks also flags.",
+              "proof": "tests"
+            },
+            {
+              "check": "Ability and status effect damage are not checked against a ceiling yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Out-of-reach attack refusals count in the flag score.",
+              "proof": "tests"
+            },
+            {
+              "check": "A player report (packet 1600, as in two retail captures) is saved with proof: places, the target's last chat lines, refusals and audit rows; reports are limited per player.",
+              "proof": "tests"
+            },
+            {
+              "check": "The meaning of two text fields of the report packet is Unknown.",
+              "proof": "none"
+            },
+            {
+              "check": "Once a day the world director stores the world's total coins and items; a large jump writes an audit row and a warning.",
+              "proof": "tests"
+            },
+            {
+              "check": "A wallet that rises more than 5,000,000 coins in one hour flags the player (retail captures: normal play rose 1.6 million at most).",
+              "proof": "tests"
+            },
+            {
+              "check": "Coin and item changes have no reason codes: the wallet has many write paths and no single one.",
+              "proof": "none"
             }
           ]
         },
@@ -1014,6 +1132,18 @@
             {
               "check": "A controller's attack (the right trigger of any pad) starts an attack (tests only, 2026-11-17): the trigger shows the attack key held but no press, so the first held record since the key's release is the press. Live before the fix, a controller player's attacks started nothing (94 releases, 5 presses); the mouse of the same laptop hit. Live after that deploy, a controller player's swings still hit no mob: the server's body of a pad player did not walk (see Own movement). Live after the stick fix, a controller player killed a boar with light attacks; one charged heavy attack missed a boar 3.1 to 3.4 m straight ahead (Unknown: whether retail's reaches). Whether the other pad keys (heavy attack, dodge, block, abilities) arrive is not checked.",
               "proof": "tests"
+            },
+            {
+              "check": "A dryad soldier's heavy attack hits with its own damage row (2026-11-28, tests only). Bug: the attack names `Damned_1H_Melee_Heavy_Slash` (it plays the Damned animations), but the dryad soldier's table holds only `Damned_1H_Melee_Heavy`, so the hit landed with no row: coefficient 1 in place of 1.63, and no damage type. Now a mob's strike of a `_Slash` row that its table lacks takes the table's own base row. That this is the retail row is Inferred from the table's values.",
+              "proof": "tests"
+            },
+            {
+              "check": "Mob attacks that name a damage row their own table lacks (2026-11-28, tests and one bot check). Ten such attacks hit with coefficient 1 and no damage type. Two causes. A stand-in behaviour tree took every attack of the mob's action grid, and a grid holds the attacks of its whole family: the Upyr thrall and mind thief played the consort's beam, the cultist the swordsman's and summoner's attacks. Now a stand-in tree leaves out a strike whose row the mob's own table lacks. And a creature's spell looked only in the creature's table: now it takes the spell's own damage table when the creature's table lacks the row (the boss wipe `Victory_Wipe`, the priest's ground spell). The rows are Inferred from the game data; no retail hit was read. The stand-in mob check passed for all 10 kinds after the AI data rebuild, with no missing row line.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: the cultist's `Damned_Priest_Fireball_Spell` shot still has no damage row (if a shot reads the creature's table or its projectile's table is Unknown). About 90 strikes of stand-in trees are now left out; some may be a mob's own attack (werebear `Slam`, wereraven `Mist_Winds`, the palatine shadow guard). A retail hit record (state 1927 carries the table and row) can decide these.",
+              "proof": "none"
             }
           ]
         },
@@ -1853,6 +1983,14 @@
             {
               "check": "A mob crosses a thin closed strip of the walk map in one step and never stops in it, and a way search asks the map at each of its cells (2026-11-26; the torch hits on the wreck's deck were seen live after the fix, the rest has tests only). Before, a mob in an open cell with closed cells around it failed every step of a tick's length: four beach mobs on a ledge beside a tree ran in place for 16 s on ways their searches gave them, and a torch mob at the edge of a wreck's deck did not move in on a player 1.7 m away, so 12 swings did not reach. The strip must be thinner than 0.5 m with an open place beyond it on the same level: the edge of a ledge is not crossed toward the drop. With no way over the map the mob's tree is told so and the mob does not run. Open: a mob that follows a player to a high object still fails some steps at a rise near the end of its way.",
               "proof": "tests"
+            },
+            {
+              "check": "The way searches of mobs hold fewer of the sim's cores (2026-11-28, tests and a bot load run). Bug: a mob that found no way asked again every second, a search with no way walks all its cells, a mob away from its spawn never slept, and the search threads took every core. On an 8-core server 91 % of the sim's CPU time went to the searches, 7.9 cores with no player online, and the tick ran late. Now a mob waits 1, 2, 4, then 8 s between searches that find no way; a mob still away from its spawn 2 minutes after the last player left is made anew at its spawn and sleeps (what retail does with such a mob is Unknown); the searches take at most 4 threads and leave 2 cores. Bot load run of 28 minutes, up to 31 bots: search CPU time 1,569 s (7,653 s before), late ticks 171 (807 before), the worst 5 ticks (73 before). Open: a search that finds no way still takes about 0.1 s.",
+              "proof": "tests"
+            },
+            {
+              "check": "A game master mob sleeps when no player is near, and a way search that gets no answer comes less often (2026-11-28, bots). Bug, seen in a bot run of 5 hours: the 664 game master mobs that the bots made never slept. With no player online each one still thought and asked for a way about once a second, the search threads used 4 cores, and 98 of 100 asks were dropped as too old with no answer, so the longer waits never started. Now a game master mob without waypoints of its own sleeps and wakes as a world mob, and an ask that got no answer in its life counts as a search with no way. Bot run of 2 hours 24 minutes with 7 bots on the game server: one minute after the last bot left no mob was awake, and in the next 20 minutes no way search ran. In the whole run 58 asks were dropped as too old (15.2 million in the run before).",
+              "proof": "bots"
             }
           ]
         },
@@ -2313,8 +2451,20 @@
               "proof": "none"
             },
             {
-              "check": "A player who comes back to the object that starts a quest fight gets the fight again (2026-11-27, tests only). Bug, seen live in `12A_MSQ_15_DefeatNavigator`: a player used the altar, died before the navigator's kill, and the altar stayed closed to that player, so the navigator's blunderbuss could not drop. The server now starts the object's event when such a player stands at it: the object's task is done, a kill, a kill's drop or a game event of the quest is still open, and no other wave of the event has started. 44 objectives of the game data have such an object. What retail does for a player in this state is Unknown: no capture shows one. Open: a real player ends the quest this way.",
+              "check": "A player who comes back to the object that starts a quest fight gets the fight again (2026-11-27, corrected twice on 2026-11-28; a bot on 2026-11-28). Bug, seen live in `12A_MSQ_15_DefeatNavigator`: a player used the altar, died before the navigator's kill, and the altar stayed closed to that player, so the navigator's blunderbuss could not drop. The server now starts the object's event when such a player stands at it: the quest's last done task with an interact tag names the object, a kill, a kill's drop or a game event of the quest is still open, and the event waits at its start. The first version had two defects (seen with bots on 2026-11-28). It read the tag only from a game event task, but the game data has it on the group of tasks that the object ends (the altar's and the banner's), so it found neither object. And in an event with no user wave it used the five objects of a later stage and ended the event in 4 s. Now the tag is read from any done task, and only the object of the event's first spawning stage counts, only while that stage runs and no later stage has started. A soldier bot whose banner quest `1602_0401_headofsnake` was stuck in this state stood at the banner: the event started, the bot won it and the quest ended. What retail does for a player in this state is Unknown: no capture shows one.",
+              "proof": "bots"
+            },
+            {
+              "check": "Not proven: the altar of `12A_MSQ_15_DefeatNavigator` for a player who dies in the fight and comes back (the case seen live on 2026-11-27).",
+              "proof": "none"
+            },
+            {
+              "check": "A player who took part in a world event gets its end (2026-11-28, tests only). Two bugs, seen with bots. `1602_0401_headofsnake`: the banner's event ended 3 s after the last kill, its success event went only to players inside the 30 m volume at that instant, and a player a few steps outside could never end the quest. `1625_0100_brimstoneundersiege`: the last kill ended the kill wave while the player stood outside, and the event reset in its 3 s clean-up stage with no success event. Now every player who was in the volume while the event ran gets the success event, and an event whose open stages all end by a time limit does not reset. That retail counts a player who left the volume is Inferred. Open: a bot or a player ends the two quests on the new build.",
               "proof": "tests"
+            },
+            {
+              "check": "Story quests whose fight starts at a quest object, for a character that used the object before and comes back (2026-11-28, bots on the game server): the bot uses the object again when its quest still opens it, and the fight starts. `99B_MSQ_07_cursedcemetery`, `1605_0301_awakenanubis` and `1625_0100_brimstoneundersiege` complete this way; `99B_MSQ_02_meetgalahad` completes after the bot leaves the trial of the quest before it; `99A_MSQ_15_Ritual` completes with a bow; `99C_MSQ_10_Andrometus` completes with a void gauntlet, after the bot got the camera of a game client (behind and above its body, crosshair on the mob) in place of a look from its feet; `99D_MSQ_08_ThorpeFight` completes (2026-11-29) after the fight plan got the event's real area (55 m around the area's own middle, in place of 35 m around the event's place), so the bot also takes a rifleman that holds its place 44 m from the event's place. These were faults of the test bot's plan and aim, not of the quests. A bot is a game master that does not die: this is no proof for a real player.",
+              "proof": "bots"
             }
           ]
         },
@@ -2408,6 +2558,10 @@
           "checks": [
             {
               "check": "Charting XP, standing rank 1.",
+              "proof": "tests"
+            },
+            {
+              "check": "Standing bonuses from the game client: its spend names the territory standing, and the point list names the territory pool. The pool's unspent points (one per rank) are sent, and a free bonus uses none (tests only).",
               "proof": "tests"
             },
             {
@@ -3679,8 +3833,8 @@
               "proof": "tests"
             },
             {
-              "check": "Random regular expedition queue (6322): 6322 (activity type 7, difficulty 0, fill) answers with 6295 listing the 12 regular expedition activity ids, queues under Dungeon (CRC 0x3ffa1f90, matchmaking activity 7), forms a 5-player party on world-director (all-accept), and moves accepted players into a regular expedition instance.",
-              "proof": "tests"
+              "check": "Random regular expedition queue (6322): 6322 (activity type 7, difficulty 0, fill) answers with 6295 listing the 12 regular expedition activity ids, queues under Dungeon (CRC 0x3ffa1f90, matchmaking activity 7), forms a 5-player party on world-director (all-accept), and moves accepted players into a regular expedition instance. Bug fixed 2026-11-28: the match gave each player an arena seat, so in the instance the player joined an arena match that did not exist and its participant state named no expedition. Five bots on the PC then queued, accepted, moved into the same expedition and left it. Open: the bots do not play the expedition to its end from this queue.",
+              "proof": "bots"
             },
             {
               "check": "Outpost Rush queue as retail: the join (6254 with activity 3116, 6295), the two role picks, the queue entry with matchmaking activity 0, the pop (status 10, match id, 40 desired players), the invite once the match's instance is open (status 1), and each player's own move at its accept (5449, 5450, status 5).",
@@ -3865,6 +4019,10 @@
             {
               "check": "Capture the flag by four bots (2026-11-23): queue, match, pre-game, three flag captures, the 3-point win and the rewards.",
               "proof": "bots"
+            },
+            {
+              "check": "The director gives no new instance to an instance sim that it just stopped (2026-11-28, tests only). Bug, 12 times in a bot run: a stopped sim stayed in the list of free sims for about 3 s, a new arena match went to it, the open got no answer and the match ended at once.",
+              "proof": "tests"
             }
           ]
         },
@@ -4416,6 +4574,14 @@
               "proof": "none"
             },
             {
+              "check": "The game client's own purchase check needs the house ownership standing bonus (`TB_PurchaseHouse`) in the plot's territory. A client's spend of it names the territory standing, and it uses no standing point. Before this fix the server refused every such spend, so the purchase button stayed off (tests only, 2026-11-27).",
+              "proof": "tests"
+            },
+            {
+              "check": "The purchase screen gets the plot's house info at once, as on retail (tests only).",
+              "proof": "tests"
+            },
+            {
               "check": "Live test with the game client: the purchase screen, the furniture placement view, a furniture move, trophies, travel home, a visit of another player's house.",
               "proof": "none"
             },
@@ -4499,6 +4665,7 @@
     }
   ],
   "nextSteps": [
+    "**House purchase with the game client (fix of 2026-11-27).**\n\n- Reach standing rank 1 or more in a territory, and pick the house ownership bonus on the standing screen.\n- Open a plot's purchase screen in that territory: the purchase button must be on.\n- If it is still off, send the sim log lines of that moment (`point call refused` and `home purchase refused`).",
     "**Live check after the night of 2026-11-26.**\n\n- Beach first mate: does he hit a player who runs and dodges, and is his speed right.\n- Run up behind a mob: it must turn and attack.\n- Mobs that slid before: do their legs move.\n- `!marks 1000` in chat: the store counter must change at once.\n- Store mount of a locked type: read the `mount choice refused` line of the sim log.",
     "**Bots, 2026-11-25.**\n\n- Main story: one new character through the whole list in one run with no restart.\n- Catacombs: the side gates and the key (retail rule Unknown). Raids: the later bosses and the run end; the second raid.\n- Open world encounters: read the trigger areas and the horn of the encounter slices, so a wait ends by the real trigger and not by the fight area.\n- World bosses and world tours: none is on the schedule now; a schedule rule is needed first. Artifacts: no loot table of this build drops one.\n- Free-for-all zone and influence towers: server rules have tests only; no bot check yet.",
     "**Store with the real game client (2026-11-24): live check.**\n\n- Give an account Marks of Fortune (`blighted-admin give-marks <login name> 100000`) and log in.\n- Open the change mount screen: the store mounts must show their prices and no \"requires Rise of the Angry Earth\" text, and the Marks of Fortune counter must show the balance.\n- Buy a mount: the balance goes down by its price and the mount can be chosen.\n- If the text or a zero balance stays, read the `store call` lines of the edge log: they show which id the client names in its store paths.",
@@ -4588,7 +4755,8 @@
     "**Tracker entries out of range (2026-11-13): live check (tests only).**\n\n- Live: open a chest, walk more than 80 m away and back (no client error): the chest cannot be opened again until its reset; a capture shows its tracker entry leave and come back.",
     "**Quest object tracker ranges, proximity and shared whole gathers (2026-11-13): live check (tests only).**\n\n- Live: walk into a proximity quest object of a running quest (the 99C coffins): its event counts, the object is depleted for the player and its tracker entry leaves at 100 m; break Grace's nodules and walk away.",
     "**Turret use ownership and capture point shots (2026-11-13): live check (tests only).**\n\n- Live, war: use a fort turret: the other players see the user as its owner; shoot at a capture point: the shot stops there.\n- Live, Outpost Rush: use a turret: its ownership shows the user's company; let the outpost change hands: the company stays.",
-    "**Content folder layout (2026-11-16):** log in and play on the game VM, and run one admin site Apply with a design file on the new layout."
+    "**Content folder layout (2026-11-16):** log in and play on the game VM, and run one admin site Apply with a design file on the new layout.",
+    "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
     "The mob walk map is on by default (2026-11-27): a server needs no setting for it; `mob_walk_map = false` in the sim config turns it off.",
@@ -4860,9 +5028,11 @@
     "Bots, night of 2026-11-23: story trial bosses (Liang, Isabella, Adiana), Tempest's Heart, group kills and loot in expeditions, the Ennead Goliaths, all three PvP modes, a war and invasion waves, saves over a restart, the economy and social basics, and many bots across four sims; PC freezes much shorter.",
     "Mob aggro (2026-11-23, tests only): a mob that turns to a player it sees no longer stands in the turn for good. The turn animation's length now comes from the angle to the player; 291 mob kinds had no length for it.",
     "Mob patrols and chases (2026-11-23, tests only): camp mobs on a path of two or four points walk it again, and a mob that runs at a player follows the player and no longer runs to the old place. Live 2026-11-24: a player saw the camp mobs patrol again.",
-    "Mob attacks (2026-11-24, tests only): a javelin skeleton no longer starts a new throw each tick at mid range; an attack that cannot be cut plays to its end."
+    "Mob attacks (2026-11-24, tests only): a javelin skeleton no longer starts a new throw each tick at mid range; an attack that cannot be cut plays to its end.",
+    "World events, the random expedition queue and game master mobs (2026-11-28, tests; some by bots on the PC): a player who took part in a world event gets its end, a won event does not reset in its clean-up, a random expedition match moves its players into the expedition, `!gearup` gives only a weapon that can attack, a game master mob sleeps with no player near, and the director gives no instance to a sim it stopped.",
+    "Story quest fights that start at a quest object (2026-11-28, bots on the game server): the test bot's plan now uses the object again for a character that comes back to the kill step, leaves a trial before a quest of the open world, fights a mob that stands just outside the fight's area, and aims a ranged shot at the mob. Five story quests that stopped the ranged and magic class bots complete. Open: `99C_MSQ_10_Andrometus` stopped one bot (cause not known)."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-11-27",
+  "updated": "2026-11-29",
   "lastCommit": "bec7cd5f"
 }

@@ -16,6 +16,10 @@
 //!   first makes a company that the second joins.
 //! - [`SystemsCheck::Progress`]: one bot gains a level, spends attribute and weapon points and
 //!   dies; a second bot revives it.
+//! - [`SystemsCheck::GroupFinder`], [`SystemsCheck::RandomQueue`], [`SystemsCheck::MobTrees`],
+//!   [`SystemsCheck::FfaZone`] and [`SystemsCheck::InfluenceTower`]: their own modules
+//!   ([`crate::group_finder`], [`crate::random_queue`], [`crate::mob_trees`],
+//!   [`crate::ffa_zone`], [`crate::influence_tower`]).
 //!
 //! The bots of one check tell each other what they did on a [`SystemsBoard`] (their characters
 //! come from their group seats, [`GroupSeat::members_ready`]).
@@ -65,8 +69,11 @@ use crate::activity::{
     WAR_FIGHT_TERRITORY, WAR_LONGEST, accept_raid_invite, faction_step, gm_any, gm_done,
     siege_points, step, teleport, war_board_signup, war_call, war_play_steps,
 };
+use crate::ffa_zone::FFA_BOTS;
 use crate::group::GroupSeat;
+use crate::group_finder::GROUP_FINDER_BOTS;
 use crate::play::{CALL_COMPONENT, SALVAGE_FIRST, SALVAGE_ONE, SALVAGE_UNKNOWN};
+use crate::random_queue::RANDOM_QUEUE_BOTS;
 use crate::rep::Received;
 
 /// A check of `nw-testclient systems`.
@@ -103,6 +110,24 @@ pub enum SystemsCheck {
     /// One bot reads what its account holds from its own entitlement state and buys a store
     /// mount ([`crate::store`]).
     Store,
+    /// Two bots use the Group Finder: a listing, its list and details, an application that is
+    /// rejected, two that are withdrawn, one that is accepted, the turn into a group and the
+    /// removal of a listing ([`crate::group_finder`]).
+    GroupFinder,
+    /// Five bots queue alone for a random regular expedition (6322), are matched into one
+    /// party, move into one expedition and leave it ([`crate::random_queue`]).
+    RandomQueue,
+    /// One bot without game master invulnerability spawns one mob of each family with a
+    /// stand-in behaviour tree and reports, one line per family, whether it noticed the bot,
+    /// moved, hit it with damage and died when hit ([`crate::mob_trees`]).
+    MobTrees,
+    /// Two bots go into a free-for-all area: its flag goes on with no PvP flag, they hit each
+    /// other, one dies to the other, and the flag goes off at the exit
+    /// ([`crate::ffa_zone`]).
+    FfaZone,
+    /// One bot of a faction takes an influence tower in its territory's race window; the
+    /// report gives what the claims' list (3086) showed ([`crate::influence_tower`]).
+    InfluenceTower,
 }
 
 impl SystemsCheck {
@@ -115,8 +140,13 @@ impl SystemsCheck {
             | Self::KillXp
             | Self::Housing
             | Self::FactionBoard
-            | Self::Store => 1..=1,
+            | Self::Store
+            | Self::MobTrees
+            | Self::InfluenceTower => 1..=1,
             Self::Trade | Self::Social | Self::Progress => 2..=2,
+            Self::GroupFinder => GROUP_FINDER_BOTS..=GROUP_FINDER_BOTS,
+            Self::RandomQueue => RANDOM_QUEUE_BOTS..=RANDOM_QUEUE_BOTS,
+            Self::FfaZone => FFA_BOTS..=FFA_BOTS,
             Self::Invasion => 2..=INVASION_MOST_BOTS,
             Self::War => WAR_BOTS..=WAR_BOTS,
         }
@@ -213,9 +243,9 @@ const TRADING_POST_KIND: u8 = 21;
 const FRIEND_INVITE: u32 = 1;
 const FRIEND_ACCEPT: u32 = 2;
 /// How long an answer of another bot or of a database job may take.
-const OTHER_BOT_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const OTHER_BOT_WAIT: Duration = Duration::from_secs(120);
 /// How long the answer lines of a game master read take to arrive.
-const READ_PAUSE: Duration = Duration::from_secs(2);
+pub(crate) const READ_PAUSE: Duration = Duration::from_secs(2);
 /// The first words of the sim's `!state` line, and the parts of it a save check compares
 /// (each part a word and its value; the PvP flag and the mount phase are not saved).
 const STATE_LEVEL: &str = "state level ";
@@ -265,8 +295,30 @@ pub fn seat_steps(
         SystemsCheck::Housing => crate::housing::housing_steps(data)?,
         SystemsCheck::FactionBoard => crate::faction_board::faction_board_steps(data)?,
         SystemsCheck::Store => crate::store::store_steps(data)?,
+        SystemsCheck::GroupFinder => crate::group_finder::group_finder_steps(seat, data)?,
+        SystemsCheck::RandomQueue => crate::random_queue::random_queue_steps(seat, data)?,
+        SystemsCheck::MobTrees => Vec::new(),
+        SystemsCheck::FfaZone => crate::ffa_zone::ffa_steps(seat, data)?,
+        SystemsCheck::InfluenceTower => crate::influence_tower::influence_tower_steps(data)?,
     });
     Ok(steps)
+}
+
+/// The activities of the bot of `seat` in `check`: one with the steps of [`seat_steps`], or for
+/// the stand-in tree check one per mob family after the first ([`crate::mob_trees`]).
+pub fn seat_activities(
+    check: SystemsCheck,
+    seat: &GroupSeat,
+    data: &SystemsData<'_>,
+) -> Vec<Activity> {
+    let steps = seat_steps(check, seat, data);
+    match (check, steps) {
+        (SystemsCheck::MobTrees, Ok(steps)) => crate::mob_trees::mob_tree_activities(steps),
+        (_, steps) => vec![Activity {
+            kind: ActivityKind::Systems,
+            steps,
+        }],
+    }
 }
 
 /// The step that waits until every bot of the check is in the world: each one's seat is ready
@@ -290,7 +342,7 @@ fn meet_step(seat: &GroupSeat) -> Step {
 
 /// The character (UUID text) of the bot of seat `wanted`, once every bot of the check is in the
 /// world.
-fn seat_character(seat: &GroupSeat, wanted: usize) -> Option<String> {
+pub(crate) fn seat_character(seat: &GroupSeat, wanted: usize) -> Option<String> {
     let others = seat.members_ready()?;
     let index = if wanted > seat.number() {
         wanted - 1
@@ -1078,7 +1130,7 @@ fn trade(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, String> 
 }
 
 /// A step that waits until the other bot noted `key`.
-fn wait_for(board: &Arc<SystemsBoard>, key: &'static str, what: &str) -> Step {
+pub(crate) fn wait_for(board: &Arc<SystemsBoard>, key: &'static str, what: &str) -> Step {
     let board = Arc::clone(board);
     step(
         format!("wait for the other bot: {what}"),
@@ -1092,7 +1144,11 @@ fn wait_for(board: &Arc<SystemsBoard>, key: &'static str, what: &str) -> Step {
 }
 
 /// An act that notes `key` (with `value` of what the bot saw) for the other bot.
-fn tell(board: &Arc<SystemsBoard>, key: &'static str, value: fn(&BotSight<'_>) -> String) -> Act {
+pub(crate) fn tell(
+    board: &Arc<SystemsBoard>,
+    key: &'static str,
+    value: fn(&BotSight<'_>) -> String,
+) -> Act {
     let board = Arc::clone(board);
     Act::Dynamic(Box::new(move |sight| {
         board.post(key, value(sight));
@@ -1614,7 +1670,7 @@ fn invasion(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, Strin
 }
 
 /// `word` with its first letter in capitals.
-fn capitalized(word: &str) -> String {
+pub(crate) fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     letters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(letters).collect()
@@ -1716,7 +1772,7 @@ fn state_level(lines: &[String]) -> Option<u32> {
 
 /// A respawn request (1938) when the bot is dead, else nothing: a hunt bot with no god mode dies
 /// to the mobs it fights.
-fn respawn_if_dead() -> Act {
+pub(crate) fn respawn_if_dead() -> Act {
     Act::Dynamic(Box::new(|sight| {
         if !sight.dead {
             return Some(Ok(Vec::new()));

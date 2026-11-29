@@ -35,7 +35,7 @@ use nw_messages::{
     InputPosition, InteractionRequest, PersistentAttributes, PointsClientMsg, ServerMessage,
 };
 use nw_reflect::LoginToken;
-use nw_sim_core::{Position, yaw_toward};
+use nw_sim_core::{CameraView, Position, yaw_toward};
 use reqwest::Client;
 
 use crate::achievements::AchievementBook;
@@ -56,7 +56,7 @@ use crate::gather::GatherNode;
 use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
 use crate::hunt::{MAX_SWINGS_WITHOUT_HIT, planar, send_input};
 use crate::pair::{PairError, RecordWalk, SEND_INTERVAL, session_with};
-use crate::record_walk::{ARRIVED_M, RecordWalker};
+use crate::record_walk::{ARRIVED_M, CAMERA_BOOM_M, RecordWalker, camera_at};
 use crate::rep::{Received, RepClient, RepError};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
@@ -166,6 +166,10 @@ const STEP_PROGRESS_SEPARATOR: &str = "; ";
 const SWING_INTERVAL: Duration = Duration::from_millis(600);
 /// The bot swings at a mob this near, metres.
 const REACH_M: f32 = 2.5;
+/// How near the bot walks up to a mob before it swings, metres.
+const STAND_OFF_M: f32 = REACH_M / 2.0;
+/// How far inside the edge of its fight area the bot stays at the least, metres.
+const AREA_EDGE_M: f32 = 0.1;
 /// Walking speed toward a mob, metres per second.
 const SPEED_MPS: f32 = 4.0;
 /// Time between two moves toward a mob.
@@ -209,6 +213,9 @@ const ATTACK_RECORDS: u16 = 2;
 const FIRST_INPUT_COUNTER: u16 = 1;
 /// A bot looks level.
 const LEVEL_PITCH: f32 = 0.0;
+/// How far above its place the middle of a mob's body is, metres (Inferred: half the 2 m body
+/// the sim gives a player, `sim::world::hit_shape::PLAYER_CAPSULE`).
+const MOB_MIDDLE_M: f32 = 1.0;
 /// The facet component of the bot's calls (Inferred: the sim reads the body only).
 pub(crate) const CALL_COMPONENT: u64 = 0;
 /// The first number of a salvage or open call (1733): 1 in all 173 retail calls (salvage note).
@@ -321,9 +328,11 @@ const FROM: &str = "from";
 const POINTS: &str = "points";
 /// The word of a kill plan whose mobs count only as placed: a spawned mob is in no spawn group.
 const PLACED: &str = "placed";
-/// The word before the radius around a kill plan's place that the bot fights within: the
-/// volume of the encounter that spawns the mobs, which resets when no player is in it.
+/// The word before the radius that the bot of a kill plan fights within: the volume of the
+/// encounter that spawns the mobs, which resets when no player is in it.
 const WITHIN: &str = "within";
+/// The word before the middle of that volume.
+const AROUND: &str = "around";
 /// The word before the lowest and the highest height of a kill plan's fight volume.
 const LEVELS: &str = "levels";
 /// A mob or the bot stands in a fight volume's heights with its feet this far under its
@@ -554,8 +563,10 @@ enum PlanStep {
         at: Position,
         territory: Option<u16>,
         placed: bool,
-        /// The radius around `at` that the bot fights within (`within <m>`).
+        /// The radius that the bot fights within (`within <m>`).
         within: Option<f32>,
+        /// The middle of that radius (`around x y z`); `at` when the plan names none.
+        around: Option<Position>,
         /// The lowest and the highest height of the fight volume (`levels <low> <high>`).
         levels: Option<(f32, f32)>,
         /// The places of the fight's pickups taken by touch (`touch x y z`, each): the bot
@@ -967,6 +978,10 @@ fn what_step(what: &str, header: FacetHeader) -> Option<PlanStep> {
                 .iter()
                 .position(|word| *word == WITHIN)
                 .and_then(|index| words.get(index + 1)?.parse().ok()),
+            around: words
+                .iter()
+                .position(|word| *word == AROUND)
+                .and_then(|index| place_of(&words[index + 1..])),
             levels: words
                 .iter()
                 .position(|word| *word == LEVELS)
@@ -1720,7 +1735,9 @@ fn fight_target(
     };
     let in_area_mobs: Vec<(u64, nw_messages::WorldPosition)> = mobs
         .iter()
-        .filter(|(_, mob)| in_area(area, [mob.x, mob.y]) && on_area_floor(area, levels, mob.z()))
+        .filter(|(_, mob)| {
+            mob_in_area(area, [mob.x, mob.y]) && on_area_floor(area, levels, mob.z())
+        })
         .copied()
         .collect();
     let hittable: Vec<(u64, nw_messages::WorldPosition)> = in_area_mobs
@@ -1784,12 +1801,42 @@ fn on_area_floor(area: Option<(Position, f32)>, levels: Option<(f32, f32)>, z: f
     }
 }
 
-/// Whether a mob at `at` is in the fight's `area` (place and radius): within the radius less
-/// the bot's reach, so the bot that walks up to it stays in the area; every mob without one.
+/// Whether a mob at `at` is one of the fight in `area` (place and radius): the bot that walks
+/// up to it ([`STAND_OFF_M`] short of it) stays in the area; every mob without one. Game VM
+/// 2026-11-28 17:00:48Z to 17:09:47Z (`99E_MSQ_07_RetrieveHeadpiece`): the rifleman of
+/// `Subwave02_Basepop` of `WorldEvent_SpawnGroup_Enc_99E_StaffAttack` spawns 16.1 m from the
+/// middle of the encounter's 15 m sphere, holds that place and shoots; the bot took only the
+/// mobs [`REACH_M`] inside the sphere, so `Wave_02 - Objective: Kill AI` never ended.
+fn mob_in_area(area: Option<(Position, f32)>, at: [f32; 2]) -> bool {
+    area.is_none_or(|(place, radius_m)| {
+        planar([place.x, place.y, place.z], at) <= radius_m + STAND_OFF_M - AREA_EDGE_M
+    })
+}
+
+/// Whether the bot at `at` is well inside the fight's `area` (place and radius): within the
+/// radius less its reach; everywhere without one.
 fn in_area(area: Option<(Position, f32)>, at: [f32; 2]) -> bool {
     area.is_none_or(|(place, radius_m)| {
         planar([place.x, place.y, place.z], at) <= (radius_m - REACH_M).max(0.0)
     })
+}
+
+/// The camera of the bot's swing from `own` at a mob that stands at `mob`: the camera of a
+/// game client on its boom ([`CAMERA_BOOM_M`]) with its crosshair on the middle of the mob. The
+/// sim reads the point under the crosshair along the camera's look, from the shooter's depth
+/// on. Game VM 2026-11-29 01:06:42Z (`99A_MSQ_15_Ritual`, a bow): the bot looked level from its
+/// feet, the point under its crosshair was the floor 2.9 m ahead, and each `BowAttack_Hipshot`
+/// flew into the floor beside `AncientGuardian_Mage_MSQ_Named_02_Encounter_Boss` 0.3 m away (0
+/// hits in 36 shots). Game VM 2026-11-29 01:48:24Z (`99C_MSQ_10_Andrometus`, a void gauntlet):
+/// the bot stood on the console's platform and looked up from its feet at the middle of
+/// `Dryad_Fulgoris` 2.1 m away and 0.5 m lower; the look met the platform 0.7 m ahead, and 38
+/// `VoidGauntlet_Primary` casts ended there (a melee swing takes no aim).
+fn look_at_mob(own: Position, mob: Position) -> CameraView {
+    let middle = Position {
+        z: mob.z + MOB_MIDDLE_M,
+        ..mob
+    };
+    CameraView::of_body_on(own, middle, CAMERA_BOOM_M)
 }
 
 /// The strike plan the bot plays ([`PlanStep::Strike`]).
@@ -2401,6 +2448,7 @@ impl Player {
                 territory,
                 placed,
                 within,
+                around,
                 levels,
                 touch,
             } => {
@@ -2409,7 +2457,7 @@ impl Player {
                 // `Enc_WorldEvent_09A_S17_WagonAttack` (z 219.4, on the wagon), each of its moves
                 // to the ground was refused (`off_ground`) until 22:10, and the Hercyne it had
                 // hit to 16,690 of 31,098 was never hit again.
-                let area = within.map(|radius_m| (at, radius_m));
+                let area = within.map(|radius_m| (around.unwrap_or(at), radius_m));
                 if !stays_in_fight_area(area, levels, self.own_place()) {
                     self.teleport(client, own, at)?;
                 }
@@ -3419,6 +3467,7 @@ impl Player {
                                     .game_mode(*mode)
                                     .is_some_and(|view| view.script_state == Some(*state))
                         }
+                        MatchEnd::After(time) => since.saturating_sub(started) >= *time,
                         MatchEnd::WarEnded => outcome.messages[running.marks.messages..]
                             .iter()
                             .any(|received| {
@@ -3494,6 +3543,7 @@ impl Player {
         }
         let started = running.last_act.unwrap_or(since);
         let new_answers = &self.answers[running.marks.answers..];
+        let mut note = None;
         let proof = match &step.proof {
             Proof::Sent => Some(Ok(())),
             Proof::Line(takes, _) => self.lines[running.marks.lines..]
@@ -3555,10 +3605,18 @@ impl Player {
             Proof::Paused => (since.saturating_sub(started) >= step.wait).then_some(Ok(())),
             Proof::Check(check, _) => check(&self.sight(outcome, own, running))
                 .map(|checked| checked.map_err(|why| format!("{}: {why}", step.what))),
+            Proof::Noted(check, _) => check(&self.sight(outcome, own, running)).map(|checked| {
+                checked
+                    .map(|found| note = Some(found))
+                    .map_err(|why| format!("{}: {why}", step.what))
+            }),
         };
         match proof {
             Some(Ok(())) => {
-                running.proved.push(step.what.clone());
+                running.proved.push(note.map_or_else(
+                    || step.what.clone(),
+                    |found| format!("{}: {found}", step.what),
+                ));
                 running.next_step();
                 Ok(None)
             }
@@ -3582,7 +3640,7 @@ impl Player {
                     Proof::LeaderInside(_) => "the leader in the instance".to_owned(),
                     Proof::LeaderDone(_) => "the end of the leader's play".to_owned(),
                     Proof::Paused => "the end of the pause".to_owned(),
-                    Proof::Check(_, described) => described.clone(),
+                    Proof::Check(_, described) | Proof::Noted(_, described) => described.clone(),
                 };
                 let answered = self.lines[running.marks.lines..].join(" / ");
                 Ok(Some(Verdict::Broken(format!(
@@ -3621,6 +3679,7 @@ impl Player {
             entitlements: self.combat.entitlements(),
             world: &self.world,
             place: self.own_place().map(|at| [at.x, at.y, at.z]),
+            combat: &self.combat,
         }
     }
 
@@ -3966,7 +4025,7 @@ impl Player {
         };
         let distance = planar([own.x, own.y, own.z], [target.x, target.y]);
         if distance > REACH_M {
-            self.walk_toward(client, own, place, distance, REACH_M / 2.0, since)?;
+            self.walk_toward(client, own, place, distance, STAND_OFF_M, since)?;
             return Ok(false);
         }
         if self
@@ -3976,15 +4035,16 @@ impl Player {
             return Ok(false);
         }
         self.last_swing = Some(since);
-        let Some(at) = InputPosition::from_metres(own.x, own.y, own.z) else {
+        let look = look_at_mob(own, place);
+        let Some(camera) = camera_at(look.camera) else {
             return Ok(false);
         };
-        let yaw = yaw_toward(own, place);
+        let view = [look.yaw, look.pitch];
         let counter = self.input_counter;
         self.input_counter = counter.wrapping_add(ATTACK_RECORDS);
         send_input(
             client,
-            &ClientInputMsg::attack(at, counter).looking([yaw, LEVEL_PITCH]),
+            &ClientInputMsg::attack(camera, counter).looking(view),
         )?;
         Ok(true)
     }
@@ -5423,6 +5483,7 @@ mod tests {
                     territory: None,
                     placed: false,
                     within: None,
+                    around: None,
                     levels: None,
                     touch: Vec::new()
                 })
@@ -5458,6 +5519,7 @@ mod tests {
                     territory: None,
                     placed: true,
                     within: None,
+                    around: None,
                     levels: None,
                     touch: Vec::new()
                 })
@@ -5889,6 +5951,7 @@ mod tests {
                 territory: Some(42),
                 placed: false,
                 within: None,
+                around: None,
                 levels: None,
                 touch: Vec::new()
             })
@@ -5906,11 +5969,30 @@ mod tests {
                 Some(PlanStep::Kill {
                     placed: true,
                     within: Some(30.0),
+                    around: None,
                     levels: None,
                     ..
                 })
             ),
             "the bot fights in the encounter's volume"
+        );
+        assert!(
+            matches!(
+                read(
+                    "plan w_kill kill Test_Boar 1 at 1064.0 10.0 50.0 placed within 55.0 around \
+                     1044.0 20.0 50.0"
+                ),
+                Some(PlanStep::Kill {
+                    within: Some(55.0),
+                    around: Some(Position {
+                        x: 1044.0,
+                        y: 20.0,
+                        z: 50.0
+                    }),
+                    ..
+                })
+            ),
+            "the volume's middle is another place than the mob's"
         );
         assert_eq!(
             read(
@@ -6092,6 +6174,35 @@ mod tests {
         assert!(!Fought::fights_on(None, "w_kill"));
     }
 
+    /// The camera of the bot's swing is above and behind the bot, its body is the bot's own, and
+    /// it looks up at the middle of a mob that stands higher and down at one that stands lower.
+    #[test]
+    fn a_swing_looks_from_the_bots_camera_at_the_middle_of_the_mob() {
+        const CLOSE_M: f32 = 0.01;
+        const STILL: [f32; 2] = [0.0; 2];
+        let own = Position {
+            x: 12134.1,
+            y: 5266.3,
+            z: 51.3,
+        };
+        let lower = Position {
+            x: own.x - 2.1,
+            y: own.y + 0.4,
+            z: own.z - 0.5,
+        };
+        let look = look_at_mob(own, lower);
+        assert!(look.camera.z > own.z + MOB_MIDDLE_M, "{look:?}");
+        let body = look.body(CAMERA_BOOM_M, STILL);
+        assert!(body.horizontal_distance(own) < CLOSE_M, "{body:?}");
+        assert!((body.z - own.z).abs() < CLOSE_M, "{body:?}");
+        assert!(look.pitch > 0.0, "a mob below the camera: down");
+        let higher = Position {
+            z: own.z + 3.0,
+            ..lower
+        };
+        assert!(look_at_mob(own, higher).pitch < 0.0, "a mob above: up");
+    }
+
     /// `WorldEvent_Enc_99B_MSQ_YonasRetreat` (a sphere of 30 m, a grace of 1 s) reset when the
     /// bot ran 50 m north after the fort's placed mobs: the bot fights only in the volume.
     #[test]
@@ -6103,13 +6214,25 @@ mod tests {
             z: 254.1,
         };
         let area = Some((place, RADIUS_M));
-        assert!(in_area(area, [place.x, place.y + 20.0]), "a wave mob");
-        assert!(!in_area(area, [place.x, place.y + 52.0]), "a fort mob");
+        assert!(mob_in_area(area, [place.x, place.y + 20.0]), "a wave mob");
+        assert!(!mob_in_area(area, [place.x, place.y + 52.0]), "a fort mob");
+        assert!(
+            mob_in_area(area, [place.x, place.y + RADIUS_M + 1.0]),
+            "a mob that holds a place just out of the area: the bot swings from the edge"
+        );
+        assert!(
+            !mob_in_area(area, [place.x, place.y + RADIUS_M + STAND_OFF_M]),
+            "the bot at its stand-off would stand on the edge"
+        );
+        assert!(mob_in_area(None, [place.x, place.y + 52.0]), "no area");
+        assert!(
+            in_area(area, [place.x, place.y + 20.0]),
+            "the bot in the area"
+        );
         assert!(
             !in_area(area, [place.x, place.y + RADIUS_M - 1.0]),
-            "the bot at its reach would stand out of the area"
+            "the bot near the edge"
         );
-        assert!(in_area(None, [place.x, place.y + 52.0]), "no area");
     }
 
     /// Live 2026-11-25 Glacial Tarn: a bot 34 m under Commander Loth (x and y within 1 m) does

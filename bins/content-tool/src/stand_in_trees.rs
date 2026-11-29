@@ -22,8 +22,10 @@
 //!   it). Its place in the selector is Inferred. The branch stays inside the officer's own
 //!   `CloseRange` condition (target within 3 m): the slam does not move him in.
 
+use std::collections::{HashMap, HashSet};
+
 use nw_ai::classes::{Class, class_of};
-use nw_ai::data::{Archetype, CageAction, Grid};
+use nw_ai::data::{Archetype, CageAction, DamageTableRows, Grid, ProcWindow};
 use nw_ai::decode::{DecodeError, TreeDecoder};
 use nw_ai::node::{
     ActionTarget, CageParams, CooldownOverride, CooldownSpec, Gates, Motion, NavRayCast,
@@ -432,13 +434,17 @@ const WINDOW_HOMING: &str = "Homing";
 const PARAM_MAX_MOVE_DISTANCE: &str = "MaxMoveDistance";
 const PARAM_MOVE_TO_DISTANCE: &str = "MoveToDistance";
 const PARAM_SHAPE_RADIUS: &str = "MeleeAttackShapeRadius";
+/// The param of a `CAGE-Damage` clip that names its row in the creature's damage table.
+const PARAM_DAMAGE_ROW: &str = "DamageTableRow";
 
 /// Action-list path fragment for shared non-attack baseai lists.
 const BASEAI_LIST_MARKER: &str = "baseai_";
 
 /// Task name fragments that mark non-combat or combo-continuation tasks (skipped as standalone
-/// combat picks).
-const NON_ATTACK_TASK_MARKERS: [&str; 22] = [
+/// combat picks). A `_loop_` task is the held middle of an action that its start task leads
+/// into and its end task leaves: picked alone it never ends (bots, 2026-11-27: an Inquisitor
+/// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
+const NON_ATTACK_TASK_MARKERS: [&str; 23] = [
     "reaction_",
     "breakout",
     "death",
@@ -460,8 +466,17 @@ const NON_ATTACK_TASK_MARKERS: [&str; 22] = [
     "stun",
     "stagger",
     "_end_",
+    "_loop_",
     "_success_",
 ];
+
+/// Whether the grid task of lowercase name `task` is no attack a tree picks by itself
+/// ([`NON_ATTACK_TASK_MARKERS`]).
+fn no_standalone_attack(task: &str) -> bool {
+    NON_ATTACK_TASK_MARKERS
+        .iter()
+        .any(|marker| task.contains(marker))
+}
 
 /// Blackboard keys read by grid-built stand-in trees.
 const BB_FULL_BODY_REACTION: &str = "Full_Body_Reaction";
@@ -511,7 +526,8 @@ const STRAFE_DIR_RATE_DEG: f32 = 90.0;
 /// 2. Binds known sibling trees from `Server.pak` ([`SIBLING_TREES`]).
 /// 3. For any remaining archetype whose grid holds at least one valid attack action for its
 ///    default tags, builds a stand-in tree from `Server.pak`'s `baseai/` sub-trees and the
-///    archetype's own grid actions.
+///    archetype's own grid actions ([`strikes_outside_table`] leaves out the actions of other
+///    creature families; `damage_tables`: the rows of each slice damage table).
 ///
 /// Returns the number of archetypes that received a tree.
 ///
@@ -523,7 +539,19 @@ pub fn fill_missing_trees(
     archetypes: &mut [Archetype],
     grids: &[Grid],
     actions: &[CageAction],
+    damage_tables: &[DamageTableRows],
 ) -> Result<usize, DecodeError> {
+    let rows_of_table: HashMap<NameId, HashSet<String>> = damage_tables
+        .iter()
+        .map(|table| {
+            let rows = table
+                .rows
+                .iter()
+                .map(|row| decoder.name(*row).to_lowercase())
+                .collect();
+            (table.table, rows)
+        })
+        .collect();
     let mut filled = 0;
     for archetype in archetypes.iter_mut() {
         if archetype.trees.iter().any(|tree| tree.tree.is_some()) {
@@ -554,7 +582,12 @@ pub fn fill_missing_trees(
         let Some(grid) = grids.get(grid_index as usize) else {
             continue;
         };
-        if let Some(tree_index) = build_grid_tree(decoder, archetype, grid, actions, &first_path)? {
+        let table_rows = archetype
+            .damage_table_id
+            .and_then(|table| rows_of_table.get(&table));
+        if let Some(tree_index) =
+            build_grid_tree(decoder, archetype, (grid, table_rows), actions, &first_path)?
+        {
             archetype.trees[0].tree = Some(tree_index);
             filled += 1;
         }
@@ -569,10 +602,47 @@ struct GridAttacks {
     melee_range_m: f32,
 }
 
+/// Whether a `CAGE-Damage` clip of `windows` names a row that the creature's damage table, of
+/// the lowercase rows `table_rows`, does not hold ([`nw_content::combat::mob_row_ids`]).
+///
+/// Bug, game VM 2026-11-28: a stand-in tree took every attack of the creature's grid, and a grid
+/// holds the action lists of its whole family. The Upyr meatbag picked the consort's
+/// `Consort_Spell_Beam_Close_Cast` (row `Beam`, 1,870 hits) and the untagged entry of
+/// `Spell_Consume_Meatbag` (`Consume_Player`, 104), the mind thief the consort's beam (357),
+/// Abominable Liang its `Attack`, whose only entry plays the grunts' `Headbutt` (25), and the
+/// cultists the swordsman, shield and summoner attacks (`1H_Sword_Attack1`,
+/// `Damned_Shield_Bash`, `Dynasty_Summoner_Siphon_Swords`: 189; Inferred: from the main quest
+/// cultist of `isabella_solomsq2`, the only cultist slice on a stand-in tree). Their tables lack
+/// those rows, so each hit landed with no row: coefficient 1, physical. Build 25810808: the
+/// cultist's own `Server.pak` tree
+/// (`damned_basebehavior`, branch `Damned1HMeleesmanCombatBehaviorTree` of its `1H_Melee` tag)
+/// and the chaplain's tree pick only the knife and `Cultist_*` tasks, whose rows are all in
+/// `DamnedCultistDamageTable`; and the client logs a row that the table lacks as a failure
+/// (`ActionListComponent::QueryAttackInfo`, `FUN_1448448f0`: "AttackInfo::FillData() failed on
+/// table"). Inferred: a creature's own attacks name rows of its own table. The rows of
+/// `CAGE-RangedAttack` and of spells are left alone: their projectiles and spells may name
+/// tables of their own.
+fn strikes_outside_table(
+    decoder: &TreeDecoder,
+    windows: &[&ProcWindow],
+    table_rows: &HashSet<String>,
+) -> bool {
+    windows
+        .iter()
+        .filter(|window| decoder.name(window.kind) == WINDOW_DAMAGE)
+        .flat_map(|window| &window.params)
+        .filter(|(key, _)| decoder.name(*key) == PARAM_DAMAGE_ROW)
+        .map(|(_, row)| decoder.name(*row))
+        .filter(|row| !row.is_empty())
+        .any(|row| {
+            !nw_content::combat::mob_row_ids(row).any(|id| table_rows.contains(&id.to_lowercase()))
+        })
+}
+
 fn discover_grid_attacks(
     decoder: &TreeDecoder,
     archetype: &Archetype,
-    grid: &Grid,
+    (grid, table_rows): (&Grid, Option<&HashSet<String>>),
     actions: &[CageAction],
 ) -> GridAttacks {
     let has_tag = |tag: NameId| archetype.default_tags.contains(&tag);
@@ -589,25 +659,26 @@ fn discover_grid_attacks(
             continue;
         }
         let task_lower = decoder.name(task_id).to_lowercase();
-        if NON_ATTACK_TASK_MARKERS
-            .iter()
-            .any(|marker| task_lower.contains(marker))
-        {
+        if no_standalone_attack(&task_lower) {
             continue;
         }
         let Some(variant) = action.variant(&has_tag) else {
             continue;
         };
         let weapon_variant = action.weapon_variant(&has_tag);
+        let all_windows: Vec<&ProcWindow> = variant
+            .windows
+            .iter()
+            .chain(weapon_variant.iter().flat_map(|wv| wv.windows.iter()))
+            .collect();
+        if table_rows.is_some_and(|rows| strikes_outside_table(decoder, &all_windows, rows)) {
+            continue;
+        }
         let mut has_damage = false;
         let mut has_ranged = false;
         let mut has_spell = false;
         let mut homing_reach: f32 = 0.0;
         let mut shape_radius: f32 = 0.0;
-        let all_windows = variant
-            .windows
-            .iter()
-            .chain(weapon_variant.iter().flat_map(|wv| wv.windows.iter()));
         for window in all_windows {
             match decoder.name(window.kind) {
                 WINDOW_RANGED => has_ranged = true,
@@ -686,11 +757,11 @@ fn archetype_nav_config(
 fn build_grid_tree(
     decoder: &mut TreeDecoder,
     archetype: &Archetype,
-    grid: &Grid,
+    (grid, table_rows): (&Grid, Option<&HashSet<String>>),
     actions: &[CageAction],
     missing_path: &str,
 ) -> Result<Option<u32>, DecodeError> {
-    let attacks = discover_grid_attacks(decoder, archetype, grid, actions);
+    let attacks = discover_grid_attacks(decoder, archetype, (grid, table_rows), actions);
     if attacks.melee.is_empty() && attacks.ranged_or_spell.is_empty() {
         return Ok(None);
     }
@@ -1385,6 +1456,71 @@ mod unit_tests {
         }
     }
 
+    /// `action` with its clip naming the damage row `row`.
+    fn striking(decoder: &mut TreeDecoder, mut action: CageAction, row: &str) -> CageAction {
+        let param = (decoder.intern(PARAM_DAMAGE_ROW), decoder.intern(row));
+        action.variants[0].windows[0].params.push(param);
+        action
+    }
+
+    /// Build 25810808: `UpyrThrallMeatbagDamageTable` holds `Attack` and no `Beam`; the Upyr
+    /// grid holds the consort's beam; `DryadSoldierDamageTable` holds the base of the
+    /// `Damned_1H_Melee_Heavy_Slash` row its soldier names.
+    #[test]
+    fn a_stand_in_tree_leaves_out_the_strikes_whose_rows_the_creature_s_table_lacks() {
+        const LIST: &str = "upyr/upyr_combat.actionlist";
+        let mut decoder = TreeDecoder::default();
+        let own = make_action(&mut decoder, LIST, "Swipe", WINDOW_DAMAGE, &[]);
+        let own = striking(&mut decoder, own, "Attack");
+        let borrowed = make_action(&mut decoder, LIST, "Beam", WINDOW_DAMAGE, &[]);
+        let borrowed = striking(&mut decoder, borrowed, "Beam");
+        let slash = make_action(&mut decoder, LIST, "Heavy", WINDOW_DAMAGE, &[]);
+        let slash = striking(&mut decoder, slash, "Damned_1H_Melee_Heavy_Slash");
+        let shot = make_action(&mut decoder, LIST, "Shot", WINDOW_RANGED, &[]);
+        let shot = striking(&mut decoder, shot, "Beam");
+        let actions = vec![own, borrowed, slash, shot];
+        let swipe_task = decoder.intern("Meatbag_Attack_Swipe_CAGE_Task");
+        let beam_task = decoder.intern("Consort_Spell_Beam_Close_Cast_CAGE_Task");
+        let heavy_task = decoder.intern("Attack_Heavy_CAGE_Task");
+        let shot_task = decoder.intern("Attack_Shot_CAGE_Task");
+        let mut tasks = vec![
+            (swipe_task, 0),
+            (beam_task, 1),
+            (heavy_task, 2),
+            (shot_task, 3),
+        ];
+        tasks.sort_by_key(|(id, _)| *id);
+        let grid = Grid {
+            path: decoder.intern("upyr/upyr.grid"),
+            animation_database: None,
+            tasks,
+            actions: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let archetype = empty_archetype(&mut decoder, "upyr.dynamicslice", "upyr", Some(0), &[]);
+        let rows: HashSet<String> = ["attack", "damned_1h_melee_heavy"]
+            .map(str::to_owned)
+            .into();
+
+        let attacks = discover_grid_attacks(&decoder, &archetype, (&grid, Some(&rows)), &actions);
+        let mut melee = attacks.melee.clone();
+        melee.sort_unstable();
+        let mut kept = vec![swipe_task, heavy_task];
+        kept.sort_unstable();
+        assert_eq!(melee, kept, "the beam is another family's strike");
+        assert_eq!(
+            attacks.ranged_or_spell,
+            [shot_task],
+            "a shot's row is left alone"
+        );
+        let unknown_table = discover_grid_attacks(&decoder, &archetype, (&grid, None), &actions);
+        assert_eq!(
+            unknown_table.melee.len(),
+            3,
+            "a table without rows leaves all"
+        );
+    }
+
     #[test]
     fn fill_missing_trees_skips_ftue_binds_siblings_and_builds_grid_trees() {
         let mut decoder = TreeDecoder::default();
@@ -1490,7 +1626,7 @@ mod unit_tests {
             ),
         ];
 
-        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions)
+        let filled = fill_missing_trees(&mut decoder, &mut archetypes, &grids, &actions, &[])
             .expect("fill missing trees");
         assert_eq!(filled, 2);
         assert!(
@@ -1524,6 +1660,14 @@ mod tests {
     fn entries() -> Vec<(String, Vec<u8>)> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         server_pak_entries(&repo.join(DEFAULT_SERVER_PAK), &KrakenDecompressor).expect("Server.pak")
+    }
+
+    #[test]
+    fn the_held_middle_and_the_end_of_an_action_are_no_attacks_of_their_own() {
+        assert!(no_standalone_attack("inqcleric_ignite_loop_cage_task"));
+        assert!(no_standalone_attack("inqcleric_ignite_end_cage_task"));
+        assert!(!no_standalone_attack("inqcleric_ignite_start_cage_task"));
+        assert!(!no_standalone_attack("inqcleric_overhead_cage_task"));
     }
 
     #[test]

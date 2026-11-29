@@ -4,6 +4,7 @@
 //! numbers, and reports the free player slots to the login queue.
 
 pub mod config;
+pub mod economy_check;
 pub mod instance_loop;
 pub mod instances;
 pub mod invasions;

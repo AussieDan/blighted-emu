@@ -19,7 +19,7 @@ use nw_messages::{
 use nw_sim_core::player_max_health;
 
 use super::attack::Vitals;
-use super::progression::TerritoryRefusal;
+use super::progression::{TerritoryRefusal, territory_pool_of_standing};
 use super::{Player, SimWorld, send_now};
 
 /// The `m_chosenMagnifyBehavior` retail sends (5 for the new character of newchar 2026-09-18
@@ -305,32 +305,22 @@ impl SimWorld {
                 .masteries
                 .assign(progression, pool, point, points)
                 .map_err(|refusal| format!("{refusal:?}")),
-            // The pool holds its `InitialPoints` and one point per standing rank of its
-            // territory (Inferred: the rank table names no points), at most its `PointCap`.
-            PointsClientMsg::SpendTerritoryStandingPoint { pool, point, .. } => {
-                let rules = &progression.points;
-                match (rules.territory_pool(pool), rules.territory_bonus(point)) {
-                    (Some(territory), Some(bonus)) if bonus.pool == pool => {
-                        let ranks = progression
-                            .categorical(&territory.territory)
-                            .map_or(0, |standing| {
-                                standing.rank_of(player.masteries.experience(standing)).0
-                            });
-                        let available = territory
-                            .initial
-                            .saturating_add(u32::from(ranks))
-                            .min(territory.cap);
-                        player.masteries.spend_territory_point(
-                            pool,
-                            point,
-                            bonus.max_level,
-                            available,
-                        )
-                    }
-                    _ => Err(TerritoryRefusal::NoSuchBonus),
+            PointsClientMsg::SpendTerritoryStandingPoint {
+                standing, point, ..
+            } => match territory_pool_of_standing(progression, standing) {
+                Some((pool, territory)) => {
+                    let rank = player.masteries.rank(progression, &territory.territory);
+                    player.masteries.spend_territory_point(
+                        &progression.points,
+                        pool,
+                        point,
+                        rank,
+                        territory.points_at(rank),
+                    )
                 }
-                .map_err(|refusal| format!("{refusal:?}"))
+                None => Err(TerritoryRefusal::NoSuchBonus),
             }
+            .map_err(|refusal| format!("{refusal:?}")),
             PointsClientMsg::ApplyAbilityPoints { .. } => {
                 player.masteries.apply();
                 Ok(())
@@ -562,6 +552,7 @@ mod tests {
 
         use crate::world::tests::messages_to;
 
+        use nw_content::character_points::TERRITORY_CATEGORY;
         use nw_content::progression::Progression;
         use nw_formats::objectstream::lowercase_crc32;
         use nw_messages::{
@@ -734,7 +725,7 @@ mod tests {
         #[test]
         fn a_territory_experience_point_raises_the_share_in_its_territory() {
             use nw_content::character_points::{
-                TERRITORY_EXPERIENCE_BONUS, territory_experience_share,
+                TERRITORY_EXPERIENCE_BONUS, TerritoryBonusRow, territory_experience_share,
             };
             /// Retail territory 12 (its standing progression and bonus pool).
             const TERRITORY: u16 = 12;
@@ -753,7 +744,13 @@ mod tests {
             );
             progression.points = progression_rules().with_territory_pools(
                 [(POOL, POINT_CAP, Some(INITIAL_POINTS))],
-                [(TERRITORY_EXPERIENCE_BONUS, POOL, BONUS_MAX_LEVEL)],
+                [TerritoryBonusRow {
+                    id: TERRITORY_EXPERIENCE_BONUS,
+                    category: Some(TERRITORY_CATEGORY),
+                    max_level: BONUS_MAX_LEVEL,
+                    do_not_spend_point: None,
+                    required_rank: None,
+                }],
             );
             world.content = Arc::new(PlayerContent {
                 progression,
@@ -773,13 +770,85 @@ mod tests {
                 &connection(PLAYER),
                 PointsClientMsg::SpendTerritoryStandingPoint {
                     header: HEADER,
-                    pool: lowercase_crc32(POOL),
+                    standing: lowercase_crc32(TERRITORY_ID),
                     point: lowercase_crc32(TERRITORY_EXPERIENCE_BONUS),
                 },
             );
             assert!((share(&world) - territory_experience_share(1)).abs() < f64::EPSILON);
             world.territory_changed(entity, TERRITORY, false);
             assert!(share(&world).abs() < f64::EPSILON, "outside the territory");
+        }
+
+        #[test]
+        fn the_retail_house_ownership_spend_names_the_standing_and_is_kept() {
+            use nw_content::character_points::{TerritoryBonusRow, territory_pool_crc};
+            use nw_content::progression::ProgressionSource;
+            /// Retail `MSQ10-lv40` at 1,789,576,112 s: the 4040 of `TB_PurchaseHouse` in
+            /// territory 2 names the standing `0x1ad5be0d` (the CRC of `2`); the point list
+            /// then holds the entry in pool `0xcbb03582` (`TerritoryRankBonus_2`).
+            const RETAIL_STANDING: u32 = 0x1ad5_be0d;
+            const RETAIL_POOL: u32 = 0xcbb0_3582;
+            const RETAIL_HOUSE_POINT: u32 = 0x39fc_f8b5;
+            const TERRITORY_ID: &str = "2";
+            const POOL: &str = "TerritoryRankBonus_2";
+            const POINT_CAP: i64 = 300;
+            const STANDING_RANK_XP: i64 = 100;
+            const STANDING_MAX_LEVEL: i64 = 300;
+            /// The retail `TB_PurchaseHouse` row (content bundle 25810808).
+            const PURCHASE_HOUSE: TerritoryBonusRow<'static> = TerritoryBonusRow {
+                id: "TB_PurchaseHouse",
+                category: Some(TERRITORY_CATEGORY),
+                max_level: 1,
+                do_not_spend_point: Some("TRUE"),
+                required_rank: Some(1),
+            };
+            assert_eq!(lowercase_crc32(TERRITORY_ID), RETAIL_STANDING);
+            assert_eq!(territory_pool_crc(TERRITORY_ID), RETAIL_POOL);
+            assert_eq!(lowercase_crc32(PURCHASE_HOUSE.id), RETAIL_HOUSE_POINT);
+            let mut world = world();
+            let mut progression = progression().with_progressions([ProgressionSource {
+                id: TERRITORY_ID.to_owned(),
+                max_level: STANDING_MAX_LEVEL,
+                auto_rank_up: true,
+                ranks: (0..STANDING_MAX_LEVEL)
+                    .map(|rank| (rank, STANDING_RANK_XP))
+                    .collect(),
+            }]);
+            progression.points = progression_rules()
+                .with_territory_pools([(POOL, POINT_CAP, None)], [PURCHASE_HOUSE]);
+            let standing = progression
+                .categorical(TERRITORY_ID)
+                .expect("the standing")
+                .clone();
+            world.content = Arc::new(PlayerContent {
+                progression,
+                ..PlayerContent::default()
+            });
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let spend = |world: &mut SimWorld| {
+                world.points_call(
+                    &connection(PLAYER),
+                    PointsClientMsg::SpendTerritoryStandingPoint {
+                        header: HEADER,
+                        standing: RETAIL_STANDING,
+                        point: RETAIL_HOUSE_POINT,
+                    },
+                );
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .masteries
+                    .carried_territory_points()
+            };
+            assert_eq!(spend(&mut world), [], "standing rank 0: refused");
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .masteries
+                .set(&standing, standing.experience_for_rank(1));
+            assert_eq!(spend(&mut world), [(RETAIL_POOL, RETAIL_HOUSE_POINT, 1)]);
         }
 
         #[test]

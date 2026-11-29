@@ -74,13 +74,15 @@ pub enum PointsClientMsg {
         ability: u32,
     },
     /// 4040: spend one territory standing point of a territory pool (retail
-    /// `refining_all_stations_single_batch_territorylvlup`: two big-endian `u32`s, the pool
-    /// and the progression point; three spends of one session share the pool).
+    /// `refining_all_stations_single_batch_territorylvlup`: two big-endian `u32`s, the
+    /// territory standing and the progression point; three spends of one session share the
+    /// standing).
     SpendTerritoryStandingPoint {
         /// The header.
         header: FacetHeader,
-        /// The territory pool (CRC-32 of its lowercase id).
-        pool: u32,
+        /// The territory standing: the CRC-32 of its `CategoricalProgressionId` (retail
+        /// `0xd65a1577` is `11`; the point list names the pool `TerritoryRankBonus_11` instead).
+        standing: u32,
         /// The progression point (CRC-32 of the lowercase `ProgressionPointId`).
         point: u32,
     },
@@ -137,7 +139,7 @@ impl PointsClientMsg {
             SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX => read(|header, reader| {
                 Ok(Self::SpendTerritoryStandingPoint {
                     header,
-                    pool: reader.u32()?,
+                    standing: reader.u32()?,
                     point: reader.u32()?,
                 })
             }),
@@ -201,11 +203,11 @@ impl PointsClientMsg {
             }
             Self::SpendTerritoryStandingPoint {
                 header,
-                pool,
+                standing,
                 point,
             } => {
                 header.write(&mut writer);
-                writer.u32(*pool).u32(*point);
+                writer.u32(*standing).u32(*point);
             }
             Self::MasteryTreeRespec {
                 header,
@@ -351,12 +353,12 @@ mod tests {
     }
 
     /// Retail 4040 arguments (territory level-up ledger): one pool, three points.
-    const RETAIL_TERRITORY_POOL: u32 = 0xd65a_1577;
+    const RETAIL_TERRITORY_STANDING: u32 = 0xd65a_1577;
 
     #[test]
     fn the_retail_territory_spend_reads_and_writes_back() {
         for point in [0x68c1_f9aa_u32, 0xb945_4238, 0xfa6c_80ba] {
-            let mut arguments = RETAIL_TERRITORY_POOL.to_be_bytes().to_vec();
+            let mut arguments = RETAIL_TERRITORY_STANDING.to_be_bytes().to_vec();
             arguments.extend_from_slice(&point.to_be_bytes());
             let call = PointsClientMsg::decode(
                 SPEND_TERRITORY_STANDING_POINT_TYPE_INDEX,
@@ -368,7 +370,7 @@ mod tests {
                 call,
                 PointsClientMsg::SpendTerritoryStandingPoint {
                     header: header(),
-                    pool: RETAIL_TERRITORY_POOL,
+                    standing: RETAIL_TERRITORY_STANDING,
                     point,
                 }
             );

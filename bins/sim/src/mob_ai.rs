@@ -145,6 +145,12 @@ const REACH_RECHECK_M: f32 = FLOOR_STEP_M;
 const PATH_RECHECK_M: f32 = 3.0;
 /// The least time between two way searches of one mob, ms (our engineering limit).
 const PATH_RETRY_MS: u64 = 1_000;
+/// Each way search in a row that finds no whole way to about the same goal doubles the wait of
+/// its mob before the next one, at most this many times (our engineering limit: 8 s at the
+/// most, so a mob still finds a way soon after one opens). Measured on the game VM 2026-11-28:
+/// 287 mobs that could not walk home asked once a second each, a search with no way walks all
+/// its cells, and the searches held 7.9 of 8 cores with no player online.
+const PATH_BACKOFF_DOUBLINGS: u32 = 3;
 /// A mob with a goal that stays within [`STALL_REACH_M`] of one place this long has stalled, ms
 /// (our engineering limit: twice the way search's retry time).
 const STALL_MS: u64 = 2_000;
@@ -1561,6 +1567,11 @@ struct MindState {
     path: Option<PathPlan>,
     /// When it may search for a way again.
     next_path_ms: u64,
+    /// Its way searches in a row that found no whole way to about `missed_goal`
+    /// ([`PATH_BACKOFF_DOUBLINGS`]).
+    path_misses: u32,
+    /// The goal of its last way search that found no whole way.
+    missed_goal: Option<Position>,
     /// The way search it asked off the tick and waits for.
     pending_path: Option<PendingPath>,
     /// Its places of the way out of a fight, for its way home ([`TRAIL_STEP_M`]).
@@ -1696,10 +1707,12 @@ enum PathPurpose {
     Way,
 }
 
-/// A way search a mob asked off the tick: the ask's id, what for, and from and to where.
+/// A way search a mob asked off the tick: the ask's id, when it asked, what for, and from and
+/// to where.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingPath {
     id: u64,
+    asked_ms: u64,
     purpose: PathPurpose,
     from: Position,
     to: Position,
@@ -1871,14 +1884,20 @@ impl MindState {
         if to_a_place && at_way_end {
             return true;
         }
-        self.next_path_ms = 0;
+        // A stall asks for a new way at once, but not while the searches find none.
+        if self.path_misses == 0 {
+            self.next_path_ms = 0;
+        }
         self.plan_way(ai, around, at, goal);
         false
     }
 
     /// A way search from `from` to `to` for `purpose`: in this step without a pool of
     /// `around` (its way), else off the tick (`None`: the answer comes in a later tick,
-    /// [`TreeMind::path_answered`]). The mob's next search waits [`PATH_RETRY_MS`].
+    /// [`TreeMind::path_answered`]). The mob's next search waits [`PATH_RETRY_MS`], longer after
+    /// searches that found no whole way to about the same goal ([`Self::search_ended`]). An ask
+    /// that got no answer in its life ([`PATH_ASK_LIFE`]: a full pool dropped it) counts as a
+    /// search that found no way, so a full pool gets fewer asks.
     fn ask_path(
         &mut self,
         around: &Surroundings<'_>,
@@ -1887,12 +1906,27 @@ impl MindState {
         to: Position,
         max_slope: Option<f32>,
     ) -> Option<Option<PathPlan>> {
-        self.next_path_ms = around.now_ms + PATH_RETRY_MS;
+        if let Some(lost) = self
+            .pending_path
+            .take_if(|ask| around.now_ms.saturating_sub(ask.asked_ms) >= PATH_RETRY_MS)
+        {
+            self.search_ended(lost.to, false);
+        }
+        if self
+            .missed_goal
+            .is_some_and(|missed| missed.horizontal_distance(to) > PATH_RECHECK_M)
+        {
+            self.path_misses = 0;
+            self.missed_goal = None;
+        }
+        let wait_ms = PATH_RETRY_MS << self.path_misses.min(PATH_BACKOFF_DOUBLINGS);
+        self.next_path_ms = around.now_ms + wait_ms;
         let Some(paths) = around.paths else {
             return Some(find_path(around.ground, from, to, max_slope, self.off_map));
         };
         self.pending_path = Some(PendingPath {
             id: paths.ask(around.entity, from, to, max_slope, self.off_map),
+            asked_ms: around.now_ms,
             purpose,
             from,
             to,
@@ -1918,19 +1952,33 @@ impl MindState {
             return last;
         }
         match self.ask_path(around, PathPurpose::Reach, at, to, max_slope) {
-            Some(plan) => (self.reach_found(plan), PATH_RECHECK_M),
+            Some(plan) => (self.reach_found(to, plan), PATH_RECHECK_M),
             None => last,
         }
     }
 
-    /// Takes the way of a reach search: whether it ends at the target, and then the way to walk.
-    fn reach_found(&mut self, plan: Option<PathPlan>) -> bool {
+    /// Takes the way of a reach search to `to`: whether it ends at the target, and then the way
+    /// to walk.
+    fn reach_found(&mut self, to: Position, plan: Option<PathPlan>) -> bool {
         let plan = plan.filter(|plan| plan.complete);
         let reachable = plan.is_some();
+        self.search_ended(to, reachable);
         if reachable {
             self.path = plan;
         }
         reachable
+    }
+
+    /// A way search to `goal` ended: one that `found` a whole way ends the longer waits, one
+    /// that found none makes the next wait longer ([`PATH_BACKOFF_DOUBLINGS`]).
+    fn search_ended(&mut self, goal: Position, found: bool) {
+        if found {
+            self.path_misses = 0;
+            self.missed_goal = None;
+        } else {
+            self.path_misses = self.path_misses.saturating_add(1);
+            self.missed_goal = Some(goal);
+        }
     }
 
     /// A way from `at` to `goal` when the straight move failed ([`Self::way_found`]). `false`
@@ -1961,6 +2009,7 @@ impl MindState {
     /// map either, it walks its trail of the way out back. Whether it has a way, or searches on.
     fn way_found(&mut self, ai: &MobAi, goal: Position, plan: Option<PathPlan>) -> bool {
         let complete = plan.as_ref().is_some_and(|plan| plan.complete);
+        self.search_ended(goal, complete);
         if !complete && !self.off_map && self.resetting(ai) {
             self.off_map = true;
             self.next_path_ms = 0;
@@ -2959,6 +3008,8 @@ impl TreeMind {
                 root: None,
                 path: None,
                 next_path_ms: 0,
+                path_misses: 0,
+                missed_goal: None,
                 pending_path: None,
                 trail: Vec::new(),
                 target: None,
@@ -3553,7 +3604,7 @@ impl TreeMind {
         };
         match pending.purpose {
             PathPurpose::Reach => {
-                let reachable = state.reach_found(answer.plan);
+                let reachable = state.reach_found(pending.to, answer.plan);
                 state.reach = Some(ReachCheck {
                     from: pending.from,
                     to: pending.to,
@@ -5912,6 +5963,85 @@ mod tests {
         assert!(nearest <= TEST_REACH_M, "it got to its target: {nearest}");
     }
 
+    /// A wall all around the mob: no way leads to a goal outside.
+    struct Walled;
+
+    impl Ground for Walled {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(START.z)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            const WALL_M: f32 = 3.0;
+            (feet.x - START.x).abs().max((feet.y - START.y).abs()) >= WALL_M
+        }
+    }
+
+    /// One search a second would be 60 in the minute of [`walled_searches`]; with the doubled
+    /// waits (1, 2, 4, then 8 s) about 9.
+    const MOST_WALLED_SEARCHES: u32 = 12;
+
+    /// A minute of a mob behind [`Walled`] that wants to its target outside: how many way
+    /// searches it asked a pool whose asks live `life`, and its searches in a row with no way
+    /// at the end.
+    fn walled_searches(life: std::time::Duration) -> (u32, u32) {
+        const STEP_MS: usize = 33;
+        const UNTIL_MS: u64 = 60_000;
+        let ai = test_ai(&[]);
+        let seen = [Seen {
+            entity: 7,
+            position: east(14.0),
+        }];
+        let pool = PathPool::new(std::sync::Arc::new(Walled), 1, life).expect("a pool");
+        let around = |now_ms| Surroundings {
+            now_ms,
+            seen: &seen,
+            ground: &Walled,
+            health_share: 1.0,
+            entity: 1,
+            tagged: &[],
+            held: None,
+            paths: Some(&pool),
+        };
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let mut asks = 0;
+        for now_ms in (0..UNTIL_MS).step_by(STEP_MS) {
+            let pending = mind.state.pending_path;
+            mind.step(&ai, &mut at, &around(now_ms));
+            if mind
+                .state
+                .pending_path
+                .is_some_and(|ask| Some(ask) != pending)
+            {
+                asks += 1;
+                if !life.is_zero() {
+                    mind.path_answered(&ai, first_answer(&pool));
+                }
+            }
+        }
+        (asks, mind.state.path_misses)
+    }
+
+    /// Game VM 2026-11-28: mobs that found no way asked once a second for hours.
+    #[test]
+    fn way_searches_that_find_no_way_come_less_and_less_often() {
+        let (asks, misses) = walled_searches(PATH_ASK_LIFE);
+        assert!(asks > 0, "it searched");
+        assert!(asks <= MOST_WALLED_SEARCHES, "{asks} searches in a minute");
+        assert!(misses >= PATH_BACKOFF_DOUBLINGS);
+    }
+
+    /// Game VM 2026-11-28: a full pool dropped 98 of 100 asks as too old, the mobs got no
+    /// answer and each asked again every second.
+    #[test]
+    fn way_searches_that_get_no_answer_come_less_and_less_often() {
+        let (asks, misses) = walled_searches(std::time::Duration::ZERO);
+        assert!(asks > 0, "it searched");
+        assert!(asks <= MOST_WALLED_SEARCHES, "{asks} searches in a minute");
+        assert!(misses >= PATH_BACKOFF_DOUBLINGS);
+    }
+
     #[test]
     fn a_stalled_move_searches_again_and_a_move_to_a_place_at_a_partial_way_s_end_fails() {
         let ai = test_ai(&[]);
@@ -6041,6 +6171,7 @@ mod tests {
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let pending = PendingPath {
             id: ASK,
+            asked_ms: 0,
             purpose: PathPurpose::Way,
             from: START,
             to: east(14.0),

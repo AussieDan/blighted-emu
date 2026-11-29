@@ -42,6 +42,20 @@ pub struct AdminConfig {
     pub studio: Option<StudioConfig>,
     /// Who may use the site; without it, local mode.
     pub access: Option<AccessConfig>,
+    /// The staff pages (reports, world audit, staff actions); without it their routes are 404.
+    pub staff: Option<StaffConfig>,
+}
+
+/// `[staff]`: the world database of the staff pages. The world is the one of `[live]`, and the
+/// staff holds, bans and closed reports are in the global database of `[access]`, so both are
+/// needed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaffConfig {
+    /// The world database of the `[live]` world, as in `config/sim.toml`.
+    pub world_database: DatabaseConfig,
+    /// Name of the variable that holds the world database password.
+    pub world_database_password_env: String,
 }
 
 /// The access part of the configuration (admin studio spec sections 4 and 9).
@@ -336,6 +350,16 @@ pub fn load_admin_config(path: &Path) -> Result<AdminConfig, AdminConfigError> {
         return Err(AdminConfigError::Invalid {
             key: "studio.restart_timeout_s",
             reason: "must be at least 1",
+        });
+    }
+    let global_database = config
+        .access
+        .as_ref()
+        .is_some_and(|access| access.global_database.is_some());
+    if config.staff.is_some() && (config.live.is_none() || !global_database) {
+        return Err(AdminConfigError::Invalid {
+            key: "staff",
+            reason: "needs [live] (the world and the sims) and [access] global_database",
         });
     }
     if let Some(live) = &config.live {
@@ -664,6 +688,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The `[staff]` section of the tests.
+    const STAFF: &str = "\n[staff]\nworld_database_password_env = \"NW_SECRET_WORLD_DATABASE_PASSWORD\"\nworld_database = { url = \"postgres://nw@127.0.0.1:5432/nw_world\", max_connections = 2 }\n";
+    /// A local-mode `[access]` with the global database of the tests.
+    const LOCAL_ACCESS_WITH_DATABASE: &str = "mode = \"local\"\nglobal_database_password_env = \"NW_SECRET_GLOBAL_DATABASE_PASSWORD\"\nglobal_database = { url = \"postgres://nw@127.0.0.1:5432/nw_global\", max_connections = 2 }\n";
+
+    #[test]
+    fn staff_pages_need_the_global_database() {
+        let without = format!("{}{STAFF}", committed());
+        assert!(matches!(
+            load_text(&without),
+            Err(AdminConfigError::Invalid { key: "staff", .. })
+        ));
+        let with = format!(
+            "{}{STAFF}",
+            committed().replace("mode = \"local\"\n", LOCAL_ACCESS_WITH_DATABASE)
+        );
+        let config = load_text(&with).expect("staff config");
+        assert_eq!(
+            config.staff.expect("staff").world_database_password_env,
+            "NW_SECRET_WORLD_DATABASE_PASSWORD"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::id::BusId;
-use crate::message::Point;
+use crate::message::{Point, StaffHolds};
 
 /// One GM command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,6 +170,33 @@ pub enum AdminAction {
         /// How many Marks of Fortune.
         amount: i64,
     },
+    /// Sends a staff warning to the player of a character as a system chat line:
+    /// [`AdminReply::Done`] when it is on the sim, [`AdminReply::NotMine`] when not.
+    WarnCharacter {
+        /// The character (world database).
+        character: Uuid,
+        /// The warning.
+        text: String,
+    },
+    /// Gives every player of an account on the sim these staff holds (they replace the holds
+    /// it had): [`AdminReply::Done`] when one was here, [`AdminReply::NotMine`] when none was.
+    SetHolds {
+        /// The account (global database).
+        account: Uuid,
+        /// The holds.
+        holds: StaffHolds,
+    },
+    /// Takes coins and items from the player of a character, all or nothing (a staff
+    /// rollback): [`AdminReply::Failed`] when it holds too few, [`AdminReply::NotMine`] when it
+    /// is not on the sim.
+    TakeGoods {
+        /// The character (world database).
+        character: Uuid,
+        /// Coins, hundredths.
+        coins: u64,
+        /// Item ids and counts, taken from the bag.
+        items: Vec<(String, u32)>,
+    },
 }
 
 /// One running event of a sim.
@@ -284,6 +311,22 @@ mod tests {
             AdminAction::SetAzoth {
                 entity: 7,
                 azoth: 2_500,
+            },
+            AdminAction::WarnCharacter {
+                character: Uuid::from_u128(3),
+                text: "stop spamming".to_owned(),
+            },
+            AdminAction::SetHolds {
+                account: Uuid::from_u128(4),
+                holds: StaffHolds {
+                    chat_muted_until_ms: Some(1_800_000_000_000),
+                    jailed_until_ms: None,
+                },
+            },
+            AdminAction::TakeGoods {
+                character: Uuid::from_u128(3),
+                coins: 1_000,
+                items: vec![("OreT1".to_owned(), 4)],
             },
         ] {
             let command = AdminCommand {

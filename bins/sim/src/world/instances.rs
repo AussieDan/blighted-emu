@@ -746,16 +746,21 @@ impl SimWorld {
         self.push_arena_change(entity);
     }
 
-    /// The arena match the director opened for player `entity`: it goes there at once (its
-    /// client confirmed the matchmaking login, 5450) at the spot `spot` of its seat `seat` (arena
-    /// flow study: retail moved the player right after the 5450, with no 946 between).
+    /// The match the director opened for player `entity`: it goes there at once (its client
+    /// confirmed the matchmaking login, 5450) at the spot of its seat, both in `arena` (arena
+    /// flow study: retail moved the player right after the 5450, with no 946 between). A match
+    /// without an arena seat (a random expedition) takes the player to the game mode's own spot.
+    ///
+    /// Bug, game VM 2026-11-28 and PC: a random expedition match gave every player an arena
+    /// seat. In the expedition's instance each player joined an arena match that does not
+    /// exist, not the expedition: its participant state named no expedition and the run could
+    /// not be played.
     pub(super) fn enter_match(
         &mut self,
         entity: Entity,
         (instance, sim, phase): (Uuid, SimSlot, u64),
         crc: u32,
-        seat: ArenaSeat,
-        spot: Position,
+        arena: Option<(ArenaSeat, Position)>,
         now_ms: u64,
     ) {
         let activated_ns = unix_ns(self.server_ms);
@@ -769,7 +774,7 @@ impl SimWorld {
             crc,
             activated_ns,
             mutation_difficulty: None,
-            arena: Some((seat, spot)),
+            arena,
         });
         self.teleport_in(entity, now_ms);
     }

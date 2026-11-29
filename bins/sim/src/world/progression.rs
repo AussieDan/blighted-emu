@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nw_bus::AdminReply;
+use nw_content::character_points::{CharacterPoints, TerritoryPool, territory_pool_crc};
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION, Mastery, Progression};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::FIRST_VERSION;
@@ -38,8 +39,10 @@ const TERRITORY_POINT_MAX: u16 = 14;
 /// Why a territory standing point was not spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerritoryRefusal {
-    /// The bonus is not one of the pool's, or the pool is no territory's.
+    /// The bonus is no territory bonus, or the standing is no territory's.
     NoSuchBonus,
+    /// The standing rank is below the bonus's `RequiredCategoricalProgressionLevel`.
+    RankTooLow,
     /// Every point the pool holds is spent.
     NoPointLeft,
     /// The bonus holds its most points.
@@ -534,29 +537,51 @@ impl Masteries {
             .collect()
     }
 
-    /// Spends one territory standing point (4040) on bonus `point` of `pool`, whose `MaxLevel`
-    /// is `max_level`, while the pool holds `available` points in all: the bonus holds at most
-    /// `max_level` and [`TERRITORY_POINT_MAX`] points (3681 note), and the points spent in the
-    /// pool stay at most `available`. A spent point's state goes out with the next bundle's
-    /// whole point list.
-    pub(super) fn spend_territory_point(
-        &mut self,
-        pool: u32,
-        point: u32,
-        max_level: u16,
-        available: u32,
-    ) -> Result<(), TerritoryRefusal> {
-        let spent = self
-            .territory_points
+    /// The points spent in territory pool `pool` on bonuses that use a point (`spends_point`
+    /// of `rules`; a bonus the content does not know counts, Inferred: a saved point of an
+    /// older content).
+    fn paid_in(&self, rules: &CharacterPoints, pool: u32) -> u32 {
+        self.territory_points
             .iter()
             .filter(|entry| entry.pool == pool)
-            .fold(0_u32, |sum, entry| {
-                sum.saturating_add(u32::from(entry.level))
-            });
-        if spent >= available {
+            .filter(|entry| {
+                rules
+                    .territory_bonus(entry.point)
+                    .is_none_or(|bonus| bonus.spends_point)
+            })
+            .fold(0, |sum, entry| sum.saturating_add(u32::from(entry.level)))
+    }
+
+    /// The unspent points of territory pool `pool`, which holds `available` points in all.
+    fn territory_unspent(&self, rules: &CharacterPoints, pool: u32, available: u32) -> u16 {
+        u16::try_from(available.saturating_sub(self.paid_in(rules, pool))).unwrap_or(u16::MAX)
+    }
+
+    /// Spends one territory standing point (4040) on bonus `point` of `pool` at standing rank
+    /// `rank`, while the pool holds `available` points in all: the bonus needs its
+    /// `RequiredCategoricalProgressionLevel`, holds at most its `MaxLevel` and
+    /// [`TERRITORY_POINT_MAX`] points (3681 note), and the paid points of the pool stay at most
+    /// `available`; a bonus with `DoNotSpendPoint` uses none. Retail answered a paid bonus with
+    /// the pool counts and the point list, a free one (`TB_PurchaseHouse`) with the point list
+    /// alone (`MSQ10-lv40` at 1,789,576,112 s): the next bundle does the same.
+    pub(super) fn spend_territory_point(
+        &mut self,
+        rules: &CharacterPoints,
+        pool: u32,
+        point: u32,
+        rank: u16,
+        available: u32,
+    ) -> Result<(), TerritoryRefusal> {
+        let bonus = rules
+            .territory_bonus(point)
+            .ok_or(TerritoryRefusal::NoSuchBonus)?;
+        if rank < bonus.required_rank {
+            return Err(TerritoryRefusal::RankTooLow);
+        }
+        if bonus.spends_point && self.paid_in(rules, pool) >= available {
             return Err(TerritoryRefusal::NoPointLeft);
         }
-        let most = max_level.min(TERRITORY_POINT_MAX);
+        let most = bonus.max_level.min(TERRITORY_POINT_MAX);
         match self
             .territory_points
             .iter_mut()
@@ -570,6 +595,9 @@ impl Masteries {
                 point,
                 level: 1,
             }),
+        }
+        if bonus.spends_point {
+            self.assigned.insert(pool);
         }
         self.territory_changed = true;
         Ok(())
@@ -793,21 +821,34 @@ impl Masteries {
         (0..self.entries.len()).filter_map(|index| self.wire_entry(progression, index))
     }
 
-    /// One weapon point pool per weapon mastery with a rank: one point per rank, less the
-    /// assigned ones. A tradeskill has no pool. The territory pools with a spent point
-    /// follow: the content holds no territory pools, so their unspent count is Unknown
-    /// and 0 is sent.
+    /// In list order, one point pool per weapon mastery with a rank (one point per rank, less
+    /// the assigned ones) and per territory standing with a rank (its territory pool's points,
+    /// less the paid ones: Observed, retail `MSQ10-lv40` listed the pools of the five ranked
+    /// territories among the weapon pools, territory 2 at rank 8 with 8 unspent points). A
+    /// tradeskill has no pool. A territory pool with a spent point that no ranked standing
+    /// lists follows with 0.
     fn pools(&self, progression: &Progression) -> Vec<PointPool> {
+        let rules = &progression.points;
         let mut pools: Vec<PointPool> = self
             .wire_entries(progression)
             .filter(|entry| entry.rank > 0)
-            .filter(|entry| progression.mastery_by_crc(entry.progression_id).is_some())
-            .map(|entry| PointPool {
-                pool: entry.progression_id,
-                count: entry
-                    .rank
-                    .saturating_sub(self.assigned_in(entry.progression_id)),
-                category: PoolCategory::Weapon,
+            .filter_map(|entry| {
+                if progression.mastery_by_crc(entry.progression_id).is_some() {
+                    return Some(PointPool {
+                        pool: entry.progression_id,
+                        count: entry
+                            .rank
+                            .saturating_sub(self.assigned_in(entry.progression_id)),
+                        category: PoolCategory::Weapon,
+                    });
+                }
+                let (pool, territory) =
+                    territory_pool_of_standing(progression, entry.progression_id)?;
+                Some(PointPool {
+                    pool,
+                    count: self.territory_unspent(rules, pool, territory.points_at(entry.rank)),
+                    category: PoolCategory::Territory,
+                })
             })
             .collect();
         for entry in &self.territory_points {
@@ -821,6 +862,19 @@ impl Masteries {
         }
         pools
     }
+}
+
+/// The territory standing bonus pool of territory standing `standing` (the CRC-32 of its
+/// `CategoricalProgressionId`) and the pool's wire id. Observed: a client's 4040 names the
+/// standing (retail `MSQ10-lv40` at 1,789,576,112 s: `0x1ad5be0d`, the CRC of `2`), the point
+/// list names the pool (`0xcbb03582`, the CRC of `TerritoryRankBonus_2`).
+pub(super) fn territory_pool_of_standing(
+    progression: &Progression,
+    standing: u32,
+) -> Option<(u32, &TerritoryPool)> {
+    let territory = progression.categorical_by_crc(standing)?;
+    let pool = territory_pool_crc(&territory.id);
+    Some((pool, progression.points.territory_pool(pool)?))
 }
 
 /// The version of a full list after `last`: the first one, or the one above `last`.
@@ -965,6 +1019,9 @@ mod tests {
     use nw_bus::{AdminAction, AdminCommand};
     use uuid::Uuid;
 
+    use nw_content::character_points::{TERRITORY_CATEGORY, TerritoryBonusRow};
+    use nw_content::progression::ProgressionSource;
+
     use super::*;
     use crate::player_content::PlayerContent;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
@@ -984,15 +1041,51 @@ mod tests {
         )
     }
 
+    /// Retail territory 2: its standing and its bonus pool (content bundle 25810808).
+    const TERRITORY: &str = "2";
+    const TERRITORY_POOL: &str = "TerritoryRankBonus_2";
+    /// The retail rows (content bundle 25810808) of two paid bonuses and the free one.
+    const GAIN_STANDING: TerritoryBonusRow<'static> = TerritoryBonusRow {
+        id: "TB_GainStanding",
+        category: Some(TERRITORY_CATEGORY),
+        max_level: 102,
+        do_not_spend_point: None,
+        required_rank: None,
+    };
+    const GAIN_STORAGE: TerritoryBonusRow<'static> = TerritoryBonusRow {
+        id: "TB_GainStorage",
+        category: Some(TERRITORY_CATEGORY),
+        max_level: 15,
+        do_not_spend_point: None,
+        required_rank: None,
+    };
+    const PURCHASE_HOUSE: TerritoryBonusRow<'static> = TerritoryBonusRow {
+        id: "TB_PurchaseHouse",
+        category: Some(TERRITORY_CATEGORY),
+        max_level: 1,
+        do_not_spend_point: Some("TRUE"),
+        required_rank: Some(1),
+    };
+
+    /// The bonus rules of territory 2.
+    fn territory_rules() -> CharacterPoints {
+        CharacterPoints::default().with_territory_pools(
+            [(TERRITORY_POOL, 300, None)],
+            [GAIN_STANDING, GAIN_STORAGE, PURCHASE_HOUSE],
+        )
+    }
+
     #[test]
     fn territory_points_spend_to_the_cap_and_are_carried() {
-        const POOL: u32 = 0xd65a_1577;
-        const POINT: u32 = 0x1234_5678;
+        let pool = territory_pool_crc(TERRITORY);
+        let point = lowercase_crc32(GAIN_STANDING.id);
+        let rules = territory_rules();
         let progression = progression();
         const AVAILABLE: u32 = 30;
+        const RANK: u16 = 30;
         let mut masteries = Masteries::default();
         assert_eq!(
-            masteries.spend_territory_point(POOL, POINT, TERRITORY_POINT_MAX, AVAILABLE),
+            masteries.spend_territory_point(&rules, pool, point, RANK, AVAILABLE),
             Ok(())
         );
         let (_, pools) = masteries.take_change(&progression);
@@ -1003,8 +1096,8 @@ mod tests {
                 1,
                 &[],
                 &[PointEntry {
-                    pool: POOL,
-                    point: POINT,
+                    pool,
+                    point,
                     level: 1,
                 }]
             )
@@ -1013,25 +1106,25 @@ mod tests {
         assert_eq!(masteries.take_change(&progression), (None, None));
         for _ in 1..TERRITORY_POINT_MAX {
             assert_eq!(
-                masteries.spend_territory_point(POOL, POINT, TERRITORY_POINT_MAX, AVAILABLE),
+                masteries.spend_territory_point(&rules, pool, point, RANK, AVAILABLE),
                 Ok(())
             );
         }
         assert_eq!(
-            masteries.spend_territory_point(POOL, POINT, TERRITORY_POINT_MAX, AVAILABLE),
+            masteries.spend_territory_point(&rules, pool, point, RANK, AVAILABLE),
             Err(TerritoryRefusal::AtMaxLevel),
             "at the cap"
         );
         assert!(masteries.take_change(&progression).1.is_some());
         assert_eq!(
             masteries.carried_territory_points(),
-            [(POOL, POINT, TERRITORY_POINT_MAX)]
+            [(pool, point, TERRITORY_POINT_MAX)]
         );
         let mut restored =
             Masteries::default().with_territory_points(&masteries.carried_territory_points());
         assert_eq!(
             restored.carried_territory_points(),
-            [(POOL, POINT, TERRITORY_POINT_MAX)]
+            [(pool, point, TERRITORY_POINT_MAX)]
         );
         let (_, first) = restored.first_states(&progression);
         assert_eq!(
@@ -1039,13 +1132,13 @@ mod tests {
             ProgressionPointState::full(
                 FIRST_VERSION,
                 &[PointPool {
-                    pool: POOL,
+                    pool,
                     count: 0,
                     category: PoolCategory::Territory,
                 }],
                 &[PointEntry {
-                    pool: POOL,
-                    point: POINT,
+                    pool,
+                    point,
                     level: TERRITORY_POINT_MAX,
                 }],
             )
@@ -1054,28 +1147,118 @@ mod tests {
     }
 
     #[test]
-    fn a_territory_point_needs_an_unspent_point_of_its_pool() {
-        const POOL: u32 = 0xd65a_1577;
+    fn a_paid_territory_point_needs_an_unspent_point_of_its_pool() {
         const OTHER_POOL: u32 = 0x0bad_cafe;
-        const POINT: u32 = 0x1234_5678;
-        const OTHER_POINT: u32 = 0x8765_4321;
-        const MAX_LEVEL: u16 = 5;
+        const RANK: u16 = 1;
+        let pool = territory_pool_crc(TERRITORY);
+        let point = lowercase_crc32(GAIN_STANDING.id);
+        let other_point = lowercase_crc32(GAIN_STORAGE.id);
+        let rules = territory_rules();
         let mut masteries = Masteries::default();
         assert_eq!(
-            masteries.spend_territory_point(POOL, POINT, MAX_LEVEL, 1),
+            masteries.spend_territory_point(&rules, pool, point, RANK, 1),
             Ok(())
         );
         assert_eq!(
-            masteries.spend_territory_point(POOL, OTHER_POINT, MAX_LEVEL, 1),
+            masteries.spend_territory_point(&rules, pool, other_point, RANK, 1),
             Err(TerritoryRefusal::NoPointLeft),
             "the pool's one point is spent"
         );
         assert_eq!(
-            masteries.spend_territory_point(OTHER_POOL, POINT, MAX_LEVEL, 0),
+            masteries.spend_territory_point(&rules, OTHER_POOL, point, RANK, 0),
             Err(TerritoryRefusal::NoPointLeft),
             "a pool without standing holds none"
         );
-        assert_eq!(masteries.carried_territory_points(), [(POOL, POINT, 1)]);
+        assert_eq!(
+            masteries.spend_territory_point(&rules, pool, 0x1234_5678, RANK, 1),
+            Err(TerritoryRefusal::NoSuchBonus),
+            "no territory bonus"
+        );
+        assert_eq!(masteries.carried_territory_points(), [(pool, point, 1)]);
+    }
+
+    #[test]
+    fn the_house_ownership_bonus_needs_rank_1_and_uses_no_point() {
+        let pool = territory_pool_crc(TERRITORY);
+        let house = lowercase_crc32(PURCHASE_HOUSE.id);
+        let rules = territory_rules();
+        let mut masteries = Masteries::default();
+        assert_eq!(
+            masteries.spend_territory_point(&rules, pool, house, 0, 0),
+            Err(TerritoryRefusal::RankTooLow),
+            "RequiredCategoricalProgressionLevel 1"
+        );
+        assert_eq!(
+            masteries.spend_territory_point(&rules, pool, house, 1, 0),
+            Ok(()),
+            "DoNotSpendPoint: no unspent point needed"
+        );
+        assert_eq!(
+            masteries.spend_territory_point(&rules, pool, house, 1, 1),
+            Err(TerritoryRefusal::AtMaxLevel),
+            "MaxLevel 1"
+        );
+        assert_eq!(masteries.territory_unspent(&rules, pool, 1), 1);
+        assert_eq!(masteries.territory_point_level(pool, house), 1);
+    }
+
+    #[test]
+    fn a_ranked_territory_lists_its_pool_with_the_unspent_points() {
+        /// Retail `MSQ10-lv40`: territory 2 at rank 8 held 8 unspent points.
+        const RANK: u16 = 8;
+        let mut progression = progression().with_progressions([ProgressionSource {
+            id: TERRITORY.to_owned(),
+            max_level: 300,
+            auto_rank_up: true,
+            ranks: (0..).zip((1..=300).map(|rank| rank * 100)).collect(),
+        }]);
+        progression.points = territory_rules();
+        let standing = progression
+            .categorical(TERRITORY)
+            .expect("the standing")
+            .clone();
+        let pool = territory_pool_crc(TERRITORY);
+        let mut masteries = Masteries::of(&BTreeMap::new(), &progression, (0, 0));
+        masteries.set(&standing, standing.experience_for_rank(RANK));
+        let territory_pool = |count| PointPool {
+            pool,
+            count,
+            category: PoolCategory::Territory,
+        };
+        assert_eq!(masteries.pools(&progression), [territory_pool(8)]);
+        let (_, pools) = masteries.take_change(&progression);
+        assert_eq!(
+            pools,
+            Some(ProgressionPointState::pools(1, &[territory_pool(8)])),
+            "the rank up sends the pool lists"
+        );
+        let rules = &progression.points;
+        let (found, _) =
+            territory_pool_of_standing(&progression, lowercase_crc32(TERRITORY)).expect("pool");
+        assert_eq!(found, pool, "the 4040 standing names the pool");
+        let house = lowercase_crc32(PURCHASE_HOUSE.id);
+        let storage = lowercase_crc32(GAIN_STORAGE.id);
+        let available = rules.territory_pool(pool).expect("pool").points_at(RANK);
+        assert_eq!(
+            masteries.spend_territory_point(rules, pool, house, RANK, available),
+            Ok(())
+        );
+        let (_, free) = masteries.take_change(&progression);
+        let free = free.expect("a point change");
+        assert_eq!(free.pool_counts, None, "retail: the point list alone");
+        assert!(free.point_entries.is_some());
+        assert_eq!(
+            masteries.spend_territory_point(rules, pool, storage, RANK, available),
+            Ok(())
+        );
+        let (_, paid) = masteries.take_change(&progression);
+        let paid = paid.expect("a point change");
+        assert_eq!(
+            paid.pool_counts,
+            ProgressionPointState::pool_counts(masteries.pools_version, &[(0, 7)]).pool_counts,
+            "retail: the count goes down with a paid bonus"
+        );
+        assert_eq!(masteries.pools(&progression), [territory_pool(7)]);
     }
 
     #[test]

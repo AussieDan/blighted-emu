@@ -791,10 +791,14 @@ impl Gear {
         self.changed = true;
     }
 
-    /// The storage the player uses, when it uses one.
+    /// The storage the player uses where it stands, when it uses one; a storage seen from afar
+    /// (1512) is none: it moves no item (retail: its 7 views from afar moved none).
     pub(in crate::world) fn open_storage_id(&self) -> Option<[u8; RAW_ID_LEN]> {
         match self.holdings.opened {
-            Some(Opened::Storage { storage, .. }) => Some(storage),
+            Some(Opened::Storage {
+                storage,
+                near: true,
+            }) => Some(storage),
             _ => None,
         }
     }
@@ -925,7 +929,7 @@ impl Gear {
         was_open
     }
 
-    /// The open storage chest's slots.
+    /// The open storage chest's slots, when the player uses it where it stands.
     fn open_slots(&mut self) -> Result<&mut Vec<Option<Stack>>, ItemRefusal> {
         let storage = self.open_storage_id().ok_or(ItemRefusal::NoContainer)?;
         Ok(self.holdings.storages.entry(storage).or_default())

@@ -9,16 +9,16 @@ use nw_bus::{
     AccountBalances, Admit, AdmitReply, Bus, CarriedItem, CarriedMount, HomeRecord, HousingItem,
     InstanceStay, ItemLookState, ItemPlace, ItemState, Join, LootLimitCount, MOB_ENTITY_BASE,
     OwnedHome, PlacedCamp, PlayerArena, PlayerInventory, PlayerMounts, PlayerProgression,
-    PlayerQuests, PlayerTravel, Point, QuestRun, SavedLoadout, SimSlot, StoredItem, StoredPoint,
-    subject,
+    PlayerQuests, PlayerTravel, Point, QuestRun, SavedLoadout, SimSlot, StaffHolds, StoredItem,
+    StoredPoint, subject,
 };
 use nw_db::{
     AdminRank, PgPool, SEASON_PASS_PROGRESSION, SavedAccountSeason, SavedArena, SavedInventory,
     SavedItem, SavedItemRolls, SavedMounts, SavedPlace, SavedPosition, SavedProgression,
     SavedQuests, SavedStatusEffect, SavedTravel, account_by_id, account_consumables,
-    account_entitlements, account_season, admin_rank, character_by_id, character_inventory,
-    character_items, character_position, character_progression, character_quests,
-    next_entity_number, wallet,
+    account_entitlements, account_holds, account_season, admin_rank, character_by_id,
+    character_inventory, character_items, character_position, character_progression,
+    character_quests, next_entity_number, wallet,
 };
 use nw_login::look::{saved_backstory, saved_look};
 use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
@@ -330,6 +330,7 @@ pub async fn route_join(
         account_in_probation: standing.in_probation,
         entitlements: standing.entitlements,
         balances: standing.balances,
+        holds: standing.holds,
     };
     let reply = context
         .bus
@@ -357,6 +358,8 @@ struct Standing {
     entitlements: Vec<String>,
     /// Its store currency and consumables.
     balances: AccountBalances,
+    /// The chat mute and the jail that staff put on it.
+    holds: StaffHolds,
 }
 
 /// The standing of `account` from the global database `ranks`. No database gives no GM rights,
@@ -382,6 +385,7 @@ async fn account_standing(ranks: Option<&PgPool>, account: Uuid) -> Result<Stand
                     wallet: wallet(ranks, account).await?,
                     consumables: account_consumables(ranks, account).await?,
                 },
+                account_holds(ranks, account).await?,
             ))
         };
         match tokio::time::timeout(RANK_READ_TIMEOUT, read).await {
@@ -395,8 +399,8 @@ async fn account_standing(ranks: Option<&PgPool>, account: Uuid) -> Result<Stand
         tracing::warn!(%error, %account, "account read failed; join refused");
         JoinRefusal::AccountUnavailable(error)
     })?;
-    let (rank, found, holdings) = read;
-    standing_of(rank, found, holdings, unix_now())
+    let (rank, found, holdings, holds) = read;
+    standing_of(rank, found, holdings, holds, unix_now())
 }
 
 /// What an account holds in the store, as the global database has it.
@@ -410,12 +414,13 @@ struct StoreHoldings {
     consumables: Vec<nw_db::AccountConsumable>,
 }
 
-/// What the admin rank `rank`, the account row `found` and the store holdings `holdings` give
-/// an account at Unix second `now_unix`; a banned account is refused.
+/// What the admin rank `rank`, the account row `found`, the store holdings `holdings` and the
+/// staff holds `holds` give an account at Unix second `now_unix`; a banned account is refused.
 fn standing_of(
     rank: Option<AdminRank>,
     found: Option<nw_db::Account>,
     holdings: StoreHoldings,
+    holds: nw_db::AccountHolds,
     now_unix: i64,
 ) -> Result<Standing, JoinRefusal> {
     if found.as_ref().is_some_and(|found| found.banned) {
@@ -436,6 +441,10 @@ fn standing_of(
                 .into_iter()
                 .map(|held| (held.entitlement, held.amount))
                 .collect(),
+        },
+        holds: StaffHolds {
+            chat_muted_until_ms: holds.chat_muted_until_unix_ms,
+            jailed_until_ms: holds.jailed_until_unix_ms,
         },
     })
 }
@@ -883,7 +892,13 @@ mod tests {
             banned,
         };
         assert_eq!(
-            standing_of(None, Some(account(true)), StoreHoldings::default(), NOW),
+            standing_of(
+                None,
+                Some(account(true)),
+                StoreHoldings::default(),
+                nw_db::AccountHolds::default(),
+                NOW
+            ),
             Err(JoinRefusal::Banned)
         );
         assert_eq!(JoinRefusal::Banned.label(), "banned");
@@ -891,6 +906,7 @@ mod tests {
             Some(AdminRank::GameMaster),
             Some(account(false)),
             StoreHoldings::default(),
+            nw_db::AccountHolds::default(),
             NOW,
         )
         .expect("not banned");
@@ -925,12 +941,38 @@ mod tests {
                     updated_at_ms: 0,
                 }],
             },
+            nw_db::AccountHolds::default(),
             NOW,
         )
         .expect("not banned");
         assert_eq!(standing.entitlements, [MOUNT]);
         assert_eq!(standing.balances.marks, MARKS);
         assert_eq!(standing.balances.consumables.get(TOKEN), Some(&TOKENS));
+    }
+
+    #[test]
+    fn a_standing_carries_the_staff_holds_of_the_account() {
+        const NOW: i64 = 1_800_000_000;
+        const MUTE_END_MS: u64 = 1_800_000_600_000;
+        const JAIL_END_MS: u64 = 1_800_003_600_000;
+        let standing = standing_of(
+            None,
+            None,
+            StoreHoldings::default(),
+            nw_db::AccountHolds {
+                chat_muted_until_unix_ms: Some(MUTE_END_MS),
+                jailed_until_unix_ms: Some(JAIL_END_MS),
+            },
+            NOW,
+        )
+        .expect("not banned");
+        assert_eq!(
+            standing.holds,
+            StaffHolds {
+                chat_muted_until_ms: Some(MUTE_END_MS),
+                jailed_until_ms: Some(JAIL_END_MS),
+            }
+        );
     }
 
     #[test]

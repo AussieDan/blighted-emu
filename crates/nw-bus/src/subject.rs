@@ -142,6 +142,12 @@ pub fn sim_coins(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.coins")
 }
 
+/// Social service to one sim, request/reply: the place and the last refusals of a reported
+/// player or its reporter.
+pub fn sim_report_proof(world: Uuid, sim: &BusId) -> String {
+    format!("nw.{world}.sim.{sim}.report_proof")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +210,10 @@ mod tests {
             format!("{prefix}.sim.sim-1.social")
         );
         assert_eq!(sim_coins(world, &sim), format!("{prefix}.sim.sim-1.coins"));
+        assert_eq!(
+            sim_report_proof(world, &sim),
+            format!("{prefix}.sim.sim-1.report_proof")
+        );
     }
 
     #[test]

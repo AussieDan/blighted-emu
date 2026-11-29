@@ -161,7 +161,7 @@ impl RecordWalker {
 }
 
 /// `at` as a record's point.
-fn camera_at(at: Position) -> Option<InputPosition> {
+pub(crate) fn camera_at(at: Position) -> Option<InputPosition> {
     InputPosition::from_metres(at.x, at.y, at.z)
 }
 

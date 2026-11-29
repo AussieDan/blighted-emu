@@ -28,6 +28,7 @@ use nw_messages::{
     ServerMessage, StoredItems,
 };
 
+use super::anti_cheat::Suspect;
 use super::attack::Vitals;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
 use super::gear::{ItemRefusal, MovedStack};
@@ -37,6 +38,7 @@ use super::statics::interactor_target;
 use super::storage_search::SearchFor;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
+use crate::trading_post::{STORAGE_REACH_M, settlement_storage, settlement_wire_id};
 
 /// The interaction kind of a storage chest and of a bag of dropped items (`OpenStorage`).
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
@@ -262,8 +264,24 @@ impl SimWorld {
                     gear.unequip_to_storage(slot, instance)
                 });
             }
-            ItemCallMsg::UpdateStorageSession { storage, .. } => {
+            // A storage seen from afar moves no item ([`Gear::open_storage`]); only a chest that
+            // exists shows.
+            ItemCallMsg::UpdateStorageSession { storage, .. }
+                if self.storage_exists(entity, &storage) =>
+            {
                 self.with_gear(entity, |gear, _| gear.open_storage(storage, false));
+            }
+            ItemCallMsg::UpdateStorageSession { storage, .. } => {
+                tracing::info!(
+                    ?storage,
+                    "view of a storage chest that does not exist refused"
+                );
+                self.note_suspect(
+                    entity,
+                    Suspect::UnknownStorage,
+                    || serde_json::json!({ "target": storage }),
+                    now_ms,
+                );
             }
             ItemCallMsg::SetLockState { item, locked, .. } => {
                 self.refused(entity, "lock", |gear| {
@@ -660,9 +678,65 @@ impl SimWorld {
         }
     }
 
+    /// The storage chest that player `entity` may open with `request`: the chest of the
+    /// settlement whose capital is nearest, within [`STORAGE_REACH_M`] (retail named it as its
+    /// 16 byte target, the capital as its entity; a request without a target names the capital
+    /// alone). In a level without settlements (an instance) a chest the player holds opens
+    /// (Observed once: retail `arvaysa_gorgon_raid` 249.981 s opened an open-world settlement's
+    /// storage in the raid; Inferred: the player's own chests). Else the refusal of the flag
+    /// score: a chest of a settlement of the level, but not this one, is out of reach; any other
+    /// chest does not exist.
+    fn storage_to_open(
+        &self,
+        entity: Entity,
+        request: &InteractionRequest,
+    ) -> Result<[u8; RAW_ID_LEN], Suspect> {
+        let named = if request.target == [0; RAW_ID_LEN] {
+            settlement_storage(settlement_wire_id(request.target_entity))
+        } else {
+            request.target
+        };
+        let settlements = &self.content.settlements;
+        let here = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .and_then(|at| settlements.nearest_within(at.x, at.y, STORAGE_REACH_M))
+            .map(settlement_storage);
+        if here == Some(named) {
+            return Ok(named);
+        }
+        if self.storage_exists(entity, &named) {
+            return if settlements.is_empty() {
+                Ok(named)
+            } else {
+                Err(Suspect::FarStorage)
+            };
+        }
+        Err(Suspect::UnknownStorage)
+    }
+
+    /// Whether storage chest `storage` exists for player `entity`: the chest of a settlement of
+    /// the level, or one the player holds items in.
+    fn storage_exists(&self, entity: Entity, storage: &[u8; RAW_ID_LEN]) -> bool {
+        let mut first = [0; size_of::<u64>()];
+        first.copy_from_slice(&storage[..size_of::<u64>()]);
+        let wire = u64::from_be_bytes(first);
+        let settlement =
+            settlement_storage(wire) == *storage && self.content.settlements.contains(wire);
+        settlement
+            || self
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .is_some_and(|gear| gear.stored_items(storage).is_some())
+    }
+
     /// Player `number` (`entity`) uses a storage chest or opens a bag of its dropped items with
     /// interaction `request`, named `name` by its client: the accept (3743), and its items in
-    /// the second container. A bag of another player is refused (status 2, as a busy gather).
+    /// the second container. A bag of another player is refused (status 2, as a busy gather), and
+    /// so is a storage chest that is not the one of the place the player stands at
+    /// ([`SimWorld::storage_to_open`]).
     pub(super) fn open_storage(
         &mut self,
         entity: Entity,
@@ -673,6 +747,16 @@ impl SimWorld {
         let content = Arc::clone(&self.content);
         let bag = self.bags.takeable(&request.target, number);
         let is_bag = self.bags.holds_bag(&request.target);
+        let storage = (bag.is_none() && !is_bag).then(|| self.storage_to_open(entity, &request));
+        if let Some(Err(suspect)) = storage {
+            tracing::info!(player = number, target = ?request.target, ?suspect, "storage open refused");
+            self.note_suspect(
+                entity,
+                suspect,
+                || serde_json::json!({ "target": request.target, "entity": request.target_entity }),
+                self.anti_cheat_ms(),
+            );
+        }
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -686,11 +770,13 @@ impl SimWorld {
                 gear.open_dropped(&content.kits, bag.id, &items);
                 gather_answer(number, request, GATHER_ACCEPTED, DROPPED_ITEMS_NAME)
             }
-            None if is_bag => gather_answer(number, request, GATHER_BUSY, NO_NAME),
-            None => {
-                gear.open_storage(request.target, true);
-                gather_answer(number, request, GATHER_ACCEPTED, name)
-            }
+            None => match storage {
+                Some(Ok(storage)) => {
+                    gear.open_storage(storage, true);
+                    gather_answer(number, request, GATHER_ACCEPTED, name)
+                }
+                Some(Err(_)) | None => gather_answer(number, request, GATHER_BUSY, NO_NAME),
+            },
         };
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
     }
@@ -1050,11 +1136,23 @@ mod tests {
         }
 
         /// [`world`] with `content` besides the test kit and the item rules.
+        /// The settlement whose storage is [`STORAGE`]: its capital where player 1 joins.
+        fn storage_settlement() -> crate::trading_post::Settlements {
+            let mut wire = [0; size_of::<u64>()];
+            wire.copy_from_slice(&STORAGE[..size_of::<u64>()]);
+            crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {
+                id: u64::from_be_bytes(wire),
+                x: 0.0,
+                y: 10.0,
+            }])
+        }
+
         fn world_of(content: PlayerContent) -> SimWorld {
             let mut world = world_with_spawns(Vec::new());
             world.content = Arc::new(PlayerContent {
                 kits: kits(),
                 item_rules: rules(),
+                settlements: storage_settlement(),
                 ..content
             });
             join(&mut world, 1, 0.0);
@@ -1558,6 +1656,141 @@ mod tests {
             assert_eq!(gear_of(&world).bag_count(FLINT), 0);
             assert_eq!(gear_of(&world).bag_count(POTION), POTIONS);
             assert_eq!(world.bags.counts(), (1, 1), "one bag, the player's");
+        }
+
+        fn flint_instance(world: &SimWorld) -> [u8; RAW_ID_LEN] {
+            gear_of(world)
+                .bag_item(1)
+                .map(|(_, item)| item.instance)
+                .expect("flint")
+        }
+
+        /// Player 1 puts its flint into the open storage.
+        fn deposit_flint(world: &mut SimWorld) {
+            let flint = flint_instance(world);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::GiveItem {
+                    header: header(),
+                    container: own_container(),
+                    instance: flint,
+                    quantity: 0,
+                },
+                NOW,
+            );
+        }
+
+        fn walk_to(world: &mut SimWorld, x: f32) {
+            let entity = world.by_connection[&connection(1)];
+            let to = nw_sim_core::Position {
+                x,
+                y: 10.0,
+                z: 50.0,
+            };
+            world.place_player(entity, to, None, crate::world::Placement::Stand, NOW);
+        }
+
+        fn audit_reasons(world: &mut SimWorld) -> Vec<(String, String)> {
+            world
+                .take_audit_rows(NOW)
+                .into_iter()
+                .map(|row| (row.command, row.target))
+                .collect()
+        }
+
+        #[test]
+        fn a_settlement_storage_opens_only_at_its_settlement() {
+            let mut world = world_with_flint_rules();
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M + 1.0);
+            open_storage(&mut world);
+            deposit_flint(&mut world);
+            assert_eq!(
+                gear_of(&world).bag_count(FLINT),
+                FLINTS,
+                "out of reach: nothing stored"
+            );
+            assert!(audit_reasons(&mut world).is_empty(), "one try is no flag");
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M - 1.0);
+            // A new interaction: the same one again is a repeat the sim ignores.
+            world.interact(
+                &connection(1),
+                InteractionRequest {
+                    target: STORAGE,
+                    target_entity: nw_messages::facet_of_raw_id(&STORAGE),
+                    interaction: INTERACTION + 1,
+                    kind: OPEN_STORAGE_KIND,
+                    gatherable: None,
+                },
+                STORAGE_NAME,
+                NOW,
+            );
+            deposit_flint(&mut world);
+            assert_eq!(
+                gear_of(&world).bag_count(FLINT),
+                0,
+                "stored at the settlement"
+            );
+        }
+
+        #[test]
+        fn a_storage_chest_that_does_not_exist_is_refused_and_flagged() {
+            const NO_CHEST: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+            let mut world = world_with_flint_rules();
+            world.interact(
+                &connection(1),
+                InteractionRequest {
+                    target: NO_CHEST,
+                    target_entity: nw_messages::facet_of_raw_id(&NO_CHEST),
+                    interaction: INTERACTION,
+                    kind: OPEN_STORAGE_KIND,
+                    gatherable: None,
+                },
+                STORAGE_NAME,
+                NOW,
+            );
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
+            assert_eq!(
+                audit_reasons(&mut world),
+                [("storage".to_owned(), "no_such_chest".to_owned())]
+            );
+        }
+
+        #[test]
+        fn a_storage_seen_from_afar_moves_no_item() {
+            let mut world = world_with_flint_rules();
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::UpdateStorageSession {
+                    header: header(),
+                    storage: STORAGE,
+                },
+                NOW,
+            );
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
+        }
+
+        #[test]
+        fn a_settlement_storage_opens_by_its_capital_alone_as_the_bots_quest_step_asks() {
+            let mut world = world_with_flint_rules();
+            let mut capital = [0; size_of::<u64>()];
+            capital.copy_from_slice(&STORAGE[..size_of::<u64>()]);
+            world.interact(
+                &connection(1),
+                InteractionRequest {
+                    target: [0; RAW_ID_LEN],
+                    target_entity: u64::from_le_bytes(capital),
+                    interaction: INTERACTION,
+                    kind: OPEN_STORAGE_KIND,
+                    gatherable: None,
+                },
+                b"@ui_global_storage",
+                NOW,
+            );
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
         }
 
         #[test]

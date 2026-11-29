@@ -23,7 +23,9 @@
 //! respawn: its encounter removes it.
 //!
 //! A GM mob (admin studio spec section 8.2) is spawned by a game master at any point: every player
-//! sees and fights it, it stays awake, and it respawns at its spawn until the GM removes it.
+//! sees and fights it, and it respawns at its spawn until the GM removes it. It sleeps and wakes
+//! as a world mob does; one with design overrides of its own (a script mob with waypoints) stays
+//! awake.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -57,6 +59,13 @@ const KNOCKBACK_STEP_M: f32 = 0.5;
 /// from his spawn when the player left and stood there). Our engineering limit: past the beach
 /// mobs' 6 m `WanderDistanceMax`.
 const AWAY_FROM_HOME_M: f32 = 10.0;
+/// A living mob that is still away from its spawn this long after a player was last near it is
+/// made anew at its spawn, ms (our engineering limit: a walk home from the farthest leash, 100 m
+/// at the slowest walk of 1 m/s, takes less). Such a mob found no way home: it stayed awake and
+/// searched for a way for hours with no player near (game VM 2026-11-28: 287 awake mobs with no
+/// player online; live 2026-11-27: a mob in `ResetToHome` for 5 hours). What retail does with a
+/// mob that cannot walk home is Unknown; no player is near to see it.
+const STRANDED_MS: u64 = 120_000;
 /// A player scans for mobs to wake again after moving this far (about 2 s of running); far less
 /// than the wake radius, so a mob wakes before the player can reach it.
 pub const WAKE_RESCAN_M: f32 = 10.0;
@@ -805,8 +814,9 @@ impl Mobs {
         self.invulnerable.get(&spawn_index(entity)?).copied()
     }
 
-    /// The mobs' way searches run off the tick, on `threads` threads over `ground` (the ground of
-    /// [`Mobs::tick`]): a mob asks, and walks the way from the tick its answer comes in.
+    /// The mobs' way searches run off the tick, on threads of their own over `ground` (the ground
+    /// of [`Mobs::tick`]; [`crate::mob_path::pool_threads`] of the tick's `threads`): a mob asks,
+    /// and walks the way from the tick its answer comes in.
     ///
     /// # Errors
     ///
@@ -816,6 +826,7 @@ impl Mobs {
         ground: Arc<dyn Ground + Send + Sync>,
         threads: usize,
     ) -> std::io::Result<()> {
+        let threads = crate::mob_path::pool_threads(threads);
         self.paths = Some(PathPool::new(ground, threads, PATH_ASK_LIFE)?);
         Ok(())
     }
@@ -1757,26 +1768,31 @@ impl Mobs {
     fn wake_near(&mut self, players: &[Seen]) {
         let wake_m = self.wake_radius_m;
         let mut scanned = HashMap::with_capacity(players.len());
-        if let Some(spawn_grid) = &self.spawn_grid {
-            for player in players {
-                if let Some(last) = self
-                    .scanned
-                    .get(&player.entity)
-                    .filter(|last| last.horizontal_distance(player.position) < WAKE_RESCAN_M)
+        for player in players {
+            if let Some(last) = self
+                .scanned
+                .get(&player.entity)
+                .filter(|last| last.horizontal_distance(player.position) < WAKE_RESCAN_M)
+            {
+                scanned.insert(player.entity, *last);
+                continue;
+            }
+            scanned.insert(player.entity, player.position);
+            self.wake_scans += 1;
+            // The grid holds the world spawns; a GM mob stands at any point, outside the grid.
+            let by_spawn = self
+                .spawn_grid
+                .iter()
+                .flat_map(|grid| grid.near(player.position))
+                .map(|(index, _)| index);
+            for index in by_spawn.chain(self.gm.keys().copied()) {
+                if let Some(mob) = self
+                    .live
+                    .get_mut(&index)
+                    .filter(|mob| mob.position.horizontal_distance(player.position) <= wake_m)
                 {
-                    scanned.insert(player.entity, *last);
-                    continue;
-                }
-                scanned.insert(player.entity, player.position);
-                self.wake_scans += 1;
-                for (index, _) in spawn_grid.near(player.position) {
-                    let near = self.live.get(&index).is_some_and(|mob| {
-                        mob.position.horizontal_distance(player.position) <= wake_m
-                    });
-                    if near && let Some(mob) = self.live.get_mut(&index) {
-                        mob.awake = true;
-                        self.awake.insert(index);
-                    }
+                    mob.awake = true;
+                    self.awake.insert(index);
                 }
             }
         }
@@ -1784,21 +1800,25 @@ impl Mobs {
     }
 
     /// Mob `index`, alone this tick (no player near, no target), falls asleep after the sleep
-    /// time since a player was last near it; personal, GM and patrolling mobs never sleep, and a
-    /// living mob stays awake while it is more than [`AWAY_FROM_HOME_M`] from its spawn, so its
-    /// tree walks it home.
+    /// time since a player was last near it; personal and patrolling mobs and GM mobs with
+    /// design overrides of their own never sleep, and a living mob stays awake while it is more
+    /// than [`AWAY_FROM_HOME_M`] from its spawn, so its tree walks it home; one that is still
+    /// away after [`STRANDED_MS`] is made anew at its spawn, asleep.
     fn sleep_if_alone(&mut self, index: u32, now_ms: u64) {
+        if self.personal.contains_key(&index)
+            || self.gm_ai.contains_key(&index)
+            || self.patrols(index)
+        {
+            return;
+        }
         let away = self.live.get(&index).is_some_and(|mob| {
             mob.dead_since_ms.is_none()
                 && self.spawn_of(index).is_some_and(|spawn| {
                     mob.position.horizontal_distance(position_of(spawn)) > AWAY_FROM_HOME_M
                 })
         });
-        let stays = away
-            || self.personal.contains_key(&index)
-            || self.gm.contains_key(&index)
-            || self.patrols(index);
-        if stays {
+        if away {
+            self.home_if_stranded(index, now_ms);
             return;
         }
         if let Some(mob) = self.live.get_mut(&index)
@@ -1807,6 +1827,31 @@ impl Mobs {
             mob.awake = false;
             self.awake.remove(&index);
             self.slept.push(mob_entity(index));
+            self.unsummon(index);
+        }
+    }
+
+    /// Mob `index`, away from its spawn with no player near since [`STRANDED_MS`], is made anew
+    /// at its spawn and sleeps: it found no way home.
+    fn home_if_stranded(&mut self, index: u32, now_ms: u64) {
+        let stranded = self
+            .live
+            .get(&index)
+            .is_some_and(|mob| now_ms.saturating_sub(mob.near_ms) >= STRANDED_MS);
+        if !stranded {
+            return;
+        }
+        let Some(spawn) = self.spawn_of(index).cloned() else {
+            return;
+        };
+        if let Some(mob) = self.make(index, &spawn, None) {
+            tracing::debug!(
+                mob = mob_entity(index),
+                "stranded mob made anew at its spawn"
+            );
+            self.live.insert(index, mob);
+            self.awake.remove(&index);
+            self.respawned.push(mob_entity(index));
             self.unsummon(index);
         }
     }
@@ -3333,20 +3378,38 @@ mod tests {
         assert!(!run(&mut mobs, &[player], REACTION_MS + TICK_MS, 4_000).is_empty());
     }
 
+    /// Game VM 2026-11-28: the 664 GM mobs of a bot run stayed awake with no player online and
+    /// searched for ways on four cores.
     #[test]
-    fn a_gm_mob_is_everyones_stays_awake_and_can_be_removed() {
+    fn a_gm_mob_is_everyones_sleeps_alone_wakes_near_a_player_and_can_be_removed() {
+        const GM_X: f32 = 10.0;
         const LATER_MS: u64 = 600_000;
         let mut mobs = mobs(Vec::new());
         let entity = mobs
-            .spawn_gm(spawn_at(10.0, TEST_MOB, TEST_LEVEL), None, None)
+            .spawn_gm(spawn_at(GM_X, TEST_MOB, TEST_LEVEL), None, None)
             .expect("gm mob");
+        let scripted = mobs
+            .spawn_gm(
+                spawn_at(GM_X, TEST_MOB, TEST_LEVEL),
+                Some(crate::mob_ai::SpawnAi::default()),
+                None,
+            )
+            .expect("script mob");
         assert_eq!(mobs.owner(entity), None, "every player sees it");
-        assert_eq!(mobs.gm_mobs(), [entity]);
+        assert_eq!(mobs.gm_mobs(), [entity, scripted]);
         assert!(mobs.health(entity).is_some());
         tick(&mut mobs, &[], 0);
-        let runs = mobs.brain_runs;
+        assert_ne!(mobs.state(entity), Some(MobState::Asleep), "new and awake");
         tick(&mut mobs, &[], LATER_MS);
-        assert!(mobs.brain_runs > runs, "it stays awake with no player near");
+        assert_eq!(mobs.state(entity), Some(MobState::Asleep), "alone");
+        assert_ne!(
+            mobs.state(scripted),
+            Some(MobState::Asleep),
+            "a script mob with its own overrides stays awake"
+        );
+        tick(&mut mobs, &[player_at(GM_X)], LATER_MS + TICK_MS);
+        assert_ne!(mobs.state(entity), Some(MobState::Asleep), "a player came");
+        assert!(mobs.remove_gm(scripted));
         assert!(mobs.remove_gm(entity));
         assert!(!mobs.remove_gm(entity));
         assert_eq!(mobs.health(entity), None);
@@ -3511,6 +3574,44 @@ mod tests {
         run(&mut mobs, &nobody, TICK_MS, next_tick_ms + TICK_MS);
         assert_eq!(mobs.state(mob_entity(0)), Some(MobState::Asleep), "at home");
         assert_ne!(mobs.state(mob_entity(1)), Some(MobState::Asleep), "away");
+    }
+
+    /// Game VM 2026-11-28: 287 mobs away from their spawns stayed awake with no player online.
+    #[test]
+    fn a_mob_that_stays_away_from_home_with_no_player_near_is_made_anew_at_home_and_sleeps() {
+        const AWAY_M: f32 = 30.0;
+        const STEP_MS: u64 = 1_000;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        tick(&mut mobs, &[player_at(SPAWN_X)], 0);
+        let home = mobs.get_mut(mob_entity(0)).expect("mob").position;
+        let nobody = [player_at(FAR_M * 4.0)];
+        // Something holds the mob away from its home: it finds no way back.
+        let hold_away = |mobs: &mut Mobs| {
+            if let Some(mob) = mobs.get_mut(mob_entity(0)).filter(|mob| mob.awake) {
+                mob.position.x = home.x + AWAY_M;
+            }
+        };
+        let mut now_ms = STEP_MS;
+        while now_ms < STRANDED_MS {
+            hold_away(&mut mobs);
+            tick(&mut mobs, &nobody, now_ms);
+            now_ms += STEP_MS;
+        }
+        assert_ne!(
+            mobs.state(mob_entity(0)),
+            Some(MobState::Asleep),
+            "it stays awake for its walk home"
+        );
+        hold_away(&mut mobs);
+        tick(&mut mobs, &nobody, STRANDED_MS + STEP_MS);
+        tick(&mut mobs, &nobody, STRANDED_MS + 2 * STEP_MS);
+        assert_eq!(mobs.state(mob_entity(0)), Some(MobState::Asleep));
+        let at = mobs.get_mut(mob_entity(0)).expect("mob").position;
+        assert!(
+            at.horizontal_distance(home) <= AWAY_FROM_HOME_M,
+            "at its spawn again: {at:?}"
+        );
     }
 
     #[test]

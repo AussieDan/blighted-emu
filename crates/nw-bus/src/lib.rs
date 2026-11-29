@@ -39,8 +39,8 @@ pub use message::{
     PlayerAbilityCooldown, PlayerActivityCard, PlayerConsumableCooldown, PlayerFaction,
     PlayerGhost, PlayerInventory, PlayerMounts, PlayerMusic, PlayerProgression, PlayerQuests,
     PlayerSeason, PlayerStatusEffect, PlayerTravel, Point, QuestRun, QuestTask,
-    RecipeCooldownCount, ResumeOf, SavedLoadout, SimHeartbeat, SimInput, SimSlot, StoredItem,
-    StoredPoint, VitalsAtSave, decode, encode, heartbeat_silence, split_batches,
+    RecipeCooldownCount, ResumeOf, SavedLoadout, SimHeartbeat, SimInput, SimSlot, StaffHolds,
+    StoredItem, StoredPoint, VitalsAtSave, decode, encode, heartbeat_silence, split_batches,
 };
 pub use publisher::Publisher;
 pub use snapshot::{
@@ -50,7 +50,8 @@ pub use social::ICON_LEN as SOCIAL_ICON_LEN;
 pub use social::{
     CoinReply, CoinTransfer, CompanyAnswer, CompanyCreated, GroupEntityDelivery, GroupEntityView,
     GroupFinderEntityDelivery, GroupFinderEntityView, LeaveReason, OwnStateDelivery, PlayerVitals,
-    RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, SocialBatch, SocialDeliveries,
-    SocialDelivery, SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind,
-    TownProjectAnswer, TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
+    RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, ReportPlace, ReportProofAnswer,
+    ReportProofQuery, ReportRefusal, SocialBatch, SocialDeliveries, SocialDelivery,
+    SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind, TownProjectAnswer,
+    TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
 };

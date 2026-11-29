@@ -264,11 +264,18 @@ impl Proposal {
         }
     }
 
-    /// The opening of the instance of the match.
+    /// The opening of the instance of the match: of the queue's game mode, or of the game mode
+    /// the first player's sim picked for a queue that has none of its own (a random expedition;
+    /// the match's level is that player's too). Live 2026-11-27: a random expedition match
+    /// opened as game mode `Dungeon`, which no instance sim knows, once a second for good.
     fn opening(&self) -> MatchOpening {
+        let picked = self
+            .seats
+            .first()
+            .and_then(|seat| seat.join.instance_game_mode.clone());
         MatchOpening {
             match_id: self.id,
-            game_mode: self.game_mode.clone(),
+            game_mode: picked.unwrap_or_else(|| self.game_mode.clone()),
             level: self.level.clone(),
             members: self.seats.iter().map(|seat| seat.join.character).collect(),
         }
@@ -775,6 +782,7 @@ mod tests {
             game_mode: ARENA.to_owned(),
             level: LEVEL.to_owned(),
             fill: group.is_some(),
+            instance_game_mode: None,
         }
     }
 
@@ -1173,6 +1181,7 @@ mod tests {
 
     #[test]
     fn a_random_dungeon_forms_a_five_player_party_and_opens_after_all_accept() {
+        const PICKED_EXPEDITION: &str = "DungeonAmrine";
         let mut queue = Matchmaker::default();
         for n in 1..=5 {
             queue.join(QueueJoin {
@@ -1183,6 +1192,7 @@ mod tests {
                 game_mode: RANDOM_DUNGEON_GAME_MODE.to_owned(),
                 level: "nw_dungeon_windsward_00".to_owned(),
                 fill: true,
+                instance_game_mode: Some(PICKED_EXPEDITION.to_owned()),
             });
         }
         let popped = queue.tick(&THREE_VS_THREE, NOW_MS, ids());
@@ -1219,7 +1229,10 @@ mod tests {
                 Outcome::News { .. } => None,
             })
             .expect("opens after fifth accept");
-        assert_eq!(opening.game_mode, RANDOM_DUNGEON_GAME_MODE);
+        assert_eq!(
+            opening.game_mode, PICKED_EXPEDITION,
+            "the instance opens as the expedition, not as the queue's name"
+        );
         assert_eq!(opening.level, "nw_dungeon_windsward_00");
         assert_eq!(opening.members.len(), 5);
     }

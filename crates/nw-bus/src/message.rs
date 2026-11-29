@@ -210,6 +210,35 @@ pub struct Admit {
     /// The account's store currency and consumables.
     #[serde(default)]
     pub balances: AccountBalances,
+    /// The chat mute and the jail that staff put on the account.
+    #[serde(default)]
+    pub holds: StaffHolds,
+}
+
+/// The holds that staff put on an account for a time (the admin site's staff actions, global
+/// migration 0011). Each end is Unix time in milliseconds; a hold ends by itself at its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaffHolds {
+    /// The end of its chat mute: its players' chat lines go to nobody.
+    #[serde(default)]
+    pub chat_muted_until_ms: Option<u64>,
+    /// The end of its jail: its players stay in the jail of the open world.
+    #[serde(default)]
+    pub jailed_until_ms: Option<u64>,
+}
+
+impl StaffHolds {
+    /// The end of the chat mute when it runs at Unix ms `now_unix_ms`.
+    pub fn muted_until(&self, now_unix_ms: u64) -> Option<u64> {
+        self.chat_muted_until_ms
+            .filter(|until| *until > now_unix_ms)
+    }
+
+    /// Whether the jail runs at Unix ms `now_unix_ms`.
+    pub fn jailed(&self, now_unix_ms: u64) -> bool {
+        self.jailed_until_ms
+            .is_some_and(|until| until > now_unix_ms)
+    }
 }
 
 /// What an account holds in the store beside its lasting entitlements: the sim shows it to the
@@ -475,6 +504,9 @@ pub struct HandoffOffer {
     /// only.
     #[serde(default = "auto_pin_on")]
     pub auto_pin: bool,
+    /// The account's staff holds, as in [`Admit::holds`].
+    #[serde(default)]
+    pub holds: StaffHolds,
 }
 
 /// The auto-pin setting of a login: on until the client turns it off.
@@ -1562,6 +1594,21 @@ mod tests {
     }
 
     #[test]
+    fn a_staff_hold_runs_until_its_end_only() {
+        const END_MS: u64 = 1_800_000_000_000;
+        let holds = StaffHolds {
+            chat_muted_until_ms: Some(END_MS),
+            jailed_until_ms: Some(END_MS),
+        };
+        assert_eq!(holds.muted_until(END_MS - 1), Some(END_MS));
+        assert_eq!(holds.muted_until(END_MS), None);
+        assert!(holds.jailed(END_MS - 1));
+        assert!(!holds.jailed(END_MS));
+        assert!(!StaffHolds::default().jailed(0));
+        assert_eq!(StaffHolds::default().muted_until(0), None);
+    }
+
+    #[test]
     fn every_bus_message_round_trips() {
         round_trip(Join {
             connection: connection(),
@@ -1872,6 +1919,10 @@ mod tests {
                 marks: 13_000,
                 consumables: BTreeMap::from([("Ent_Barbershop_Token".to_owned(), 2)]),
             },
+            holds: StaffHolds {
+                chat_muted_until_ms: Some(1_800_000_000_000),
+                jailed_until_ms: None,
+            },
         });
         round_trip(AdmitReply::Admitted);
         round_trip(AdmitReply::Refused {
@@ -1924,6 +1975,10 @@ mod tests {
             pvp_flagged: true,
             pvp_flag_left_ms: Some(u64::MAX),
             auto_pin: false,
+            holds: StaffHolds {
+                chat_muted_until_ms: None,
+                jailed_until_ms: Some(1_800_000_000_000),
+            },
             items: Some(vec![CarriedItem {
                 item_id: "PotionHealthT1".to_owned(),
                 quantity: 2,

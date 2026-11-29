@@ -368,8 +368,14 @@ pub fn quest_group_steps(seat: &GroupSeat, hold: Duration, members_play: bool) -
 /// 2026-11-25 20:01Z: the accepts were proved at once by the old groups (two groups of five),
 /// so the raid steps passed without a raid and two instances opened.
 fn leave_old_group_step() -> Step {
+    leave_group_step("leave the group of an earlier run")
+}
+
+/// The step `what`: the bot's leave of the group it is in (2252; a no-op without one), proved by
+/// no group in its own groups state.
+pub(crate) fn leave_group_step(what: &str) -> Step {
     Step {
-        what: "leave the group of an earlier run".to_owned(),
+        what: what.to_owned(),
         acts: vec![Act::Call(Box::new(|own| {
             let call = GroupCall::Leave { value: LEAVE_VALUE };
             Ok((

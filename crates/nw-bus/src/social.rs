@@ -28,6 +28,9 @@
 //! - Before a war's move, the sim of a roster player asks the service to invite it into its
 //!   side's raid ([`SocialInput::RaidInvite`]); the service tells that sim the player's answer
 //!   ([`SocialDeliveries::raid_invite_answers`]), and the sim moves it in when it accepted.
+//! - For a player report, the service asks the sims of the reporter and of the reported player
+//!   for the player's place and its last refused actions ([`ReportProofQuery`] on
+//!   [`crate::subject::sim_report_proof`], request/reply).
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -474,6 +477,45 @@ pub enum CoinReply {
     TooFew,
 }
 
+/// Service to sim, request/reply: the proof of a player report that the sim has of one of its
+/// players.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportProofQuery {
+    /// The character.
+    pub character: Uuid,
+}
+
+/// The answer to a [`ReportProofQuery`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReportProofAnswer {
+    /// Where the player is now; `None` when it is not on the sim.
+    pub place: Option<ReportPlace>,
+    /// The player's last refused actions that the sim's anti-cheat counted, oldest first.
+    pub refusals: Vec<ReportRefusal>,
+}
+
+/// A place of a player.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportPlace {
+    /// The level folder of the sim.
+    pub level: String,
+    /// The position in metres (east, north, up).
+    pub position: [f32; 3],
+}
+
+/// One refused action of a player.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportRefusal {
+    /// When the sim refused it, Unix milliseconds.
+    pub at_unix_ms: u64,
+    /// The system that refused it (`move`, `attack`, ...: the command of a world audit flag).
+    pub source: String,
+    /// Why it was refused (the target of a world audit flag).
+    pub reason: String,
+    /// Where the player was, metres (east, north, up).
+    pub position: [f32; 3],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,6 +695,33 @@ mod tests {
         assert_eq!(
             decode::<CoinReply>(&encode(&reply).expect("encode")).expect("decode"),
             reply
+        );
+    }
+
+    #[test]
+    fn a_report_proof_query_and_answer_round_trip() {
+        let query = ReportProofQuery {
+            character: Uuid::from_u128(7),
+        };
+        assert_eq!(
+            decode::<ReportProofQuery>(&encode(&query).expect("encode")).expect("decode"),
+            query
+        );
+        let answer = ReportProofAnswer {
+            place: Some(ReportPlace {
+                level: "newworld_vitaeeterna".to_owned(),
+                position: [1.0, 2.0, 3.0],
+            }),
+            refusals: vec![ReportRefusal {
+                at_unix_ms: 1_800_000_000_000,
+                source: "move".to_owned(),
+                reason: "teleport".to_owned(),
+                position: [4.0, 5.0, 6.0],
+            }],
+        };
+        assert_eq!(
+            decode::<ReportProofAnswer>(&encode(&answer).expect("encode")).expect("decode"),
+            answer
         );
     }
 }

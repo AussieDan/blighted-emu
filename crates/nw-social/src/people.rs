@@ -42,7 +42,13 @@ const MS_PER_SECOND: u64 = 1000;
 const NO_VOICE: &str = "no_voice";
 
 impl SocialWorld {
-    pub(crate) fn player_call(&mut self, character: Uuid, header: FacetHeader, call: PlayerCall) {
+    pub(crate) fn player_call(
+        &mut self,
+        character: Uuid,
+        header: FacetHeader,
+        call: PlayerCall,
+        now_ms: u64,
+    ) {
         match call {
             PlayerCall::Search {
                 request,
@@ -106,19 +112,26 @@ impl SocialWorld {
                 category,
                 detail,
                 locale,
-            } => match Uuid::parse_str(&reported) {
-                Ok(reported) => self.store(StoreOp::Report(PlayerReport {
-                    reporter: character,
-                    reported,
-                    reported_name: name,
-                    reason,
-                    category,
-                    comment,
-                    detail,
-                    locale,
-                })),
-                Err(_) => metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1),
-            },
+            } => {
+                let Ok(reported) = Uuid::parse_str(&reported) else {
+                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+                    return;
+                };
+                if self.report_allowed(character, now_ms) {
+                    let proof = self.report_proof(character, reported, reason, category, now_ms);
+                    self.queue_report(PlayerReport {
+                        reporter: character,
+                        reported,
+                        reported_name: name,
+                        reason,
+                        category,
+                        comment,
+                        detail,
+                        locale,
+                        proof,
+                    });
+                }
+            }
             PlayerCall::Friend {
                 request,
                 character: other,
@@ -657,7 +670,7 @@ mod tests {
         assert!(
             effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::Store(StoreOp::Report(_))))
+                .any(|effect| matches!(effect, Effect::Report(_)))
         );
     }
 

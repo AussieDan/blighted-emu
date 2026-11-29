@@ -186,6 +186,7 @@ impl SocialWorld {
             | Effect::TownProjectAnswered { .. }
             | Effect::CompanyAnswered { .. }
             | Effect::FindAccount { .. }
+            | Effect::Report(_)
             | Effect::Deliver { .. }
             | Effect::MoveCoins { .. }
             | Effect::OwnState { .. }

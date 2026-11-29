@@ -333,6 +333,27 @@ fn plan(
 
 /// The name of a thread of a [`PathPool`].
 const PATH_THREAD_NAME: &str = "path-search";
+/// The cores a [`PathPool`] leaves to the tick and to the network tasks, and the most threads it
+/// takes (our engineering limits). Measured on the game VM 2026-11-28: a pool of 8 threads on 8
+/// cores took 91 % of the sim's CPU time, and the tick, which needs less than one core, ran late
+/// 807 times in 28 minutes.
+const SPARE_CORES: usize = 2;
+const MAX_POOL_THREADS: usize = 4;
+/// Metric: way searches off the tick, by result.
+pub const METRIC_PATH_SEARCHES: &str = "sim_path_searches_total";
+/// Metric: the time the way searches off the tick took, in microseconds.
+pub const METRIC_PATH_SEARCH_MICROS: &str = "sim_path_search_microseconds_total";
+const RESULT_LABEL: &str = "result";
+/// The search found a whole way; a part of a way or none; its ask was too old to search.
+const RESULT_FOUND: &str = "found";
+const RESULT_NONE: &str = "none";
+const RESULT_STALE: &str = "stale";
+
+/// The threads of a [`PathPool`] on a machine whose tick may use `cores` threads: all but
+/// [`SPARE_CORES`], at least one and at most [`MAX_POOL_THREADS`].
+pub fn pool_threads(cores: usize) -> usize {
+    cores.saturating_sub(SPARE_CORES).clamp(1, MAX_POOL_THREADS)
+}
 
 /// A way search a mob asked off the tick.
 #[derive(Debug, Clone, Copy)]
@@ -448,12 +469,23 @@ fn search_jobs(
             return;
         };
         if job.asked.elapsed() > life {
+            metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => RESULT_STALE).increment(1);
             continue;
         }
+        let started = Instant::now();
+        let plan = find_path(ground, job.from, job.to, job.max_slope_deg, job.off_map);
+        let result = if plan.as_ref().is_some_and(|plan| plan.complete) {
+            RESULT_FOUND
+        } else {
+            RESULT_NONE
+        };
+        metrics::counter!(METRIC_PATH_SEARCHES, RESULT_LABEL => result).increment(1);
+        metrics::counter!(METRIC_PATH_SEARCH_MICROS)
+            .increment(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         let answer = PathAnswer {
             mob: job.mob,
             id: job.id,
-            plan: find_path(ground, job.from, job.to, job.max_slope_deg, job.off_map),
+            plan,
         };
         if done.send(answer).is_err() {
             return;
@@ -484,6 +516,15 @@ mod tests {
                 .iter()
                 .any(|(x, y)| (x[0]..=x[1]).contains(&feet.x) && (y[0]..=y[1]).contains(&feet.y))
         }
+    }
+
+    #[test]
+    fn a_pool_leaves_cores_to_the_tick_and_takes_few_threads() {
+        assert_eq!(pool_threads(1), 1, "at least one thread");
+        assert_eq!(pool_threads(SPARE_CORES), 1);
+        assert_eq!(pool_threads(SPARE_CORES + 3), 3);
+        assert_eq!(pool_threads(8), MAX_POOL_THREADS, "the game VM's 8 cores");
+        assert_eq!(pool_threads(64), MAX_POOL_THREADS);
     }
 
     /// Two walls across the straight way, with gaps at opposite ends: no one turn passes.

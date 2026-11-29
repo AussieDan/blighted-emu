@@ -172,18 +172,31 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     let world_file = Arc::new(WorldFile::load(&layout, &config.level)?);
     let level_collision =
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
+    log_memory("world file and level collision");
     let deferred = level_collision.deferred.clone();
     let quest_volumes = level_collision.volumes.clone();
-    let mob_bodies = level_collision.bodies_for(QueryFilter::Ai);
+    // The mobs' solids are the level's but the bodies that block only players, plus the bodies
+    // that block only mobs. A level with neither has one set of solids: the mobs then use the
+    // players' index, not a second copy of it (the open world's 2,146,861 bodies held about
+    // 300 MB twice, measured 2026-11-28).
+    let mob_only_bodies = level_collision.ai_bodies.len();
+    let player_only_bodies = level_collision.player_only.len();
+    let mob_bodies = (mob_only_bodies + player_only_bodies > 0)
+        .then(|| level_collision.bodies_for(QueryFilter::Ai));
     let nav_marks = level_collision.nav_marks.clone();
     let collision = Arc::new(CollisionIndex::new(LevelCollision {
         deferred: Vec::new(),
         ..level_collision
     }));
-    let mob_collision = Arc::new(collision.with_bodies(mob_bodies));
+    let mob_collision = match mob_bodies {
+        Some(bodies) => Arc::new(collision.with_bodies(bodies)),
+        None => Arc::clone(&collision),
+    };
     let marks = Arc::new(NavMarkIndex::of(&collision, &nav_marks));
     tracing::info!(
         bodies = mob_collision.body_count(),
+        mob_only_bodies,
+        player_only_bodies,
         marks = marks.len(),
         closed_meshes = collision.closed_mesh_count(),
         "mob collision"
@@ -228,10 +241,12 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     };
     let ground = ground_over(Arc::clone(&collision));
     let mob_ground = ground_over(mob_collision).with_marks(marks);
+    log_memory("collision indexes and ground");
     let gameplay = load_gameplay(&config.edge_config, config.world_id)?;
     let mut bundle = ContentBundle::load(&layout).map_err(RunError::Bundle)?;
     datatable_overrides::apply(&mut bundle.tables, &gameplay.datatable_overrides)?;
     log_gameplay(&gameplay);
+    log_memory("content bundle");
     let player_attacks = match PlayerAttacks::load(&layout) {
         Ok(table) => {
             tracing::info!(stances = table.len(), "player attack table");
@@ -333,6 +348,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             DungeonScripts::default()
         }
     };
+    log_memory("combat tables, mob looks and dungeon scripts");
     let mob_ai = match MobAi::load(
         &layout,
         world_file
@@ -352,11 +368,17 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             ai
         }
         Err(error) => {
-            tracing::warn!(%error, "no AI data: every mob stands at its spawn");
+            // Live 2026-11-27: a server ran with an AI data file of an older schema, and its mobs
+            // stood still; only this line said so.
+            tracing::error!(
+                %error,
+                "no AI data: every mob stands at its spawn; make the file again with `content-tool ai-data`"
+            );
             MobAi::new(AiData::default(), config.mob_ai, look_assets)
         }
     }
     .with_slice_vitals(slice_vitals);
+    log_memory("AI data");
     let tutorial_level = match FtueLevel::load(&layout) {
         Ok(level) => {
             tracing::info!(
@@ -674,6 +696,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     content.quest_volumes = quest_volumes;
     content.quest_guide = crate::quest_walk::quest_guide(&world_file, &bundle.tables, &content);
     tracing::info!(volumes = content.quest_volumes.len(), "level quest volumes");
+    log_memory("player content");
     let content = Arc::new(content);
     tracing::info!(
         disabled_items = content.disabled_items.len(),
@@ -691,6 +714,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         Some(quest) => tracing::info!(tasks = quest.len(), "tutorial quest"),
         None => tracing::warn!("no tutorial quest: the tutorial ends at its exit"),
     }
+    log_memory("all content");
     let design = match DesignData::load(&layout) {
         Ok(mut data) => data.levels.remove(&config.level).unwrap_or_default(),
         Err(error) => {
@@ -715,6 +739,30 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
 
 /// Logs the gameplay values: those the sim applies, and those kept for systems it does not
 /// have yet.
+/// The memory the process holds after start step `step` goes to the log, so a start shows
+/// which load takes it (2026-11-27: an open world sim holds 2.2 GB at its start, and a tester's
+/// PC with four of them ran out of memory). Only where the system gives the number (Linux).
+fn log_memory(step: &str) {
+    if let Some(resident_mb) = resident_mb() {
+        tracing::info!(step, resident_mb, "memory after start step");
+    }
+}
+
+/// The resident memory of this process in MB (`VmRSS` of `/proc/self/status`).
+fn resident_mb() -> Option<u64> {
+    const FIELD: &str = "VmRSS:";
+    const KB_PER_MB: u64 = 1024;
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix(FIELD))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kb / KB_PER_MB)
+}
+
 fn log_gameplay(gameplay: &GameplayConfig) {
     tracing::info!(
         character_xp = gameplay.xp.character,

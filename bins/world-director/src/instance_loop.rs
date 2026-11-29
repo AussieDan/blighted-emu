@@ -14,7 +14,7 @@
 //! each read it steps the territories' darkness and fills the invasions' rosters
 //! ([`crate::invasions`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -137,6 +137,9 @@ pub struct InstanceLoop {
     instances: Instances,
     launches: Launches,
     children: HashMap<BusId, Child>,
+    /// The instance sims it stopped that the registry still holds: a stopped sim stays in the
+    /// registry until its silence time, and gets no instance in that time.
+    stopped: HashSet<BusId>,
     events: mpsc::Sender<InstanceEvent>,
     /// The requests that wait for an instance's opening, by instance.
     waiting: HashMap<Uuid, Vec<Waiting>>,
@@ -179,6 +182,7 @@ impl InstanceLoop {
             instances: Instances::default(),
             launches: Launches::default(),
             children: HashMap::new(),
+            stopped: HashSet::new(),
             events,
             waiting: HashMap::new(),
             held: Vec::new(),
@@ -383,7 +387,7 @@ impl InstanceLoop {
             timeout_seconds: None,
         };
         self.launches.wanted(OPEN_WORLD_LEVEL, Instant::now());
-        let free = sims.free_instance_sims(OPEN_WORLD_LEVEL);
+        let free = self.free_sims(sims, OPEN_WORLD_LEVEL);
         let war = opening.war;
         let opened = self.instances.open_war(
             war,
@@ -490,7 +494,7 @@ impl InstanceLoop {
             timeout_seconds: None,
         };
         self.launches.wanted(&opening.level, Instant::now());
-        let free = sims.free_instance_sims(&opening.level);
+        let free = self.free_sims(sims, &opening.level);
         let opened = self.instances.open_match(
             opening.match_id,
             &request,
@@ -540,7 +544,7 @@ impl InstanceLoop {
                 return;
             }
         };
-        let free = sims.free_instance_sims(&request.message.level);
+        let free = self.free_sims(sims, &request.message.level);
         let ids = (Uuid::new_v4(), random_phase());
         let decision = self
             .instances
@@ -686,9 +690,7 @@ impl InstanceLoop {
     /// sim did not come in time are refused.
     fn release_held(&mut self, sims: &SimRegistry) {
         for held in std::mem::take(&mut self.held) {
-            if sims
-                .free_instance_sims(&held.request.message.level)
-                .is_empty()
+            if self.free_sims(sims, &held.request.message.level).is_empty()
                 && Instant::now() < held.until
             {
                 self.held.push(held);
@@ -764,6 +766,11 @@ impl InstanceLoop {
         });
     }
 
+    /// The free instance sims of `level` that can take an instance ([`running`]).
+    fn free_sims(&self, sims: &SimRegistry, level: &str) -> Vec<SimSlot> {
+        running(sims.free_instance_sims(level), &self.stopped)
+    }
+
     fn launch(&mut self, settings: &LaunchSettings, sims: &SimRegistry) {
         self.children.retain(|id, child| match child.try_wait() {
             Ok(None) => true,
@@ -789,8 +796,9 @@ impl InstanceLoop {
         }
         // A sim that just got an instance is not free, though its heartbeat does not show the
         // instance yet: stopping it would end that instance.
+        self.stopped.retain(|id| sims.level_of(id).is_some());
         let idle = |level: &str| -> Vec<SimSlot> {
-            sims.free_instance_sims(level)
+            running(sims.free_instance_sims(level), &self.stopped)
                 .into_iter()
                 .filter(|slot| !self.instances.holds(slot))
                 .collect()
@@ -815,10 +823,22 @@ impl InstanceLoop {
                 if let Err(error) = child.start_kill() {
                     tracing::warn!(sim = %id, %error, "instance sim not stopped");
                 }
+                self.stopped.insert(id);
             }
         }
         metrics::gauge!(METRIC_LAUNCHED_SIMS).set(self.children.len() as f64);
     }
+}
+
+/// The sims of `free` that the loop did not stop.
+///
+/// Bug, game VM 2026-11-28: the loop stopped a free instance sim and in the next second gave
+/// a new arena match to that same sim (12 times). The sim's last beats held it in the list of
+/// free sims for about 3 s; the open got `NoResponders` and the match ended at once.
+fn running(free: Vec<SimSlot>, stopped: &HashSet<BusId>) -> Vec<SimSlot> {
+    free.into_iter()
+        .filter(|slot| !stopped.contains(&slot.id))
+        .collect()
 }
 
 /// Asks the sim of `open` to run it (within `timeout`); whether it does.
@@ -920,5 +940,18 @@ mod tests {
             "group_timeout"
         );
         assert!(unix_ms() > 0);
+    }
+
+    #[test]
+    fn a_stopped_sim_is_not_free() {
+        let slot = |id: &str| SimSlot {
+            id: BusId::try_from(id.to_owned()).expect("a bus id"),
+            generation: 1,
+        };
+        let stopped = HashSet::from([slot("inst-10").id]);
+        assert_eq!(
+            running(vec![slot("inst-9"), slot("inst-10")], &stopped),
+            [slot("inst-9")]
+        );
     }
 }

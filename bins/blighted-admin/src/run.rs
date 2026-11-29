@@ -39,6 +39,7 @@ use crate::relay::front::{AgentLink, accept_agents, relay_agent_tls, relay_route
 use crate::relay::keys::write_relay_keys;
 use crate::server::{AppState, router};
 use crate::shapes::LevelShapes;
+use crate::staff::{Staff, StaffStore};
 use crate::studio::{LoadWorld, Studio};
 use crate::world::{WorldLayer, WorldLayerError, map_dir};
 
@@ -75,6 +76,12 @@ pub enum RunError {
     /// The global database cannot be reached or is not migrated (`edge-http migrate`).
     #[error("global database: {0}")]
     Database(String),
+    /// The variable named by `[staff] world_database_password_env` is not set.
+    #[error("the variable {0} with the world database password is not set")]
+    MissingWorldSecret(String),
+    /// The world database of `[staff]` cannot be reached or is not migrated.
+    #[error("world database: {0}")]
+    WorldDatabase(String),
     /// The password hasher cannot start.
     #[error(transparent)]
     Password(#[from] nw_login::password::PasswordError),
@@ -140,6 +147,10 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             let studio = studio.transpose().map_err(RunError::Studio)?;
             let state = match studio {
                 Some(studio) => state.with_studio(studio),
+                None => state,
+            };
+            let state = match staff_of(&config, &access).await? {
+                Some(staff) => state.with_staff(staff),
                 None => state,
             };
             let state = state.with_access(access);
@@ -371,6 +382,31 @@ async fn access_of(config: &AdminConfig) -> Result<Access, RunError> {
         }
         None => Ok(access),
     }
+}
+
+/// The staff pages of `config`: the world of `[live]`, the world database of `[staff]` and the
+/// global database of `access`; `None` without `[staff]`.
+async fn staff_of(config: &AdminConfig, access: &Access) -> Result<Option<Staff>, RunError> {
+    let (Some(staff), Some(live), Some(Store::Postgres(global))) =
+        (&config.staff, &config.live, access.store())
+    else {
+        return Ok(None);
+    };
+    let password = std::env::var(&staff.world_database_password_env)
+        .map_err(|_| RunError::MissingWorldSecret(staff.world_database_password_env.clone()))?;
+    let world = nw_db::connect(&staff.world_database, &password)
+        .await
+        .map_err(|error| RunError::WorldDatabase(error.to_string()))?;
+    nw_db::check_schema(&world, &nw_db::WORLD_MIGRATOR)
+        .await
+        .map_err(|error| RunError::WorldDatabase(error.to_string()))?;
+    Ok(Some(Staff::new(
+        live.world_id,
+        StaffStore::Postgres {
+            global: global.clone(),
+            world,
+        },
+    )))
 }
 
 /// The request checks of `front`: the `[access] hosts` over HTTPS in server mode, else the

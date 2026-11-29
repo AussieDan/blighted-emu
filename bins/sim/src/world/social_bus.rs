@@ -149,17 +149,27 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return CoinReply::NotHere;
         };
-        let coins = if transfer.change < 0 {
-            player.coins.checked_sub(transfer.change.unsigned_abs())
+        match player.change_coins(transfer.change) {
+            Some(coins) => CoinReply::Done { coins },
+            None => CoinReply::TooFew,
+        }
+    }
+}
+
+impl Player {
+    /// Changes the player's coins by `change` (hundredths; below 0 takes them) and marks them
+    /// for its client: the coins after the change, or `None` and no change when it holds fewer
+    /// than the take. Coins never go below 0. The company treasury and a staff rollback move
+    /// coins this way.
+    pub(super) fn change_coins(&mut self, change: i64) -> Option<u64> {
+        let coins = if change < 0 {
+            self.coins.checked_sub(change.unsigned_abs())?
         } else {
-            Some(player.coins.saturating_add(transfer.change.unsigned_abs()))
+            self.coins.saturating_add(change.unsigned_abs())
         };
-        let Some(coins) = coins else {
-            return CoinReply::TooFew;
-        };
-        player.coins = coins;
-        player.coins_changed = true;
-        CoinReply::Done { coins }
+        self.coins = coins;
+        self.coins_changed = true;
+        Some(coins)
     }
 }
 

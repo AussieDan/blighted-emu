@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The GM routes (admin studio spec section 8.2). Each checks the rank on the server, sends the
 //! command to the sim that owns the target, and writes an audit row. Coins are set here
-//! ([`SET_COINS_ROUTE`]); GM chat commands go through the game's own chat on the sims. Messages
-//! to players and chat mutes are not here: their admin routes are not made.
+//! ([`SET_COINS_ROUTE`]); GM chat commands go through the game's own chat on the sims. Warnings,
+//! chat mutes, jails and rollbacks are staff routes ([`crate::staff::api`]).
 //!
 //! A ban is stored in the global database, then every sim saves and closes the account's
 //! players ([`AdminAction::KickAccount`]). `edge-http` ends the account's game sessions at their
@@ -71,12 +71,12 @@ pub const SET_COINS_ROUTE: &str = "/api/gm/set-coins";
 /// `GET`: the weapon mastery ids, the top level and the top rank, for the page.
 pub const PROGRESSION_ROUTE: &str = "/api/gm/progression";
 
-/// Lowest rank of a kick.
-pub const KICK_RANK: AdminRank = AdminRank::Csr;
-/// Lowest rank of the other live commands and of bans.
-pub const GM_RANK: AdminRank = AdminRank::GameMaster;
-/// Lowest rank that changes ranks.
-pub const RANKS_RANK: AdminRank = AdminRank::HeadAdmin;
+/// Lowest rank of a kick: the moderator role.
+pub const KICK_RANK: AdminRank = crate::staff::MODERATOR;
+/// Lowest rank of the other live commands and of bans: the game master role.
+pub const GM_RANK: AdminRank = crate::staff::GAME_MASTER;
+/// Lowest rank that changes ranks: the admin role.
+pub const RANKS_RANK: AdminRank = crate::staff::ADMIN;
 /// Audit rows a page gets by default, and at most.
 const AUDIT_DEFAULT_ROWS: i64 = 100;
 const AUDIT_MAX_ROWS: i64 = 1000;
@@ -302,7 +302,7 @@ enum Owner {
 }
 
 /// One audited GM command.
-struct Gm<'a> {
+pub(crate) struct Gm<'a> {
     state: &'a AppState,
     actor: &'a Actor,
     command: &'static str,
@@ -311,7 +311,8 @@ struct Gm<'a> {
 }
 
 impl Gm<'_> {
-    async fn audit(&self, result: &str) {
+    /// Writes the audit row of the command with `result`.
+    pub(crate) async fn audit(&self, result: &str) {
         self.state
             .access
             .record(
@@ -325,7 +326,7 @@ impl Gm<'_> {
     }
 
     /// 403 and an audit row when the actor's rank is below `rank`.
-    async fn refused(&self, rank: AdminRank) -> Option<Response> {
+    pub(crate) async fn refused(&self, rank: AdminRank) -> Option<Response> {
         if self.actor.rank >= rank {
             return None;
         }
@@ -360,7 +361,8 @@ impl Gm<'_> {
         (status, result).into_response()
     }
 
-    async fn send_to(
+    /// Sends `action` to `sim` as the actor's command and waits for the answer.
+    pub(crate) async fn send_to(
         &self,
         commands: &Commands,
         sim: &BusId,
@@ -376,7 +378,7 @@ impl Gm<'_> {
 }
 
 /// The status and text of a sim's answer.
-fn answer(reply: Result<AdminReply, SendError>) -> (StatusCode, String) {
+pub(crate) fn answer(reply: Result<AdminReply, SendError>) -> (StatusCode, String) {
     match reply {
         Ok(AdminReply::Done) => (StatusCode::OK, "done".to_owned()),
         Ok(AdminReply::Spawned { entities }) => {
@@ -402,7 +404,8 @@ fn answer(reply: Result<AdminReply, SendError>) -> (StatusCode, String) {
     }
 }
 
-fn gm<'a>(
+/// The audited GM command `command` of `actor` on `target` with the values `detail`.
+pub(crate) fn gm<'a>(
     state: &'a AppState,
     actor: &'a Actor,
     command: &'static str,
@@ -771,7 +774,7 @@ async fn start_event(
 }
 
 /// Every sim the live state shows.
-fn all_sims(state: &AppState) -> Vec<BusId> {
+pub(crate) fn all_sims(state: &AppState) -> Vec<BusId> {
     state.live.as_ref().map_or_else(Vec::new, |live| {
         lock(live.state())
             .sim_ids()
@@ -1005,40 +1008,63 @@ async fn ban(
     (status, result).into_response()
 }
 
+/// What the sims answered to one action sent to each of them.
+#[derive(Debug, Default)]
+pub(crate) struct Spread {
+    /// The sims that carried it out.
+    pub(crate) done: Vec<String>,
+    /// The sims that refused it or gave no answer, each with its answer.
+    pub(crate) failed: Vec<String>,
+}
+
+/// Sends `action` of `gm` to every sim the live state shows. A sim without the target
+/// ([`AdminReply::NotMine`]) is in neither list. `None` without a live link to the sims.
+pub(crate) async fn send_to_every_sim(
+    state: &AppState,
+    gm: &Gm<'_>,
+    action: &AdminAction,
+) -> Option<Spread> {
+    let (Some(commands), Some(_)) = (&state.commands, &state.live) else {
+        return None;
+    };
+    let mut spread = Spread::default();
+    for sim in all_sims(state) {
+        match gm.send_to(commands, &sim, action.clone()).await {
+            Ok(AdminReply::Done) => spread.done.push(sim.to_string()),
+            Ok(AdminReply::NotMine) => {}
+            other => spread.failed.push(format!("{sim}: {}", answer(other).1)),
+        }
+    }
+    Some(spread)
+}
+
 /// Asks every sim to kick the players of banned `account`. `200` when every sim answered (the
 /// account's players are gone); `502` with the sims that did not, as the ban is stored but a
 /// player may still be in the game there.
-async fn kick_account(state: &AppState, gm: &Gm<'_>, account: Uuid) -> (StatusCode, String) {
-    let (Some(commands), Some(_)) = (&state.commands, &state.live) else {
+pub(crate) async fn kick_account(
+    state: &AppState,
+    gm: &Gm<'_>,
+    account: Uuid,
+) -> (StatusCode, String) {
+    let Some(spread) = send_to_every_sim(state, gm, &AdminAction::KickAccount { account }).await
+    else {
         return (
             StatusCode::BAD_GATEWAY,
             "banned; no live link to the sims: a player in the game stays until it leaves"
                 .to_owned(),
         );
     };
-    let mut kicked = Vec::new();
-    let mut failed = Vec::new();
-    for sim in all_sims(state) {
-        match gm
-            .send_to(commands, &sim, AdminAction::KickAccount { account })
-            .await
-        {
-            Ok(AdminReply::Done) => kicked.push(sim.to_string()),
-            Ok(AdminReply::NotMine) => {}
-            other => failed.push(format!("{sim}: {}", answer(other).1)),
-        }
-    }
-    if failed.is_empty() {
-        let result = if kicked.is_empty() {
+    if spread.failed.is_empty() {
+        let result = if spread.done.is_empty() {
             "done; not in the game".to_owned()
         } else {
-            format!("done; kicked on {}", kicked.join(", "))
+            format!("done; kicked on {}", spread.done.join(", "))
         };
         (StatusCode::OK, result)
     } else {
         (
             StatusCode::BAD_GATEWAY,
-            format!("banned; kick not confirmed on {}", failed.join(", ")),
+            format!("banned; kick not confirmed on {}", spread.failed.join(", ")),
         )
     }
 }
@@ -1109,7 +1135,10 @@ async fn audit(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    //! The GM route tests, and the fixture of the staff route tests: a local-mode site with one
+    //! fake sim that shows two players.
+
     use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
@@ -1130,7 +1159,8 @@ mod tests {
     use crate::world::tests::test_layer;
 
     const CAP: usize = 5_000;
-    const LISTEN: &str = "127.0.0.1:9180";
+    /// The address of the test site.
+    pub(crate) const LISTEN: &str = "127.0.0.1:9180";
     const PLAYER: u64 = 41;
     const OTHER: u64 = 42;
     const OTHER_X: f32 = 77.0;
@@ -1139,10 +1169,14 @@ mod tests {
     const LOGIN: &str = "ada";
     const LOGIN_ACCOUNT: u128 = 5;
 
-    struct Fixture {
-        sims: Arc<Mutex<FakeSims>>,
-        store: Arc<Mutex<MemoryStore>>,
-        state: AppState,
+    /// A site with fake sims and a memory store.
+    pub(crate) struct Fixture {
+        /// The commands sent and the answers to give.
+        pub(crate) sims: Arc<Mutex<FakeSims>>,
+        /// The logins, ranks and audit rows.
+        pub(crate) store: Arc<Mutex<MemoryStore>>,
+        /// The state of the routes.
+        pub(crate) state: AppState,
     }
 
     fn sim() -> BusId {
@@ -1164,7 +1198,8 @@ mod tests {
         }
     }
 
-    fn fixture() -> Fixture {
+    /// A local-mode site whose one sim shows two players.
+    pub(crate) fn fixture() -> Fixture {
         let live_state = shared();
         {
             let mut live = lock(&live_state);
@@ -1246,7 +1281,8 @@ mod tests {
         Fixture { sims, store, state }
     }
 
-    fn post(uri: &str, body: &Value) -> Request<Body> {
+    /// A `POST` of `body` to `uri` that passes the request checks.
+    pub(crate) fn post(uri: &str, body: &Value) -> Request<Body> {
         Request::builder()
             .method(Method::POST)
             .uri(uri)
@@ -1265,11 +1301,13 @@ mod tests {
             .status()
     }
 
-    fn answer_next(fixture: &Fixture, reply: Option<AdminReply>) {
+    /// Queues the next answer of the fake sim; `None` is a time-out.
+    pub(crate) fn answer_next(fixture: &Fixture, reply: Option<AdminReply>) {
         fixture.sims.lock().expect("sims").answers.push_back(reply);
     }
 
-    fn sent(fixture: &Fixture) -> Vec<AdminAction> {
+    /// The actions sent to the fake sim, in order.
+    pub(crate) fn sent(fixture: &Fixture) -> Vec<AdminAction> {
         fixture
             .sims
             .lock()
@@ -1280,7 +1318,8 @@ mod tests {
             .collect()
     }
 
-    fn results(fixture: &Fixture) -> Vec<String> {
+    /// The results of the audit rows, in order.
+    pub(crate) fn results(fixture: &Fixture) -> Vec<String> {
         lock_store(&fixture.store)
             .audit
             .iter()

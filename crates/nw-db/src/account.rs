@@ -13,9 +13,11 @@ const DISCORD_LOGIN_PKEY: &str = "discord_login_pkey";
 /// One Discord login per account (`discord_login.account_id UNIQUE`).
 const DISCORD_LOGIN_ACCOUNT_KEY: &str = "discord_login_account_id_key";
 
-/// Columns of [`Account`], in this order, for `query_as`.
+/// Columns of [`Account`], in this order, for `query_as`. An account is banned while its
+/// permanent ban is on or its temporary ban has not ended (global migration 0011).
 const ACCOUNT_COLUMNS: &str = "account.account_id, account.display_name, \
-     CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), account.banned";
+     CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), \
+     (account.banned OR COALESCE(account.banned_until > now(), false))";
 
 type AccountRow = (Uuid, String, i64, bool);
 
@@ -188,13 +190,17 @@ pub async fn account_by_login_name(pool: &PgPool, name: &str) -> Result<Option<A
     Ok(row.map(account_from_row))
 }
 
-/// Sets or clears the ban flag. Returns false when the account does not exist.
+/// Sets or clears the permanent ban. Clearing it also ends a temporary ban
+/// ([`crate::ban_account_until`]). Returns false when the account does not exist.
 pub async fn set_banned(pool: &PgPool, account_id: Uuid, banned: bool) -> Result<bool, DbError> {
-    let result = sqlx::query("UPDATE account SET banned = $2 WHERE account_id = $1")
-        .bind(account_id)
-        .bind(banned)
-        .execute(pool)
-        .await?;
+    let result = sqlx::query(
+        "UPDATE account SET banned = $2, \
+         banned_until = CASE WHEN $2 THEN banned_until ELSE NULL END WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .bind(banned)
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() > 0)
 }
 

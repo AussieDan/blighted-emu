@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Staff · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="gm-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <a href="/">Home</a>
+    <a href="/live">Live</a>
+    <a href="/live3d">Live 3D</a>
+    <a href="/studio">Studio</a>
+    <a href="/records">Records</a>
+    <a href="/scripts">Scripts</a>
+    <a href="/todo">To-do</a>
+    <a href="/gm">GM</a>
+    <a href="/staff" aria-current="page">Staff</a>
+    <a href="/web/map.html">Map</a>
+    <a href="/web/captures.html">Captures</a>
+    <span class="bar-end">
+      <span class="status" id="me"></span>
+      <button type="button" id="logout" hidden>Log out</button>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">Blighted Emu · Staff</h1>
+    <div class="gm-board">
+      <div class="gm-column">
+        <section class="game-panel online" aria-label="Reports">
+          <h2>Reports <span class="status" id="report-count"></span></h2>
+          <p class="hint">The reports players made, newest first. Pick one to see its proof and to act on the reported player.</p>
+          <form class="gm" id="report-filter">
+            <select id="report-state" aria-label="state">
+              <option value="open">Open</option>
+              <option value="closed">Closed</option>
+              <option value="all">All</option>
+            </select>
+            <input type="text" id="report-reason" aria-label="reason value" placeholder="reason">
+            <input type="text" id="report-reported" aria-label="reported character id" placeholder="character id" class="wide">
+            <button type="submit">Show</button>
+          </form>
+          <ul class="list online-list" id="reports"></ul>
+          <button type="button" id="reports-more" hidden>Older reports</button>
+        </section>
+        <section class="game-panel" aria-label="Act on a player">
+          <h2>Act on a player</h2>
+          <p class="hint">Every action needs a reason. It goes into the audit log of the GM page with your name and the target. A mute or a jail of 0 minutes lifts it. A ban with no hours is for good.</p>
+          <form class="gm" id="act">
+            <input type="text" id="act-character" aria-label="character id" placeholder="character id" class="wide">
+            <input type="text" id="act-reason" aria-label="reason" placeholder="reason" class="wide">
+            <input type="text" id="act-warning" aria-label="warning text" placeholder="warning the player reads" class="wide">
+            <button type="button" data-action="staff_warn" id="warn">Warn</button>
+            <button type="button" data-action="staff_kick" id="kick">Kick</button>
+            <input type="text" id="act-mute-minutes" aria-label="mute minutes" placeholder="minutes">
+            <button type="button" data-action="staff_mute" id="mute">Mute</button>
+            <input type="text" id="act-jail-minutes" aria-label="jail minutes" placeholder="minutes">
+            <button type="button" data-action="staff_jail" id="jail">Jail</button>
+            <input type="text" id="act-ban-hours" aria-label="ban hours" placeholder="hours, empty for good">
+            <button type="button" data-action="staff_temp_ban" class="danger" id="ban">Ban</button>
+          </form>
+        </section>
+        <section class="game-panel" aria-label="Roles">
+          <h2>Roles</h2>
+          <p class="hint">The lowest role of each staff action. A moderator is a CSR rank, an admin a head admin rank. A higher role does all a lower one does.</p>
+          <table class="grid">
+            <thead><tr><th>Action</th><th>Lowest role</th></tr></thead>
+            <tbody id="roles"></tbody>
+          </table>
+        </section>
+      </div>
+      <div class="gm-column gm-main">
+        <section class="game-panel picked" aria-label="Picked row" id="picked" hidden>
+          <h2 id="picked-title"></h2>
+          <p class="hint" id="picked-facts"></p>
+          <pre class="detail" id="picked-proof"></pre>
+          <form class="gm" id="close-report" hidden>
+            <input type="text" id="close-outcome" aria-label="what staff did" placeholder="what staff did" class="wide">
+            <button type="submit">Close the report</button>
+          </form>
+        </section>
+        <p class="empty-note">Pick a report or a world audit row to see its proof.</p>
+        <p class="status game-note" id="status" role="status"></p>
+        <section class="game-panel audit" aria-label="World audit log" id="world-audit-block">
+          <h2>World audit log <span class="status" id="world-audit-count"></span></h2>
+          <p class="hint">The GM commands the sims ran and the players they flagged, newest first.</p>
+          <form class="gm" id="world-audit-filter">
+            <select id="world-audit-kind" aria-label="kind">
+              <option value="">Every kind</option>
+              <option value="suspect">Flags</option>
+              <option value="gm_command">GM commands</option>
+              <option value="economy">Daily economy jumps</option>
+            </select>
+            <input type="text" id="world-audit-character" aria-label="character id" placeholder="character id" class="wide">
+            <button type="submit">Show</button>
+          </form>
+          <div class="table-scroll">
+            <table class="grid">
+              <thead><tr><th>Time</th><th>Kind</th><th>Sim</th><th>Command</th><th>Target</th><th>Result</th></tr></thead>
+              <tbody id="world-audit"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="game-panel" aria-label="Economy rows" id="economy-block">
+          <h2>Coins and items <span class="status" id="economy-count"></span></h2>
+          <p class="hint">The coin and item changes of the character in the act form, newest first. Tick rows and roll them back: what the character got is taken (through its sim when it is in the game), and what it lost is given back at its next delivery round. A row is rolled back once only.</p>
+          <form class="gm" id="economy-form">
+            <button type="button" id="economy-load">Show the rows of the character</button>
+            <button type="submit" class="danger" data-action="staff_rollback" id="rollback">Roll back the ticked rows</button>
+          </form>
+          <div class="table-scroll">
+            <table class="grid">
+              <thead><tr><th></th><th>Time</th><th>Kind</th><th>Character</th><th>Change</th><th>Other</th></tr></thead>
+              <tbody id="economy"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="/web/staff-page.js"></script>
+</body>
+</html>

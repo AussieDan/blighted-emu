@@ -13,6 +13,8 @@ use nw_db::{
 };
 use uuid::Uuid;
 
+use crate::reports::PendingReport;
+
 /// One thing for the service to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -53,6 +55,9 @@ pub enum Effect {
     },
     /// Store a change.
     Store(StoreOp),
+    /// Ask the sims of a report's two players for their places and last refusals, then store
+    /// the report ([`PendingReport::finish`], [`StoreOp::Report`]).
+    Report(PendingReport),
     /// Read the account of a character the state did not load at start (a character made since);
     /// the answer comes back with `SocialWorld::account_found`.
     FindAccount {

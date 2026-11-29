@@ -1236,6 +1236,14 @@ impl EncounterObjects {
         entity >= ENCOUNTER_OBJECT_ENTITY_BASE
     }
 
+    /// The facet entity of standing start object `number`: what a client's interaction with it
+    /// names.
+    pub(super) fn facet_of(&self, number: u64) -> Option<u64> {
+        self.objects
+            .get(&number)
+            .map(|object| nw_messages::facet_of_raw_id(&object.gde_ref))
+    }
+
     /// The slice path of standing start object `number`.
     pub(super) fn slice_of(&self, number: u64) -> Option<&str> {
         self.objects

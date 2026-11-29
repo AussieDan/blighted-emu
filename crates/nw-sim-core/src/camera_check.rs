@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 
 use crate::character::yaw_axes;
 use crate::movement::Position;
+use crate::steering::{yaw_gap, yaw_toward};
 
 /// How far the camera sits to the right of the body, m (Observed: the side offset of the camera
 /// from the retail own place, median 0.50 m; 8,029 of 14,584 newchar samples within 0.01 m).
@@ -97,6 +98,12 @@ const ORBIT_TURN_RAD: f32 = 0.3;
 /// put the towns session's records more than 0.5 m off from retail's places from 26.5 % to
 /// 27.5 %).
 pub const MAX_BOOM_M: f32 = 9.0;
+/// The least distance ahead of the camera's pivot of a point under the crosshair, m (our choice:
+/// it keeps the view of [`CameraView::of_body_on`] off the vertical, where a view has no
+/// direction in the ground plane and gives the check no boom).
+const LEAST_AHEAD_M: f32 = 0.1;
+/// A body that does not move.
+const STILL: [f32; 2] = [0.0; 2];
 /// The boom of a camera that follows the body, m.
 const BOOM_RANGE_M: std::ops::Range<f32> = 0.0..MAX_BOOM_M;
 /// Records in a row at rest whose boom stays within [`ZOOM_STEADY_M`] after which that boom is
@@ -190,6 +197,21 @@ impl CameraView {
             z: body.z + CAMERA_RISE_M + boom * pitch.sin(),
         };
         Self::new(camera, yaw, pitch)
+    }
+
+    /// The camera of a still body at `body` on a boom of `boom` m with its crosshair on `point`:
+    /// the camera, its pivot (the body's shoulder: [`SHOULDER_RIGHT_M`] to the right of the body
+    /// and [`CAMERA_RISE_M`] above its feet) and the point lie on one line, so the body turns
+    /// aside from the point by the shoulder's offset. A point nearer the body than that offset
+    /// is as near the line as the offset lets it be. A bot that attacks sends it as its
+    /// records' camera, as the game client sends the camera that holds its crosshair on a foe.
+    pub fn of_body_on(body: Position, point: Position, boom: f32) -> Self {
+        let distance_m = body.horizontal_distance(point);
+        let aside = (SHOULDER_RIGHT_M / distance_m).min(1.0).asin();
+        let yaw = yaw_gap(0.0, yaw_toward(body, point) + aside);
+        let ahead_m = (distance_m * aside.cos()).max(LEAST_AHEAD_M);
+        let drop_m = body.z + CAMERA_RISE_M - point.z;
+        Self::of_body(body, yaw, drop_m.atan2(ahead_m), boom, STILL)
     }
 }
 
@@ -840,6 +862,55 @@ mod tests {
             .observe(view, body, [0.0; 2], [0.0; 2], true, false)
             .expect("fits");
         assert!((seen.boom_m - ZOOM_M).abs() < CLOSE_M, "{seen:?}");
+    }
+
+    /// The camera of a body with its crosshair on a point puts the same body back on its boom,
+    /// and its look passes through the point: one beside the body, one lower and behind it,
+    /// one nearer than the shoulder's offset.
+    #[test]
+    fn the_camera_with_its_crosshair_on_a_point_looks_through_it_from_the_same_body() {
+        const NEAR_M: f32 = 0.3;
+        let body = Position {
+            x: 12134.1,
+            y: 5266.3,
+            z: 51.3,
+        };
+        let beside = Position {
+            x: body.x - 2.1,
+            y: body.y + 0.4,
+            z: body.z + 0.5,
+        };
+        let behind = Position {
+            x: body.x + 6.0,
+            y: body.y - 9.0,
+            z: body.z - 3.0,
+        };
+        for point in [beside, behind] {
+            let view = CameraView::of_body_on(body, point, BOOM);
+            let back = view.body(BOOM, STILL);
+            assert!(back.horizontal_distance(body) < CLOSE_M, "{back:?}");
+            assert!((back.z - body.z).abs() < CLOSE_M, "{back:?}");
+            let (forward, _) = yaw_axes(view.yaw);
+            let level_m = view.camera.horizontal_distance(point);
+            let along_m = level_m / view.pitch.cos();
+            let on_look = Position {
+                x: view.camera.x + forward[0] * level_m,
+                y: view.camera.y + forward[1] * level_m,
+                z: view.camera.z - along_m * view.pitch.sin(),
+            };
+            assert!(on_look.horizontal_distance(point) < CLOSE_M, "{on_look:?}");
+            assert!((on_look.z - point.z).abs() < CLOSE_M, "{on_look:?}");
+        }
+        let near = Position {
+            x: body.x,
+            y: body.y + NEAR_M,
+            z: body.z + 1.0,
+        };
+        let view = CameraView::of_body_on(body, near, BOOM);
+        let back = view.body(BOOM, STILL);
+        assert!(back.horizontal_distance(body) < CLOSE_M, "{back:?}");
+        assert!(view.pitch > 0.0 && view.pitch < std::f32::consts::FRAC_PI_2);
+        assert!((view.boom_to(body, STILL) - BOOM).abs() < CLOSE_M);
     }
 
     #[test]

@@ -59,7 +59,7 @@ use nw_testclient::play::{PlayData, PlayReport, PlaySettings, Verdict, run_play}
 use nw_testclient::record_walk::InputDevice;
 use nw_testclient::rep::{LedgerSlot, RepClient};
 use nw_testclient::swarm::run_swarm;
-use nw_testclient::systems::{SystemsBoard, SystemsCheck, SystemsData, seat_steps};
+use nw_testclient::systems::{SystemsBoard, SystemsCheck, SystemsData, seat_activities};
 use nw_testclient::udp::{Hold, run_rep};
 use nw_testclient::voice::{VoiceSettings, run_voice};
 use nw_testclient::walk::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token, walk};
@@ -67,6 +67,12 @@ use nw_world::WorldFile;
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::CollisionIndex;
 use nw_world::quick_courses::QuickCoursePaths;
+
+/// The allocator of the process: it gives freed memory back to the system (a bot holds the
+/// content tables it reads at its start; 1.2 GB a bot process with the system's allocator,
+/// measured on the game VM 2026-11-27).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The committed example configuration.
 const DEFAULT_CONFIG: &str = "config/nw-testclient.toml";
@@ -248,7 +254,9 @@ enum Command {
     },
     /// Game master bots check one of the server's systems through the client's calls
     /// (`nw_testclient::systems`): saves, the economy, the trading post, social, character
-    /// progress. A new account is registered; each needs the game master rank.
+    /// progress, the Group Finder, the random expedition queue, the mobs with a stand-in
+    /// behaviour tree, the free-for-all zone and the influence towers. A new account is
+    /// registered; each needs the game master rank.
     Systems {
         /// The check.
         #[arg(long, value_enum)]
@@ -1348,11 +1356,8 @@ async fn systems(
     };
     let seats = GroupBoard::seats(bots.len());
     let runs = bots.iter().zip(&seats).map(|(settings, seat)| {
-        let activity = Activity {
-            kind: ActivityKind::Systems,
-            steps: seat_steps(check, seat, &data),
-        };
-        let mut play = content.play_data(vec![activity], Some(seat.clone()));
+        let activities = seat_activities(check, seat, &data);
+        let mut play = content.play_data(activities, Some(seat.clone()));
         play.activities_first = true;
         play.game_master_setup = check.game_master_setup();
         let bot = seat.number();

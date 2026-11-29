@@ -138,9 +138,9 @@ pub(crate) const LONG_WAIT: Duration = Duration::from_secs(25);
 /// sim was busy (live 2026-11-24 07:20Z, `99A_MSQ_15_Ritual`, QuestHeartforge).
 pub(crate) const INSTANCE_ENTRY_WAIT: Duration = Duration::from_secs(70);
 /// The first words of the sim's `!state` line.
-const STATE_LEVEL: &str = "state level ";
+pub(crate) const STATE_LEVEL: &str = "state level ";
 /// How the first word of the PvP part of the `!state` line starts.
-const STATE_PVP: &str = " pvp ";
+pub(crate) const STATE_PVP: &str = " pvp ";
 
 /// An activity a player does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -249,6 +249,9 @@ pub struct BotSight<'a> {
     pub world: &'a WorldView,
     /// Where the bot stands, east, north and height; `None` before its first own place.
     pub place: Option<[f32; 3]>,
+    /// What the bot saw of the fights: the mobs in view and the hits it took
+    /// ([`crate::view::CombatView`]).
+    pub combat: &'a crate::view::CombatView,
 }
 
 /// The calls of an act that reads what the bot saw: `None` to wait for a later tick, else the
@@ -264,6 +267,10 @@ pub type DynamicInteraction = Box<dyn Fn(&BotSight<'_>) -> Option<InteractionReq
 /// A proof that reads what the bot saw: `None` while it waits, else whether the step worked
 /// (with why not).
 pub type Check = Box<dyn Fn(&BotSight<'_>) -> Option<Result<(), String>>>;
+
+/// A proof that reads what the bot saw and notes what it found: `None` while it waits, else
+/// the note for the report when the step worked, or why not.
+pub type NoteCheck = Box<dyn Fn(&BotSight<'_>) -> Option<Result<String, String>>>;
 
 /// What a step sends.
 pub enum Act {
@@ -398,6 +405,9 @@ pub enum Proof {
     Paused,
     /// A check of what the bot saw ([`Check`]), described.
     Check(Check, String),
+    /// A check of what the bot saw whose note the report gives after the step ([`NoteCheck`]),
+    /// described.
+    Noted(NoteCheck, String),
 }
 
 /// What a bot does in a match of a queued game mode ([`Act::PlayMatch`]). The two roles of
@@ -461,14 +471,16 @@ pub enum MatchEnd {
     },
     /// The war or invasion ended: its result came (245).
     WarEnded,
+    /// The play lasted this long: an open world fight of a set time (the free-for-all zone).
+    After(Duration),
 }
 
 impl MatchEnd {
-    /// The game mode the play is in; `None` for a war.
+    /// The game mode the play is in; `None` for a war or a timed open world fight.
     pub const fn mode(self) -> Option<u32> {
         match self {
             Self::LeftMode(mode) | Self::ScriptState { mode, .. } => Some(mode),
-            Self::WarEnded => None,
+            Self::WarEnded | Self::After(_) => None,
         }
     }
 }
@@ -705,7 +717,19 @@ pub fn pvp_flag_shown(line: &str) -> bool {
 
 /// A toggle of the PvP flag (2525).
 fn pvp_toggle() -> Act {
-    facet(|header| ClientFacetMsg::TogglePvpFlag { header }, 0)
+    Act::Call(Box::new(pvp_toggle_call))
+}
+
+/// The toggle of the PvP flag (2525) of the bot `own`.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when the call does not write.
+pub(crate) fn pvp_toggle_call(own: u64) -> Result<(u64, Vec<u8>), MessageError> {
+    let call = ClientFacetMsg::TogglePvpFlag {
+        header: FacetHeader::of(0, own),
+    };
+    Ok((call.type_index(), call.encode()?))
 }
 
 fn pvp() -> Vec<Step> {
@@ -1893,7 +1917,7 @@ fn pvp_foe() -> Vec<Step> {
 
 /// The bot joins `faction` and makes the company `company` (or is in it already, or the name
 /// is taken).
-fn faction_and_company(faction: &str, company: &str) -> Vec<Step> {
+pub(crate) fn faction_and_company(faction: &str, company: &str) -> Vec<Step> {
     let made = sim::world::company_made(company);
     vec![
         faction_step(faction),
@@ -2101,8 +2125,9 @@ fn join_queue(id: &str, activity: u16) -> Step {
     )
 }
 
-/// The two role picks of a join (6272): the bot is in the queue after the second.
-fn pick_roles() -> Step {
+/// The two role picks of a join (6272): the bot is in the queue after the second, which
+/// `queued` proves.
+fn pick_roles(queued: Proof) -> Step {
     step(
         "pick the roles (6272 twice)",
         [FIRST_ROLE, DAMAGE_ROLE]
@@ -2114,8 +2139,8 @@ fn pick_roles() -> Step {
                 })
             })
             .collect(),
-        Proof::Sent,
-        Duration::ZERO,
+        queued,
+        STEP_WAIT,
     )
 }
 
@@ -2142,7 +2167,7 @@ fn queue_leave_steps(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
             STEP_WAIT,
         ),
         join_queue(&id, ARENA_ACTIVITY),
-        pick_roles(),
+        pick_roles(Proof::Sent),
         step(
             format!("leave the {id} queue (1066)"),
             vec![participant_call(move |header| {
@@ -2236,7 +2261,22 @@ fn queued_match_steps(data: &ActivityData<'_>, kind: InstanceKind) -> Result<Vec
 /// two 6272, the pop (the match id in the own participant state), 5741 with 946 answered with
 /// 5449, 5450 and the move into the game mode.
 fn queue_entry_steps(id: &str, crc: u32, activity: u16) -> Vec<Step> {
-    let id = id.to_owned();
+    queued_entry_steps(
+        join_queue(id, activity),
+        Proof::Sent,
+        id,
+        matchmaking_shows(
+            move |matchmaking| matchmaking.active.contains(&crc),
+            "the game mode in the own participant state",
+        ),
+    )
+}
+
+/// The calls by which the bot enters a game mode through a queue with the join step `join`, as
+/// the client does (the sim's `queue` module text): 6211 (subscribe), the join, the two 6272
+/// (`queued` proves the queue after them), the pop (the match id in the own participant state),
+/// 5741 with 946 answered with 5449, 5450 and the move into `id`, which `arrived` proves.
+pub(crate) fn queued_entry_steps(join: Step, queued: Proof, id: &str, arrived: Proof) -> Vec<Step> {
     vec![
         step(
             "open the queue screen (6211)",
@@ -2249,8 +2289,8 @@ fn queue_entry_steps(id: &str, crc: u32, activity: u16) -> Vec<Step> {
             Proof::Sent,
             Duration::ZERO,
         ),
-        join_queue(&id, activity),
-        pick_roles(),
+        join,
+        pick_roles(queued),
         step(
             "the queue finds a match",
             Vec::new(),
@@ -2273,10 +2313,7 @@ fn queue_entry_steps(id: &str, crc: u32, activity: u16) -> Vec<Step> {
             vec![participant_call(|header| {
                 GameModeClientMsg::MatchmakingLoginConfirmed { header }
             })],
-            matchmaking_shows(
-                move |matchmaking| matchmaking.active.contains(&crc),
-                "the game mode in the own participant state",
-            ),
+            arrived,
             ARRIVAL_WAIT,
         ),
     ]

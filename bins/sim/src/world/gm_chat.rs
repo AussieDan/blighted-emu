@@ -3,7 +3,9 @@
 //! (docs/re/2026-09-18-admin-studio-s10-gm-study.md), so a game master types them in chat: a
 //! line that starts with [`GM_COMMAND_PREFIX`], on any channel. The sim takes the line before
 //! the social service does, runs it as the admin command of the same name and answers the
-//! sender alone with system lines. A line of a player without the game master rank is chat.
+//! sender alone with system lines. Each command of a game master gets a world audit row. A line
+//! of a player without the game master rank is chat; when it reads as a command, it is counted
+//! for the player's flag score ([`super::anti_cheat`]).
 //!
 //! A command acts on its sender, or on the player of this sim named by one more word at its
 //! end. Levels and ranks are as the client shows them (1 is the first); coins are as the admin
@@ -17,11 +19,14 @@ use nw_bus::{
 use nw_messages::CLAIM_KEYS;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialCall, SocialPush};
 
+use super::anti_cheat::{ACCEPTED, NOT_READ, Suspect};
 use super::land_claims::{NO_SUCH_CLAIM, OwnerChange};
 use super::{Body, Player, SimWorld};
 
 /// The first character of a GM chat command.
 pub const GM_COMMAND_PREFIX: char = '!';
+/// A game master chat command that takes this long is logged: it ran for more than one tick.
+const SLOW_COMMAND: std::time::Duration = std::time::Duration::from_millis(33);
 /// The word of [`Change::MasteryRank`] for every weapon mastery.
 const EVERY_MASTERY: &str = "all";
 /// The words of [`Change::God`].
@@ -666,6 +671,17 @@ fn read(line: &str) -> Option<Result<Command, String>> {
     Some((verb.read)(&words).ok_or_else(|| format!("Usage: {}", verb.usage)))
 }
 
+/// The command word of the GM chat command `line` and the words after it.
+fn command_words(line: &str) -> (&str, &str) {
+    let rest = line
+        .trim()
+        .strip_prefix(GM_COMMAND_PREFIX)
+        .unwrap_or_default()
+        .trim_start();
+    rest.split_once(char::is_whitespace)
+        .map_or((rest, ""), |(word, words)| (word, words.trim()))
+}
+
 /// What the server loop does after [`SimWorld::gm_chat`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GmChat {
@@ -923,7 +939,8 @@ impl SimWorld {
 impl SimWorld {
     /// Takes the client call `type_index` with `body` of `connection` when it is a chat line of
     /// a game master that starts with [`GM_COMMAND_PREFIX`]: runs it at `now_ms` and queues the
-    /// answer. `None` for every other call: it goes to the social service.
+    /// answer. A chat line of a muted player is answered with the time its mute runs and goes
+    /// to nobody. `None` for every other call: it goes to the social service.
     pub fn gm_chat(
         &mut self,
         connection: &ConnectionRef,
@@ -947,16 +964,45 @@ impl SimWorld {
                 "chat line with the GM command prefix"
             );
         }
-        if !player.game_master {
+        let (number, game_master) = (player.number, player.game_master);
+        if !game_master {
+            // The line stays chat; a command that reads is flagged.
+            if let Some(Ok(_)) = read(&line) {
+                self.note_suspect(
+                    sender,
+                    Suspect::GmChat,
+                    || serde_json::json!({ "line": line }),
+                    now_ms,
+                );
+            }
+            // The line of a player whom staff muted goes to nobody ([`super::staff`]).
+            if self.muted_chat(sender, connection) {
+                return Some(GmChat::Answered);
+            }
             return None;
         }
-        let number = player.number;
         let command = read(&line)?;
         tracing::info!(entity = number, %line, "GM chat command");
+        let (word, words) = command_words(&line);
+        let result = if command.is_ok() { ACCEPTED } else { NOT_READ };
+        self.record_gm_command(
+            sender,
+            word,
+            words,
+            serde_json::json!({ "line": line }),
+            result,
+        );
+        let started = std::time::Instant::now();
         let outcome = match command {
             Ok(command) => self.run_gm_chat(sender, number, command, now_ms),
             Err(usage) => Outcome::Lines(vec![usage]),
         };
+        // A command runs in the tick: a slow one holds every player (game VM 2026-11-27 22:38Z:
+        // one `!questplan` held the tick for 2 s).
+        let took = started.elapsed();
+        if took >= SLOW_COMMAND {
+            tracing::warn!(entity = number, %line, ms = took.as_millis(), "slow GM chat command");
+        }
         match outcome {
             Outcome::Lines(lines) => {
                 // A command answered later (`!owner`) has no lines yet.
@@ -1484,6 +1530,68 @@ pub(super) mod tests {
         assert_eq!(chat(&mut world, PLAYER, "!level 2"), None);
         assert_eq!(progress(&mut world, [PLAYER]), [None]);
         assert!(answers(&mut world, PLAYER).is_empty());
+    }
+
+    #[test]
+    fn a_line_of_a_muted_player_is_answered_and_goes_to_nobody() {
+        let mut world = world();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").holds = nw_bus::StaffHolds {
+            chat_muted_until_ms: Some(u64::MAX),
+            jailed_until_ms: None,
+        };
+        assert_eq!(chat(&mut world, PLAYER, "hello"), Some(GmChat::Answered));
+        assert_eq!(answers(&mut world, PLAYER).len(), 1);
+        assert_eq!(chat(&mut world, GM, "hello"), None, "the others still chat");
+    }
+
+    #[test]
+    fn a_game_masters_commands_get_audit_rows_and_a_players_command_a_flag() {
+        use nw_db::WorldAuditKind;
+        let mut world = world();
+        chat(&mut world, GM, &format!("!coins 9 player{PLAYER}"));
+        chat(&mut world, GM, "!level many");
+        chat(&mut world, GM, "hello all");
+        chat(&mut world, PLAYER, "!level 65");
+        let rows = world.take_audit_rows(NOW);
+        let read: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.kind,
+                    row.command.as_str(),
+                    row.target.as_str(),
+                    row.result.as_str(),
+                )
+            })
+            .collect();
+        let named = format!("9 player{PLAYER}");
+        assert_eq!(
+            read,
+            [
+                (WorldAuditKind::GmCommand, "coins", named.as_str(), ACCEPTED),
+                (WorldAuditKind::GmCommand, "level", "many", NOT_READ),
+                (
+                    WorldAuditKind::Suspect,
+                    "gm_chat",
+                    "no_game_master_rank",
+                    "flagged"
+                ),
+            ],
+            "a plain line is no row"
+        );
+        assert_eq!(rows[2].detail["seen"]["line"], "!level 65");
+        assert_ne!(rows[0].character, rows[2].character);
+        assert!(world.take_audit_rows(NOW).is_empty(), "taken once");
+    }
+
+    #[test]
+    fn command_words_split_the_word_from_its_target() {
+        assert_eq!(
+            command_words("  !Level 2  player42 "),
+            ("Level", "2  player42")
+        );
+        assert_eq!(command_words("!help"), ("help", ""));
     }
 
     #[test]

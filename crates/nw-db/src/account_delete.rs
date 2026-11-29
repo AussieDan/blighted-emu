@@ -13,9 +13,9 @@
 //! characters led, the company invites they sent and the reports about them. A company that
 //! loses its last member is removed with its territories, wars and treasury (they link to the
 //! company); a company that loses its governor gets its highest and oldest member as governor.
-//! The audit rows (`economy_audit`, `company_treasury_log`, the global `admin_audit`) stay: they
-//! are a record of what happened and name ids only. A company's town project keeps the id of
-//! the member who started it.
+//! The audit rows (`economy_audit`, `company_treasury_log`, `world_audit`, the global
+//! `admin_audit`) stay: they are a record of what happened and name ids only. A company's town
+//! project keeps the id of the member who started it.
 
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -158,8 +158,15 @@ mod infra_tests {
     const CASCADE: &str = "c";
     /// World tables that name a character and keep the row after the character is gone: the
     /// audit rows, and a company's town project (it names the member who started it).
-    const KEPT_CHARACTER_TABLES: [&str; 3] =
-        ["economy_audit", "company_treasury_log", "territory_project"];
+    const KEPT_CHARACTER_TABLES: [&str; 4] = [
+        "economy_audit",
+        "company_treasury_log",
+        "territory_project",
+        "world_audit",
+    ];
+    /// World tables that name an account and keep the row after the account is gone: the
+    /// audit rows.
+    const KEPT_ACCOUNT_TABLES: [&str; 1] = ["world_audit"];
     const CREST: [u8; 36] = [0; 36];
 
     async fn character(world: &PgPool, account: Uuid, id: u128, name: &str) -> Uuid {
@@ -365,7 +372,7 @@ mod infra_tests {
 
     /// A new world table must go with its character or its account: a table that names a
     /// character links to it with a cascade (or is a kept audit table), and a table that names
-    /// an account is in [`WORLD_ACCOUNT_TABLES`].
+    /// an account is in [`WORLD_ACCOUNT_TABLES`] (or is a kept audit table).
     #[tokio::test]
     async fn every_world_table_of_a_character_or_an_account_is_removed_with_it() {
         with_test_schema(async |world| {
@@ -415,7 +422,9 @@ mod infra_tests {
             let by_account: Vec<String> = named("account_id")
                 .await
                 .into_iter()
-                .filter(|table| table != "player_character")
+                .filter(|table| {
+                    table != "player_character" && !KEPT_ACCOUNT_TABLES.contains(&table.as_str())
+                })
                 .collect();
             let mut removed: Vec<&str> = WORLD_ACCOUNT_TABLES.to_vec();
             removed.sort_unstable();

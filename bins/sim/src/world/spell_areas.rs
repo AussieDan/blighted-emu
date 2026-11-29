@@ -285,8 +285,9 @@ pub(super) fn caster_ref(number: u64) -> [u8; SPELL_REF_LEN] {
 
 impl SimWorld {
     /// Casts the spells the mobs' `CAGE-CastSpell` clips cast this tick: each opens its area
-    /// ([`mob_spell_place`]). A spell name without a row is left out (Observed: 21 of the 765
-    /// names of the creature clips have none).
+    /// ([`mob_spell_place`]), which hits with the table of
+    /// [`nw_content::combat::CombatData::mob_spell_table`]. A spell name without a row is left
+    /// out (Observed: 21 of the 765 names of the creature clips have none).
     pub(super) fn cast_mob_spells(&mut self, now_ms: u64) {
         for (mob, cast) in self.mobs.take_casts() {
             let Some(spell) = self.combat.data.mob_spell(&cast.spell).cloned() else {
@@ -300,9 +301,14 @@ impl SimWorld {
             let hit_amount = f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount);
             let yaw = self.mobs.facing(mob).unwrap_or_default();
             let (centre, starts_ms) = mob_spell_place(at, &cast, &spell.row, spell.flies, now_ms);
+            let table = self
+                .combat
+                .data
+                .mob_spell_table(cast.table.as_deref(), &spell)
+                .map(str::to_owned);
             self.open_spell_area(SpellArea::of_mob(
                 mob,
-                cast.table,
+                table,
                 &spell.row,
                 (centre, yaw),
                 starts_ms,

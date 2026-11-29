@@ -33,6 +33,9 @@ pub const DEFAULT_PLAYER_VITALS_ID: &str = "Player";
 pub const DEFAULT_WEAPON_ID: &str = "SwordT1";
 /// The `RangedAttackProfile` of a weapon that fires spread shots.
 const SPREAD_SHOT_PROFILE: &str = "Blunderbuss";
+/// The end of the name of the slash twin of a damage row (`Damned_1H_Melee_Heavy_Slash` beside
+/// `Damned_1H_Melee_Heavy`: 11 such pairs in the damage tables of build 25810808).
+const SLASH_ROW_SUFFIX: &str = "_Slash";
 /// The player's damage table: the unique id of the datasheet that the player slice names
 /// (`slices/player.dynamicslice` refers to `datatables/javelindata_damagetable`, whose unique id
 /// is `DamageTable`; build 25810808). A damage row id is unique within one table only.
@@ -646,6 +649,25 @@ pub struct MobSpell {
     pub row: SpellRow,
     /// It has a `RangedAttackProfile`: it flies from the creature to where it opens.
     pub flies: bool,
+    /// `DamageTable`: the unique id of the damage table its row is in, when it names one
+    /// ([`CombatData::mob_spell_table`]).
+    pub table: Option<String>,
+}
+
+/// The row ids a creature's strike row `damage_id` is read as in its own damage table, in order:
+/// the row itself, then, for a row named `<base>_Slash`, the row `<base>`
+/// ([`CombatData::mob_attack`]).
+pub fn mob_row_ids(damage_id: &str) -> impl Iterator<Item = &str> {
+    let slash_base = damage_id
+        .len()
+        .checked_sub(SLASH_ROW_SUFFIX.len())
+        .filter(|base| {
+            damage_id
+                .get(*base..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(SLASH_ROW_SUFFIX))
+        })
+        .and_then(|base| damage_id.get(..base));
+    std::iter::once(damage_id).chain(slash_base)
 }
 
 /// The plain content of the combat datasheets.
@@ -891,6 +913,7 @@ impl CombatSource {
                 .map(|row| MobSpell {
                     row: SpellRow::of_data(row, None, None, None),
                     flies: row.ranged_attack_profile.is_some(),
+                    table: row.damage_table.clone(),
                 })
                 .collect(),
             equip_abilities: tables
@@ -1425,6 +1448,44 @@ impl CombatData {
     pub fn table_attack(&self, table: &str, damage_id: &str) -> Option<&AttackRow> {
         self.table_attacks
             .get(&(table.to_lowercase(), damage_id.to_lowercase()))
+    }
+
+    /// The attack row of a mob's strike: the row `damage_id` of its damage table `table`, else,
+    /// for a row named `<base>_Slash` that the table does not hold, the table's own row `<base>`.
+    ///
+    /// Bug, game VM 2026-11-28: the dryad soldier's heavy attack names
+    /// `Damned_1H_Melee_Heavy_Slash` (the Damned animations it plays), but
+    /// `DryadSoldierDamageTable` holds only `Damned_1H_Melee_Heavy`; the hit landed with no row
+    /// (859 times in one bot run): coefficient 1 and no damage type. Build 25810808: that own row
+    /// has the slash damage type and the coefficient 1.63, the values of
+    /// `Damned_1H_Melee_Heavy_Slash` in `Invasion_Priest_DamageTable`, so it is this attack's row
+    /// (Inferred: what retail does with a row its table lacks is Unknown).
+    pub fn mob_attack(&self, table: &str, damage_id: &str) -> Option<&AttackRow> {
+        mob_row_ids(damage_id).find_map(|row| self.table_attack(table, row))
+    }
+
+    /// The damage table a creature's spell `spell` hits with: the creature's own table
+    /// `creature_table` when it holds the spell's row ([`CombatData::mob_attack`]), else the
+    /// spell's own `DamageTable`.
+    ///
+    /// Bug, game VM 2026-11-28: a creature's spell hit read its row in the creature's table only.
+    /// The gorilla boss's `Victory_CAGE_Task` (its `Server.pak` tree) casts
+    /// `AI_Boss_Victory_Wipe`, whose row `Victory_Wipe` `GorillaBossDamageTable` lacks; the hit
+    /// landed with no row: coefficient 1, physical. Build 25810808, `SpellData`: that spell names
+    /// `GenericBossDamageTable`, the only table with `Victory_Wipe`, and
+    /// `corrupted_priest_ground_aoe` names `DamnedPriestDamageTable` for its row
+    /// `Damned_Priest_Ranged_AOE_Spell`. Inferred: the creature's table first, so that a spell
+    /// row both tables hold keeps the creature's value (no retail hit of such a pair is seen).
+    pub fn mob_spell_table<'a>(
+        &self,
+        creature_table: Option<&'a str>,
+        spell: &'a MobSpell,
+    ) -> Option<&'a str> {
+        let row = spell.row.damage_row.as_deref();
+        creature_table
+            .filter(|table| row.is_some_and(|row| self.mob_attack(table, row).is_some()))
+            .or(spell.table.as_deref())
+            .or(creature_table)
     }
 
     /// The heart rune charge of the attack row of key `row` (all 0 for a row it does not know).
@@ -2186,6 +2247,7 @@ mod tests {
         MobSpell {
             row: SpellRow::of_data(&row, None, None, None),
             flies: row.ranged_attack_profile.is_some(),
+            table: row.damage_table.clone(),
         }
     }
 
@@ -2343,6 +2405,90 @@ mod tests {
             Some(0.15)
         );
         assert_eq!(data.table_attack("NoTable", LIGHT), None);
+    }
+
+    /// Build 25810808: `DryadSoldierDamageTable` holds `Damned_1H_Melee_Heavy` (1.63) and no
+    /// `Damned_1H_Melee_Heavy_Slash`; `DamnedDamageTable` holds both, with their own values.
+    #[test]
+    fn a_mob_strike_of_a_slash_row_its_table_lacks_takes_the_table_s_base_row() {
+        const HEAVY: &str = "Damned_1H_Melee_Heavy";
+        const HEAVY_SLASH: &str = "Damned_1H_Melee_Heavy_Slash";
+        const DRYAD: &str = "DryadSoldierDamageTable";
+        const DAMNED: &str = "DamnedDamageTable";
+        let mut source = source();
+        let row = |table: &str, damage_id: &str, coefficient: f64| AttackRow {
+            coefficient,
+            table: table.to_owned(),
+            damage_id: damage_id.to_owned(),
+            ..source.attacks[0].clone()
+        };
+        let rows_of_tables = [
+            row(DRYAD, HEAVY, 1.63),
+            row(DAMNED, HEAVY, 1.05),
+            row(DAMNED, HEAVY_SLASH, 0.75),
+        ];
+        source.attacks.extend(rows_of_tables);
+        let data = CombatData::build(source, &rows()).expect("data");
+        let coefficient =
+            |table, damage_id| data.mob_attack(table, damage_id).map(|row| row.coefficient);
+        assert_eq!(coefficient(DRYAD, HEAVY_SLASH), Some(1.63), "the base row");
+        assert_eq!(coefficient(DAMNED, HEAVY_SLASH), Some(0.75), "its own row");
+        assert_eq!(coefficient(DRYAD, "Beam"), None, "no row of another table");
+        assert_eq!(coefficient(DRYAD, "_Slash"), None);
+    }
+
+    #[test]
+    fn a_strike_row_is_read_as_itself_then_as_the_base_of_its_slash_name() {
+        let ids = |damage_id| mob_row_ids(damage_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids("Damned_1H_Melee_Heavy_Slash"),
+            ["Damned_1H_Melee_Heavy_Slash", "Damned_1H_Melee_Heavy"]
+        );
+        assert_eq!(ids("Attack_slash"), ["Attack_slash", "Attack"], "any case");
+        assert_eq!(ids("Beam"), ["Beam"]);
+        assert_eq!(ids("_Slash"), ["_Slash", ""]);
+    }
+
+    /// Build 25810808: `AI_Boss_Victory_Wipe` names `GenericBossDamageTable` (`Victory_Wipe`,
+    /// coefficient 999); the gorilla boss's own `GorillaBossDamageTable` lacks the row.
+    #[test]
+    fn a_creature_spell_hits_with_its_own_table_when_the_creature_s_table_lacks_its_row() {
+        const WIPE: &str = "Victory_Wipe";
+        const GORILLA: &str = "GorillaBossDamageTable";
+        const BOSS: &str = "GenericBossDamageTable";
+        const DRYAD: &str = "DryadShamanDamageTable";
+        let mut source = source();
+        let row = |table: &str, damage_id: &str| AttackRow {
+            table: table.to_owned(),
+            damage_id: damage_id.to_owned(),
+            ..source.attacks[0].clone()
+        };
+        let rows_of_tables = [row(BOSS, WIPE), row(DRYAD, MOB_SPELL_ROW)];
+        source.attacks.extend(rows_of_tables);
+        let data = CombatData::build(source, &rows()).expect("data");
+        let spell = |damage_row: &str, table: Option<&str>| MobSpell {
+            row: SpellRow {
+                damage_row: Some(damage_row.to_owned()),
+                ..mob_bomb().row
+            },
+            table: table.map(str::to_owned),
+            ..mob_bomb()
+        };
+        let wipe = spell(WIPE, Some(BOSS));
+        assert_eq!(data.mob_spell_table(Some(GORILLA), &wipe), Some(BOSS));
+        let bomb = spell(MOB_SPELL_ROW, Some(BOSS));
+        assert_eq!(
+            data.mob_spell_table(Some(DRYAD), &bomb),
+            Some(DRYAD),
+            "the creature's table holds the row"
+        );
+        let tableless = spell(WIPE, None);
+        assert_eq!(
+            data.mob_spell_table(Some(GORILLA), &tableless),
+            Some(GORILLA),
+            "a spell that names no table"
+        );
+        assert_eq!(data.mob_spell_table(None, &wipe), Some(BOSS));
     }
 
     /// The flail stance names `1h_Flail_LightAttack1`; the player table holds

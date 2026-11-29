@@ -14,6 +14,12 @@
 //! `PlayersOutOfRange`). Each offer change shows in the trade state of both players; when both
 //! confirmed their locked offers, the coins and items move at once and the move is audited.
 //!
+//! A player frozen for its handoff moves no goods here: the next sim got its coins and items
+//! when the handoff started, so a change on this sim would be lost there, or, for what it gave
+//! away, be on both sims (a dupe). Its economy calls are refused and counted for its flag score
+//! ([`super::anti_cheat`]), its trade ends without a swap, and what it receives meanwhile (a
+//! refund, a delivery) waits in the world database for its next sim.
+//!
 //! A shop purchase (3741) is one row of the shop offers ([`crate::shop`]): the sim checks the
 //! row's rank, takes its coins, items and progression points, and gives its items or its
 //! achievement at once, all or nothing. A row with a cooldown first claims the purchase in the
@@ -59,6 +65,7 @@ use nw_messages::{
 };
 use uuid::Uuid;
 
+use super::anti_cheat::Suspect;
 use super::gear::{BagEntry, Gear, ItemRefusal, MAX_CONTAINER_SLOTS, MovedStack};
 use super::quest_objects::with_coins;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
@@ -739,6 +746,7 @@ impl SimWorld {
             .by_connection
             .values()
             .filter_map(|entity| self.world.get::<Player>(*entity))
+            .filter(|player| !player.frozen)
             .map(|player| player.character)
             .filter(|character| !self.economy.taking.contains(character))
             .collect();
@@ -760,6 +768,21 @@ impl SimWorld {
         let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
+        if !self.moves_goods_here(entity) {
+            tracing::info!(
+                ?call,
+                "economy call refused: the player is frozen for its handoff"
+            );
+            if moves_goods(&call) {
+                self.note_suspect(
+                    entity,
+                    Suspect::HandoffUse,
+                    || serde_json::json!({ "call": format!("{call:?}") }),
+                    self.anti_cheat_ms(),
+                );
+            }
+            return;
+        }
         match call {
             EconomyCall::Contract(call) => self.contract_call(entity, call),
             EconomyCall::Trade(call) => self.trade_call(entity, &call),
@@ -768,6 +791,14 @@ impl SimWorld {
             EconomyCall::Shop(call) => self.shop_purchase(entity, &call, unix_ms()),
             EconomyCall::Invite(call) => self.invite_call(entity, &call),
         }
+    }
+
+    /// Whether player `entity` plays here and is not frozen for its handoff: only then do its
+    /// coins and items change on this sim.
+    fn moves_goods_here(&self, entity: Entity) -> bool {
+        self.world
+            .get::<Player>(entity)
+            .is_some_and(|player| !player.frozen)
     }
 
     /// The caller of a call with `header` and `request` by player `entity`.
@@ -1097,8 +1128,8 @@ impl SimWorld {
         })
     }
 
-    /// Gives `refund` back to the player of `caller`: at once when it plays here, else as a
-    /// delivery of the world database.
+    /// Gives `refund` back to the player of `caller`: at once when it plays here and is not
+    /// frozen for its handoff, else as a delivery of the world database.
     fn give_back(&mut self, caller: &Caller, refund: &Refund) {
         if refund.is_empty() {
             return;
@@ -1108,9 +1139,11 @@ impl SimWorld {
             .get(&caller.connection)
             .copied()
             .filter(|entity| {
-                self.world
-                    .get::<Player>(*entity)
-                    .is_some_and(|player| player.character == caller.character)
+                self.moves_goods_here(*entity)
+                    && self
+                        .world
+                        .get::<Player>(*entity)
+                        .is_some_and(|player| player.character == caller.character)
             })
             .map_or_else(
                 || Some(refund.delivery(caller.character)),
@@ -1462,7 +1495,10 @@ impl SimWorld {
             .by_connection
             .values()
             .filter_map(|entity| {
-                let player = self.world.get::<Player>(*entity)?;
+                let player = self
+                    .world
+                    .get::<Player>(*entity)
+                    .filter(|player| !player.frozen)?;
                 Some((
                     player.character,
                     (*entity, player.number, player.connection.clone()),
@@ -2084,12 +2120,15 @@ impl SimWorld {
     /// stack goes whole, with its own values (gear score, perks, durability, bind state, look).
     /// A stack no longer offered as it was, a locked or bound one, too few coins, a full wallet
     /// or a bag without room for the other's offer moves nothing: every stack taken goes back
-    /// to its owner.
+    /// to its owner. A side frozen for its handoff moves nothing either (module text).
     fn swap(
         &mut self,
         a: &TradeSideState,
         b: &TradeSideState,
     ) -> Result<(TradeSide, TradeSide), u32> {
+        if !(self.moves_goods_here(a.entity) && self.moves_goods_here(b.entity)) {
+            return Err(trade_failure::TRADE_CANCELED);
+        }
         let wallet_cap = self.content.gameplay.wallet_cap;
         let a_items = self.offered_items(a)?;
         let b_items = self.offered_items(b)?;
@@ -2274,6 +2313,16 @@ fn completed_snapshot(resolved: &Order) -> Order {
         version: resolved.version.saturating_sub(1),
         ..resolved.clone()
     }
+}
+
+/// Whether `call` gives or takes coins or items: a post or a completion of an order, a trade
+/// change, a shop purchase. A search, a look-up or a trade's cancel moves nothing.
+const fn moves_goods(call: &EconomyCall) -> bool {
+    matches!(
+        call,
+        EconomyCall::Contract(ContractCall::Create { .. } | ContractCall::Complete { .. })
+            | EconomyCall::Shop(_)
+    ) || matches!(call, EconomyCall::Trade(trade) if !matches!(trade, TradeCall::Cancel { .. }))
 }
 
 /// Logs and counts a refused shop purchase of offer `conversion`.
@@ -2906,6 +2955,145 @@ mod tests {
         assert!(
             !bag_values(&world, seller, gear::tests::SWORD)
                 .contains(&(OWN_GEAR_SCORE, OWN_DURABILITY))
+        );
+    }
+
+    /// Marks player `entity` frozen for a handoff: its state went to the next sim.
+    fn freeze(world: &mut SimWorld, entity: Entity) {
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .frozen = true;
+    }
+
+    fn flint_count(world: &SimWorld, entity: Entity) -> u32 {
+        world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .map_or(0, |gear| gear.bag_count(gear::tests::FLINT))
+    }
+
+    #[test]
+    fn a_trade_with_a_side_frozen_for_its_handoff_moves_nothing() {
+        let (mut world, seller, buyer) = traders(0.0);
+        let (_, sword) = worn_out_sword(&mut world, seller);
+        assert!(world.start_trade(seller, buyer));
+        world.trade_call(
+            seller,
+            &TradeCall::UpdateItems {
+                header: FacetHeader::of(P2P_TRADE_COMPONENT, SELLER_NUMBER),
+                stacks: vec![OfferedStack {
+                    instance: sword,
+                    quantity: 1,
+                }],
+            },
+        );
+        for (entity, number) in [(seller, SELLER_NUMBER), (buyer, BUYER_NUMBER)] {
+            trade(&mut world, entity, number, |header| TradeCall::LockIn {
+                header,
+            });
+        }
+        trade(&mut world, seller, SELLER_NUMBER, |header| {
+            TradeCall::Confirm { header }
+        });
+        // The seller crosses into the next cell: the next sim has its sword now.
+        freeze(&mut world, seller);
+        trade(&mut world, buyer, BUYER_NUMBER, |header| {
+            TradeCall::Confirm { header }
+        });
+        assert!(!world.trading(BUYER_NUMBER), "the trade ended");
+        assert!(
+            bag_values(&world, buyer, gear::tests::SWORD).is_empty(),
+            "the buyer gets no copy of the sword the next sim holds"
+        );
+        assert_eq!(
+            bag_values(&world, seller, gear::tests::SWORD),
+            [(OWN_GEAR_SCORE, OWN_DURABILITY)]
+        );
+        assert!(
+            !world
+                .take_economy_jobs()
+                .iter()
+                .any(|job| matches!(job, EconomyJob::RecordTrade { .. })),
+            "no trade happened"
+        );
+    }
+
+    #[test]
+    fn an_order_post_of_a_player_frozen_for_its_handoff_moves_nothing_and_flags_it() {
+        use nw_db::WorldAuditKind;
+        let (mut world, seller, _) = traders(0.0);
+        freeze(&mut world, seller);
+        let connection = world
+            .world
+            .get::<Player>(seller)
+            .expect("seller")
+            .connection
+            .clone();
+        world.economy_call(
+            &connection,
+            EconomyCall::Contract(ContractCall::Create {
+                header: FacetHeader::of(CONTRACTS_COMPONENT, SELLER_NUMBER),
+                order: CreateOrder {
+                    kind: ContractKind::Sell.value(),
+                    price: 10,
+                    count: STACK,
+                    days: 3,
+                    item_crc: lowercase_crc32(gear::tests::FLINT),
+                    item_block: [0; nw_messages::contracts::CREATE_ITEM_BLOCK_LEN],
+                },
+                request: [1; RAW_ID_LEN],
+                tail: 0,
+            }),
+        );
+        assert!(world.take_economy_jobs().is_empty(), "no post");
+        assert_eq!(flint_count(&world, seller), STACK, "the flint stays");
+        let rows = world.take_audit_rows(NOW);
+        let read: Vec<_> = rows
+            .iter()
+            .map(|row| (row.kind, row.command.as_str(), row.target.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [(WorldAuditKind::Suspect, "economy", "during_handoff")]
+        );
+    }
+
+    #[test]
+    fn what_a_frozen_player_receives_waits_in_the_database() {
+        const UNITS: u32 = 2;
+        let (mut world, _, buyer) = traders(0.0);
+        let character = world.world.get::<Player>(buyer).expect("buyer").character;
+        freeze(&mut world, buyer);
+        world.economy_round();
+        assert!(
+            !world.take_economy_jobs().iter().any(|job| matches!(
+                job,
+                EconomyJob::Take { characters } if characters.contains(&character)
+            )),
+            "no take for a frozen player"
+        );
+        world.deliver(vec![TakenDelivery {
+            delivery: Delivery {
+                character,
+                order: None,
+                notice: DeliveryNotice::None,
+                coins: 0,
+                item: Some((gear::tests::FLINT.to_owned(), UNITS)),
+                completed_count: 0,
+                request: None,
+                rolls: SavedItemRolls::default(),
+            },
+            order: None,
+        }]);
+        assert_eq!(flint_count(&world, buyer), 0, "not into the frozen copy");
+        assert!(
+            world.take_economy_jobs().iter().any(
+                |job| matches!(job, EconomyJob::Return { deliveries } if deliveries.len() == 1)
+            ),
+            "owed again in the world database"
         );
     }
 

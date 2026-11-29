@@ -105,6 +105,13 @@ impl SimWorld {
             AdminAction::SetCoins { entity, coins } => self.set_coins(*entity, *coins),
             AdminAction::SetAzoth { entity, azoth } => self.set_azoth(*entity, *azoth),
             AdminAction::GiveMarks { entity, amount } => self.give_marks(*entity, *amount),
+            AdminAction::WarnCharacter { character, text } => self.warn_character(*character, text),
+            AdminAction::SetHolds { account, holds } => self.set_holds(*account, *holds),
+            AdminAction::TakeGoods {
+                character,
+                coins,
+                items,
+            } => self.take_goods(*character, *coins, items),
             AdminAction::Kick { .. } | AdminAction::KickAccount { .. } => AdminReply::Failed {
                 reason: "a kick is the server loop's".to_owned(),
             },
@@ -286,12 +293,29 @@ impl SimWorld {
     /// Wears the bag's gear in its empty worn slots ([`super::gear::Gear::wear_bag_gear`]: a new
     /// character's class head and weapons), then the best item of each worn item's kind at its
     /// highest gear score ([`nw_content::item_rolls::ItemRolls::best_of_kind`]): a test bot at
-    /// the top of the game, so its gear never limits a kill.
+    /// the top of the game, so its gear never limits a kill. Of a kind that has a weapon with a
+    /// light attack, only such a weapon goes; a kind with none (tools, shields) takes its best
+    /// item. So a character that wears a weapon with no attack gets one that attacks.
+    ///
+    /// Bug, game VM 2026-11-28: a destroyer got `2hGreatAxeT5Damned` and
+    /// `2hGreatHammerT5Damned`, the highest gear scores of the great axe and war hammer kinds.
+    /// Both are mob weapons with the stance `2H_Melee,Axe,Tool`, which has no attack: the
+    /// character landed no hit.
     fn gear_up(&mut self, entity: u64) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
         let content = Arc::clone(&self.content);
+        let data = Arc::clone(&self.combat.data);
+        let attacks = |item_id: &str| {
+            data.weapon_of_item(item_id)
+                .and_then(|weapon| data.stance(weapon.stance))
+                .is_some_and(|stance| {
+                    stance
+                        .attack(nw_content::player_attacks::AttackKind::Light)
+                        .is_some()
+                })
+        };
         let Some(mut player) = self.world.get_mut::<Player>(target) else {
             return AdminReply::NotMine;
         };
@@ -311,9 +335,10 @@ impl SimWorld {
             },
         );
         for (slot_id, worn) in gear.worn_items() {
-            let Some(best) = content
-                .item_rolls
-                .best_of_kind(&worn)
+            let rolls = &content.item_rolls;
+            let Some(best) = rolls
+                .best_of_kind(&worn, |row| attacks(&row.item_id))
+                .or_else(|| rolls.best_of_kind(&worn, |_| true))
                 .filter(|best| !best.item_id.eq_ignore_ascii_case(&worn))
             else {
                 continue;

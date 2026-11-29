@@ -351,7 +351,7 @@ impl SimWorld {
         }
         let pick = *pick;
         player.queue.picking = None;
-        let (activity, game_mode, level) = if pick.random_dungeon {
+        let (activity, game_mode, level, instance_game_mode) = if pick.random_dungeon {
             let expeditions: Vec<_> = content
                 .instances
                 .modes()
@@ -365,6 +365,7 @@ impl SimWorld {
                 RANDOM_DUNGEON_ACTIVITY_TYPE,
                 RANDOM_DUNGEON_GAME_MODE.to_owned(),
                 chosen.rotation_map(unix_s).folder.clone(),
+                Some(chosen.id.clone()),
             )
         } else {
             let Some(mode) = content.instances.by_crc(pick.crc) else {
@@ -374,6 +375,7 @@ impl SimWorld {
                 queued_activity(mode.kind),
                 mode.id.clone(),
                 mode.rotation_map(unix_s).folder.clone(),
+                None,
             )
         };
         let queued = Queued {
@@ -399,6 +401,7 @@ impl SimWorld {
             game_mode: game_mode.clone(),
             level,
             fill: pick.group,
+            instance_game_mode,
         });
         tracing::info!(player = player.number, %game_mode, "player queued");
         self.queue_calls.push(call);
@@ -486,16 +489,27 @@ impl SimWorld {
         let Some(mode) = content.instances.by_crc(crc) else {
             return;
         };
-        // A generated level has no fixed spot: its players appear in the run's start room.
-        let spot = if mode.generated {
-            run_start_spot(&content, place.instance)
+        // A random expedition's match has no arena seat: its players arrive as through the
+        // entrance, at the expedition's own spot, and join the expedition there.
+        let arena = if mode.kind == InstanceKind::Expedition {
+            None
         } else {
-            mode.map_of(&place.level)
-                .and_then(|map| team_spot(map, place.team, place.place))
-        };
-        let Some(spot) = spot else {
-            tracing::warn!(player = player.number, level = %place.level, "arena map has no spot for the team");
-            return;
+            // A generated level has no fixed spot: its players appear in the run's start room.
+            let spot = if mode.generated {
+                run_start_spot(&content, place.instance)
+            } else {
+                mode.map_of(&place.level)
+                    .and_then(|map| team_spot(map, place.team, place.place))
+            };
+            let Some(spot) = spot else {
+                tracing::warn!(player = player.number, level = %place.level, "arena map has no spot for the team");
+                return;
+            };
+            let seat = ArenaSeat {
+                team: place.team,
+                place: place.place,
+            };
+            Some((seat, spot))
         };
         let crc = mode.crc;
         self.put_participant_state(
@@ -512,11 +526,7 @@ impl SimWorld {
             entity,
             (place.instance, place.sim.clone(), place.phase),
             crc,
-            ArenaSeat {
-                team: place.team,
-                place: place.place,
-            },
-            spot,
+            arena,
             now_ms,
         );
     }
@@ -1379,6 +1389,10 @@ pub(super) mod tests {
         let [start] = out.handoffs.as_slice() else {
             panic!("one handoff into expedition");
         };
+        // Game VM 2026-11-28: with an arena seat the expedition's instance took the player
+        // into an arena match, and its participant state named no expedition.
+        let stay = start.offer.progression.arena.stay.clone().expect("a stay");
+        assert_eq!(stay.seat, None, "an expedition has no arena seat");
         assert_eq!(
             (start.offer.position.x, start.offer.position.y),
             (120.0, 240.0)

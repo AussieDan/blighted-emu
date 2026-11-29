@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The GM calls of a game master's client (docs/re/2026-09-18-progression-and-gm-mode.md
 //! section 5): its level, coins, weapon masteries and teleports. A call from a player without
-//! the game master rank is refused with a log line; the client checks nothing itself. Each call
-//! changes only the sender.
+//! the game master rank is refused with a log line and counted for the sender's flag score
+//! ([`super::anti_cheat`]); the client checks nothing itself. Each call changes only the sender,
+//! and each call of a game master gets an audit row.
 
 use nw_bus::{AdminReply, ConnectionRef, Point};
 use nw_messages::GmClientMsg;
 
+use super::anti_cheat::{ACCEPTED, GM_CALL, Suspect};
 use super::{Player, SimWorld};
 
 impl SimWorld {
@@ -30,10 +32,23 @@ impl SimWorld {
                 call_type,
                 "GM call refused: no game master rank"
             );
+            self.note_suspect(
+                entity,
+                Suspect::GmCall,
+                || serde_json::json!({ "call_type": call_type }),
+                now_ms,
+            );
             return;
         }
         let reply = self.gm_reply(number, call, now_ms);
         tracing::info!(entity = number, call_type, ?call, ?reply, "GM call");
+        self.record_gm_command(
+            entity,
+            GM_CALL,
+            &call_type.to_string(),
+            serde_json::json!({ "call": format!("{call:?}"), "reply": format!("{reply:?}") }),
+            ACCEPTED,
+        );
     }
 
     fn gm_reply(&mut self, number: u64, call: GmClientMsg, now_ms: u64) -> AdminReply {
@@ -160,6 +175,49 @@ mod tests {
             None,
             "refused without the rank"
         );
+    }
+
+    #[test]
+    fn a_game_masters_call_gets_an_audit_row_and_a_players_call_a_flag() {
+        use nw_db::WorldAuditKind;
+        let mut world = world();
+        let call = GmClientMsg::SetCurrency {
+            header: HEADER,
+            amount: 9,
+        };
+        world.gm_call(&connection(GM), call, NOW);
+        world.gm_call(&connection(PLAYER), call, NOW);
+        let rows = world.take_audit_rows(NOW);
+        let call_type = call.type_index().to_string();
+        let read: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.kind,
+                    row.command.as_str(),
+                    row.target.as_str(),
+                    row.result.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    WorldAuditKind::GmCommand,
+                    GM_CALL,
+                    call_type.as_str(),
+                    ACCEPTED
+                ),
+                (
+                    WorldAuditKind::Suspect,
+                    GM_CALL,
+                    "no_game_master_rank",
+                    "flagged"
+                ),
+            ]
+        );
+        assert_eq!(rows[1].detail["seen"]["call_type"], call.type_index());
     }
 
     #[test]

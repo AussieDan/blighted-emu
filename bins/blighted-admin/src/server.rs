@@ -27,6 +27,8 @@ use crate::live::stream::live_routes;
 use crate::places::PLACES_ROUTE;
 use crate::relief::relief_tile;
 use crate::shapes::{LevelShapes, SHAPES_ROUTE, shapes};
+use crate::staff::Staff;
+use crate::staff::api::staff_routes;
 use crate::studio::Studio;
 use crate::studio::api::studio_routes;
 use crate::studio::loot::loot_routes;
@@ -56,6 +58,7 @@ const GM_PAGE: &str = "gm.html";
 const RECORDS_PAGE: &str = "records.html";
 const TODO_PAGE: &str = "todo.html";
 const SCRIPTS_PAGE: &str = "scripts.html";
+const STAFF_PAGE: &str = "staff.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
 /// The studio page.
@@ -66,6 +69,8 @@ pub const RECORDS_PAGE_ROUTE: &str = "/records";
 pub const TODO_PAGE_ROUTE: &str = "/todo";
 /// The script editor page.
 pub const SCRIPTS_PAGE_ROUTE: &str = "/scripts";
+/// The staff page: the reports queue, the world audit log and the staff actions.
+pub const STAFF_PAGE_ROUTE: &str = "/staff";
 
 /// What every route shares.
 #[derive(Debug, Clone)]
@@ -79,6 +84,7 @@ pub struct AppState {
     pub(crate) access: Access,
     pub(crate) commands: Option<Commands>,
     pub(crate) shapes: Option<LevelShapes>,
+    pub(crate) staff: Option<Staff>,
 }
 
 impl AppState {
@@ -101,6 +107,7 @@ impl AppState {
             access: local_access(),
             commands: None,
             shapes: None,
+            staff: None,
         }
     }
 
@@ -123,6 +130,14 @@ impl AppState {
     /// The same state with `access` (server mode: logins and ranks).
     pub fn with_access(self, access: Access) -> Self {
         Self { access, ..self }
+    }
+
+    /// The same state with the staff routes served by `staff`.
+    pub fn with_staff(self, staff: Staff) -> Self {
+        Self {
+            staff: Some(staff),
+            ..self
+        }
     }
 
     /// The same state with the studio routes served by `studio`.
@@ -164,6 +179,10 @@ pub fn router(state: AppState) -> Router {
             get(|| web_file(UrlPath(SCRIPTS_PAGE.to_owned()))),
         )
         .route(
+            STAFF_PAGE_ROUTE,
+            get(|| web_file(UrlPath(STAFF_PAGE.to_owned()))),
+        )
+        .route(
             LOGIN_PAGE_ROUTE,
             get(|| web_file(UrlPath(LOGIN_PAGE.to_owned()))),
         )
@@ -189,6 +208,7 @@ pub fn router(state: AppState) -> Router {
         .merge(todo_routes())
         .merge(access_routes())
         .merge(gm_routes())
+        .merge(staff_routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             access_guard,

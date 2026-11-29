@@ -468,6 +468,8 @@ struct EncounterRun {
     events: Vec<(String, u64)>,
     /// A living player is within its volume.
     engaged: bool,
+    /// The players who were in its volume while it ran ([`DungeonRun::note_event_players`]).
+    took_part: std::collections::BTreeSet<u64>,
     /// Since when every player is dead.
     wiped_since_ms: Option<u64>,
     /// Its end went out as an outcome.
@@ -875,29 +877,79 @@ impl DungeonRun {
             .unwrap_or_default()
     }
 
-    /// Whether start object `entity` starts its encounter's event: it stands, and no wave of
-    /// the encounter but the stage that spawned it has started (`Wave_01 - Objective: Interact`
-    /// of `enc_worldevent_12mb01_ancientstonetablet_waveevent`, whose altar a player uses to
-    /// call the navigator; the rubble a later wave spawns does not).
+    /// Whether start object `entity` starts its encounter's event and the event waits for it:
+    /// the encounter's start stage ([`event_start_stage`]) spawned it, that stage runs, the top stages
+    /// before it are done and no other stage has started (`Wave_01 - Objective: Interact` of
+    /// `enc_worldevent_12mb01_ancientstonetablet_waveevent`, whose altar a player uses to call
+    /// the navigator; the rubble a later wave spawns does not).
+    ///
+    /// Bug, game VM 2026-11-28 (`enc_worldevent_1624_diskatumwave`): the check before this one
+    /// looked only at the stages with `m_userWave`. This event has none, so the five objects of
+    /// its `Wave_03 - Hold` passed while `Wave_02` ran, and the event ended in 4 s for a player
+    /// in the middle of it.
     pub(super) fn starts_its_event(&self, entity: u64) -> bool {
         self.script
             .encounters
             .iter()
             .zip(&self.encounters)
             .any(|(encounter, run)| {
+                let Some(start) = event_start_stage(encounter) else {
+                    return false;
+                };
+                let before_start: Vec<usize> = encounter
+                    .top_stages
+                    .iter()
+                    .copied()
+                    .take_while(|index| *index != start)
+                    .collect();
                 run.mobs
                     .iter()
-                    .find(|mob| mob.entity == entity && !mob.gone)
-                    .is_some_and(|mob| {
-                        encounter.stages.iter().zip(&run.stages).enumerate().all(
-                            |(index, (def, stage))| {
-                                index == mob.stage
-                                    || !def.user_wave
-                                    || stage.status == StageStatus::Pending
-                            },
-                        )
+                    .any(|mob| mob.entity == entity && !mob.gone && mob.stage == start)
+                    && run.stages.iter().enumerate().all(|(index, stage)| {
+                        if index == start {
+                            stage.status == StageStatus::Running
+                        } else if before_start.contains(&index) {
+                            stage.status == StageStatus::Done
+                        } else {
+                            stage.status == StageStatus::Pending
+                        }
                     })
             })
+    }
+
+    /// Whether the start stage of encounter `index` ([`event_start_stage`]) has yet to begin:
+    /// its start object does not stand yet (the encounter is idle, or its setup stage runs).
+    pub(super) fn start_stage_waits(&self, index: usize) -> bool {
+        self.script
+            .encounters
+            .get(index)
+            .and_then(event_start_stage)
+            .and_then(|start| self.encounters.get(index)?.stages.get(start))
+            .is_some_and(|stage| stage.status == StageStatus::Pending)
+    }
+
+    /// The players `near` finds (a place and a radius in metres give their numbers) in the
+    /// volume of each encounter that runs and has a success event take part in it, until its
+    /// reset.
+    pub(super) fn note_event_players(&mut self, mut near: impl FnMut([f32; 3], f32) -> Vec<u64>) {
+        for index in 0..self.encounters.len() {
+            if self.encounters[index].status != EncounterStatus::Running {
+                continue;
+            }
+            let Some((at, radius_m, _)) = self.success_event_of(index) else {
+                continue;
+            };
+            self.encounters[index].took_part.extend(near(at, radius_m));
+        }
+    }
+
+    /// The players who were in the volume of encounter `index` while it ran
+    /// ([`Self::note_event_players`]).
+    pub(super) fn took_part(&self, index: usize) -> Vec<u64> {
+        self.encounters
+            .get(index)
+            .map(|run| run.took_part.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// The live mobs of every encounter.
@@ -1192,7 +1244,8 @@ impl EncounterState {
 
 /// The open world's part of an encounter's tick: whether the encounter runs its stages in this
 /// tick. It waits idle until a player is near, resets when every player left for its grace
-/// period, and starts again [`OpenWorldRules::respawn_ms`] after its end.
+/// period while a fight of it is still open ([`only_timed_stages_left`]), and starts again
+/// [`OpenWorldRules::respawn_ms`] after its end.
 fn open_world_step(
     encounter: &Encounter,
     run: &mut EncounterRun,
@@ -1220,13 +1273,44 @@ fn open_world_step(
             let grace_ms = u64::from(encounter.grace_period_s).saturating_mul(MS_PER_S);
             let left = run
                 .left_since_ms
-                .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms);
+                .is_some_and(|since| now_ms.saturating_sub(since) >= grace_ms)
+                && !only_timed_stages_left(encounter, run);
             if left {
                 reset(run, host, now_ms);
             }
             !left
         }
     }
+}
+
+/// Whether every top stage of `encounter` that is not done ends by itself: each of its
+/// objectives has a time limit that completes it (`Wave_03 - Cleanup`, 3 s), and a stage before
+/// it is done. The encounter is won then and only its end is left.
+///
+/// Bug, game VM 2026-11-28 (`WorldEvent_SpawnGroup_Enc_1625_LegionAttack`, grace 1 s): the last
+/// kill ended `Wave_02 - Objective: Kill AI` while the player stood outside the volume. The
+/// encounter reset 0.2 s later in its 3 s cleanup, its success event never went out, and the
+/// quest `1625_0100_brimstoneundersiege` could not end.
+fn only_timed_stages_left(encounter: &Encounter, run: &EncounterRun) -> bool {
+    let open: Vec<usize> = encounter
+        .top_stages
+        .iter()
+        .copied()
+        .filter(|index| {
+            run.stages
+                .get(*index)
+                .is_none_or(|stage| stage.status != StageStatus::Done)
+        })
+        .collect();
+    open.len() < encounter.top_stages.len()
+        && open.iter().all(|index| {
+            encounter.stages.get(*index).is_some_and(|stage| {
+                stage
+                    .objectives
+                    .iter()
+                    .all(|objective| objective.succeed_on_timeout && objective.time_limit_s > 0)
+            })
+        })
 }
 
 /// Whether an open world encounter starts by itself when a player comes near: its manager
@@ -1254,22 +1338,26 @@ pub(super) fn volume_radius_m(encounter: &Encounter) -> f32 {
     }
 }
 
-/// The radius around `encounter`'s place that lies in its volume all around: its volume's
-/// radius ([`volume_radius_m`]) less the distance of the volume's middle from that place. A
-/// fight plan names it. Live 2026-11-25 14:46:48Z: the sphere of `WorldEvent_09A_M5_WaveEvent`
-/// (45 m, grace 0 s) has its middle 10 m from the encounter's place; a player 45 m from the
-/// place was out of it, and the encounter reset in its last wave.
-pub(super) fn fight_radius_m(encounter: &Encounter) -> f32 {
+/// The middle of `encounter`'s volume in the ground plane, at the height of its place: the
+/// place of its detector, else its own place. A fight plan names it with the volume's radius
+/// ([`volume_radius_m`]). Live 2026-11-25 14:46:48Z: the sphere of
+/// `WorldEvent_09A_M5_WaveEvent` (45 m, grace 0 s) has its middle 10 m from the encounter's
+/// place; a player 45 m from the place was out of it, and the encounter reset in its last
+/// wave. Game VM 2026-11-29 04:07Z: the sphere of `WorldEvent_SpawnGroup_Enc_Grundy_and_Thorpe`
+/// (55 m, grace 10 s) has its middle 20 m from the encounter's place;
+/// `Damned_Rifleman_Male_Named_03GC06_MSQ` of its third wave spawns 44 m from the place and
+/// 34 m from the middle, holds its range and shoots, and a fight in the 35 m around the place
+/// never took it.
+pub(super) fn volume_middle(encounter: &Encounter) -> Position {
     const PLACE: usize = 3;
-    let off_middle = encounter.detector.as_ref().map_or(0.0, |detector| {
-        let middle = Position {
+    encounter
+        .detector
+        .as_ref()
+        .map_or(position(encounter.position), |detector| Position {
             x: detector.place[0][PLACE],
             y: detector.place[1][PLACE],
             z: encounter.position[2],
-        };
-        middle.horizontal_distance(position(encounter.position))
-    });
-    (volume_radius_m(encounter) - off_middle).max(0.0)
+        })
 }
 
 /// The height of the middle of a standing player body over its feet, m (half the standing
@@ -1562,6 +1650,52 @@ fn sync_own_areas(
         }
         _ => {}
     }
+}
+
+/// The stage of `encounter` whose start object starts its event: its first top stage that
+/// spawns something, when that stage waits for the end of what it spawns (`Wave_01: Interact
+/// with IO` of `enc_worldevent_1656_0401_drusillabanner`: it spawns the banner and its
+/// objective is the banner's `SliceDestroyed`). `None` for an encounter that starts with mobs.
+fn event_start_stage(encounter: &Encounter) -> Option<usize> {
+    let first = encounter.top_stages.iter().copied().find(|index| {
+        encounter
+            .stages
+            .get(*index)
+            .is_some_and(|stage| !stage.spawns.is_empty())
+    })?;
+    let stage = encounter.stages.get(first)?;
+    stage
+        .objectives
+        .iter()
+        .any(|objective| {
+            matches!(
+                objective.kind,
+                ObjectiveSpec::SliceDestroyed { target: Some(target), .. }
+                    if stage.spawns.iter().any(|spawn| spawn.target == target)
+            )
+        })
+        .then_some(first)
+}
+
+/// The slice of the start object of `encounter`: the one its start stage
+/// ([`event_start_stage`]) spawns and waits for the end of.
+pub(super) fn start_object_slice(encounter: &Encounter) -> Option<&str> {
+    let stage = encounter.stages.get(event_start_stage(encounter)?)?;
+    stage
+        .objectives
+        .iter()
+        .find_map(|objective| match &objective.kind {
+            ObjectiveSpec::SliceDestroyed {
+                target: Some(target),
+                ..
+            } if stage.spawns.iter().any(|spawn| spawn.target == *target) => encounter
+                .targets
+                .get(*target)?
+                .slices
+                .first()
+                .map(|slice| slice.path.as_str()),
+            _ => None,
+        })
 }
 
 /// The encounter starts again: its mobs go, its stages wait, it is idle.
@@ -3070,7 +3204,7 @@ impl SimWorld {
                     self.catacomb_encounter_done(index);
                     if let Some((at, radius_m, event)) = run.success_event_of(index) {
                         let event = event.to_owned();
-                        self.encounter_succeeded(position(at), radius_m, &event, now_ms);
+                        self.encounter_succeeded(position(at), radius_m, &[], &event, now_ms);
                     }
                     let chests: Vec<(String, [f32; 3])> = run
                         .chests_of(index)
@@ -3173,6 +3307,7 @@ impl SimWorld {
         };
         self.see_players(&mut view);
         let owned = self.runs_here(&run);
+        run.note_event_players(|at, radius_m| self.player_numbers_within(position(at), radius_m));
         let host = &mut SimHost {
             world: self,
             mutated: false,
@@ -3189,7 +3324,8 @@ impl SimWorld {
                 }
                 if let Some((at, radius_m, event)) = run.success_event_of(index) {
                     let event = event.to_owned();
-                    self.encounter_succeeded(position(at), radius_m, &event, now_ms);
+                    let took_part = run.took_part(index);
+                    self.encounter_succeeded(position(at), radius_m, &took_part, &event, now_ms);
                 }
             }
         }
@@ -3247,12 +3383,30 @@ impl SimWorld {
         self.encounter_roots.tick(now_ms);
     }
 
-    /// Each player within `radius_m` of `at` counts the encounter's success event `event` for
-    /// its quests (`TaskGameEvent`): the step `04A_Side02_02_01a_Task_Encounter_01` waits for
-    /// `04A_Side02_02_Encounter_01_Success`, the success event of its encounter's slice. It is no
-    /// game event entry of the player (module text: retail sent no `Darkness_Any_GlobalSuccess`).
-    fn encounter_succeeded(&mut self, at: Position, radius_m: f32, event: &str, now_ms: u64) {
-        for number in self.player_numbers_within(at, radius_m) {
+    /// Each player within `radius_m` of `at`, and each player of `took_part`, counts the
+    /// encounter's success event `event` for its quests (`TaskGameEvent`): the step
+    /// `04A_Side02_02_01a_Task_Encounter_01` waits for `04A_Side02_02_Encounter_01_Success`, the
+    /// success event of its encounter's slice. It is no game event entry of the player (module
+    /// text: retail sent no `Darkness_Any_GlobalSuccess`).
+    ///
+    /// Bug, game VM 2026-11-28 (`1602_0401_headofsnake`): a player used the banner, killed its
+    /// wave and stood outside the 30 m volume when the event ended 3 s after the last kill. The
+    /// event went to nobody, the banner was closed to the player and the quest could not end.
+    /// Inferred: a player who was in the volume while the event ran gets its success; what
+    /// retail does for a player who left the volume is Unknown.
+    fn encounter_succeeded(
+        &mut self,
+        at: Position,
+        radius_m: f32,
+        took_part: &[u64],
+        event: &str,
+        now_ms: u64,
+    ) {
+        let mut numbers = self.player_numbers_within(at, radius_m);
+        numbers.extend(took_part);
+        numbers.sort_unstable();
+        numbers.dedup();
+        for number in numbers {
             self.quest_event(number, crate::objectives::Event::GameEvent(event), now_ms);
         }
     }
@@ -3820,6 +3974,123 @@ mod tests {
         assert!(!run.starts_its_event(host.next), "the object is gone");
     }
 
+    /// Game VM 2026-11-28 (`enc_worldevent_1624_diskatumwave`, no stage with `m_userWave`):
+    /// the objects of its later hold stage are not the event's start object.
+    #[test]
+    fn only_the_object_of_the_first_spawning_stage_starts_its_event_and_only_while_it_waits() {
+        const HOLD_OBJECTS: u32 = 2;
+        let object = Target {
+            name: "StartObject".to_owned(),
+            slices: vec![TargetSlice {
+                path: format!("slices/quest/{START_OBJECT}encstart.dynamicslice"),
+                ..TargetSlice::default()
+            }],
+        };
+        let stage_of = |name: &str, count: u32| Stage {
+            name: name.to_owned(),
+            spawns: vec![Spawn {
+                target: 0,
+                count,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: Some(0),
+                    required: count,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let setup = Stage {
+            name: "Wave_00 - Setup".to_owned(),
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, 1, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![2, 0, 1],
+            stages: vec![
+                stage_of("Wave_01: Interact with IO", 1),
+                stage_of("Wave_03 - Hold", HOLD_OBJECTS),
+                setup,
+            ],
+            targets: vec![object],
+            ..Encounter::default()
+        };
+        assert_eq!(event_start_stage(&encounter), Some(0));
+        assert_eq!(
+            start_object_slice(&encounter),
+            Some(format!("slices/quest/{START_OBJECT}encstart.dynamicslice").as_str())
+        );
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        assert!(run.start_stage_waits(0), "idle: the object has yet to come");
+        let mut host = Host::default();
+        const SETUP_MS: u64 = 1_000;
+        for now_ms in [T0, T0 + 1, T0 + SETUP_MS + 2, T0 + SETUP_MS + 3] {
+            run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+        }
+        assert_eq!(stage_status(&run, 0), StageStatus::Running);
+        assert!(!run.start_stage_waits(0), "the object stands");
+        let start = host.next;
+        assert!(run.starts_its_event(start), "the event waits for it");
+        // The gather ends the start object; the hold stage spawns its objects.
+        host.health.clear();
+        for now_ms in [T0 + SETUP_MS + 4, T0 + SETUP_MS + 5, T0 + SETUP_MS + 6] {
+            run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+        }
+        assert_eq!(stage_status(&run, 1), StageStatus::Running);
+        let standing: Vec<u64> = run.encounters[0]
+            .mobs
+            .iter()
+            .filter(|mob| !mob.gone)
+            .map(|mob| mob.entity)
+            .collect();
+        assert_eq!(standing.len(), HOLD_OBJECTS as usize);
+        for entity in standing {
+            assert!(!run.starts_its_event(entity), "an object of a later stage");
+        }
+    }
+
+    /// Game VM 2026-11-28 (`1602_0401_headofsnake`): the player stood outside the volume at the
+    /// event's end and got no success event.
+    #[test]
+    fn the_players_in_a_running_encounter_s_volume_take_part_until_its_reset() {
+        const PLAYER: u64 = 7;
+        const SUCCESS: &str = "1656_0401_Banner_WaveComplete";
+        let encounter = Encounter {
+            rewards: Some(nw_world::level_script::DifficultyRewards {
+                radius_m: 0.0,
+                events: Vec::new(),
+                global_event: SUCCESS.to_owned(),
+            }),
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        run.note_event_players(|_, _| vec![PLAYER]);
+        assert!(
+            run.took_part(0).is_empty(),
+            "an idle encounter has no players"
+        );
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        run.note_event_players(|at, _| {
+            if at == PLACE {
+                vec![PLAYER]
+            } else {
+                Vec::new()
+            }
+        });
+        run.note_event_players(|_, _| Vec::new());
+        assert_eq!(run.took_part(0), [PLAYER], "it stays after the player left");
+        reset(&mut run.encounters[0], &mut host, T0 + 2);
+        assert!(run.took_part(0).is_empty());
+    }
+
     /// The stronghold siren's `Wave_02 - Objective: Stop Cannons` (`Playthrough_Part_18`
     /// 5183.635 to 5217.065 s): the stage spawns three cannonball gatherables and its slice
     /// spawned objective counts each gather's end (the gatherable's spawner spawns its trigger
@@ -4384,7 +4655,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fight_radius_is_the_volume_s_radius_less_its_middle_s_distance_from_the_place() {
+    fn a_volume_s_middle_is_its_detector_s_place_else_the_encounter_s_place() {
         const OFF_MIDDLE_M: f32 = 10.0;
         let mut place = nw_world::collision::IDENTITY_AFFINE;
         place[0][3] = PLACE[0] + OFF_MIDDLE_M;
@@ -4398,13 +4669,18 @@ mod tests {
             }),
             ..Encounter::default()
         };
-        assert!((fight_radius_m(&encounter) - (RADIUS_M - OFF_MIDDLE_M)).abs() < 1e-3);
+        let middle = volume_middle(&encounter);
+        assert!(
+            (middle.x - PLACE[0] - OFF_MIDDLE_M).abs() < 1e-3,
+            "{middle:?}"
+        );
+        assert!((middle.horizontal_distance(position(PLACE)) - OFF_MIDDLE_M).abs() < 1e-3);
         let centred = Encounter {
             position: PLACE,
             detection_radius_m: Some(RADIUS_M),
             ..Encounter::default()
         };
-        assert!((fight_radius_m(&centred) - RADIUS_M).abs() < 1e-3);
+        assert_eq!(volume_middle(&centred), position(PLACE));
     }
 
     /// Build 25810808 `WorldEvent_09A_M5_WaveEvent`: `Wave_00 - Wait for Players` waits for
@@ -4500,6 +4776,90 @@ mod tests {
         run.tick(&mut host, &view(&[PLACE]), &[], back + 8 + RESPAWN_MS);
         run.tick(&mut host, &view(&[PLACE]), &[], back + 9 + RESPAWN_MS);
         assert_eq!(host.spawned.len(), spawned + 1, "it starts again");
+    }
+
+    /// Game VM 2026-11-28 (`WorldEvent_SpawnGroup_Enc_1625_LegionAttack`): the encounter reset
+    /// in its clean-up stage, after its fight was won, because the player stood outside.
+    #[test]
+    fn a_won_open_world_encounter_ends_though_every_player_left_in_its_clean_up() {
+        const NEAR_M: f32 = 100.0;
+        const CLEANUP_S: u32 = 3;
+        let rules = OpenWorldRules {
+            near_m: NEAR_M,
+            respawn_ms: 60_000,
+        };
+        let far = [PLACE[0] + NEAR_M * 3.0, PLACE[1], PLACE[2]];
+        let fight = Stage {
+            name: "Wave_01: Interact with IO".to_owned(),
+            spawns: vec![Spawn {
+                target: 0,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: Some(0),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let cleanup = Stage {
+            name: "Wave_03 - Cleanup".to_owned(),
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, CLEANUP_S, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            grace_period_s: GRACE_S,
+            top_stages: vec![0, 1],
+            stages: vec![fight, cleanup],
+            targets: vec![Target {
+                name: "StartObject".to_owned(),
+                slices: vec![TargetSlice {
+                    path: format!("slices/quest/{START_OBJECT}encstart.dynamicslice"),
+                    ..TargetSlice::default()
+                }],
+            }],
+            ..Encounter::default()
+        };
+        assert!(!only_timed_stages_left(
+            &encounter,
+            &EncounterRun {
+                stages: vec![StageRun::default(); 2],
+                ..EncounterRun::default()
+            }
+        ));
+        let mut run = DungeonRun::of_open_world(script(vec![encounter]), rules, &|slice| {
+            slice.contains(START_OBJECT)
+        });
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(stage_status(&run, 0), StageStatus::Running);
+        host.health.clear();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 2);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 3);
+        assert_eq!(stage_status(&run, 0), StageStatus::Done);
+        // Every player leaves for longer than the grace period: the clean-up runs on.
+        let left = T0 + 4;
+        let grace_ms = u64::from(GRACE_S) * MS_PER_S;
+        let cleanup_ms = u64::from(CLEANUP_S) * MS_PER_S;
+        run.tick(&mut host, &view(&[far]), &[], left);
+        let mut outcomes = run.tick(&mut host, &view(&[far]), &[], left + grace_ms);
+        assert_ne!(run.encounters[0].status, EncounterStatus::Idle, "no reset");
+        outcomes.extend(run.tick(&mut host, &view(&[far]), &[], left + grace_ms + cleanup_ms));
+        outcomes.extend(run.tick(
+            &mut host,
+            &view(&[far]),
+            &[],
+            left + grace_ms + cleanup_ms + 1,
+        ));
+        assert!(outcomes.contains(&ScriptOutcome::EncounterDone(0)));
     }
 
     #[test]

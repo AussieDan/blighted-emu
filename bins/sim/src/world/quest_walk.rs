@@ -80,9 +80,11 @@ const PLAN_PLACED: &str = "placed";
 /// talisman piles of `QuestLiang`, [`super::boss_scripts::touch_pickup`]): the player walks onto
 /// them during the fight.
 const PLAN_TOUCH: &str = "touch";
-/// The word before the radius around a kill plan's place that the player fights within: the
-/// volume of the encounter that spawns the mobs ([`super::dungeon_script::fight_radius_m`]).
+/// The word before the radius that the player of a kill plan fights within: the volume of the
+/// encounter that spawns the mobs ([`super::dungeon_script::volume_radius_m`]).
 const PLAN_WITHIN: &str = "within";
+/// The word before the middle of that volume ([`super::dungeon_script::volume_middle`]).
+const PLAN_AROUND: &str = "around";
 /// The word before the lowest and the highest height of a kill plan's fight volume, when the
 /// encounter's volume is an upright cylinder ([`super::dungeon_script::volume_levels`]): the
 /// player fights between them.
@@ -301,6 +303,113 @@ pub(super) fn expression_names(expression: &str) -> Vec<(String, bool)> {
         })
         .filter(|(name, _)| !name.is_empty())
         .collect()
+}
+
+/// Which vitals count by their names as each enemy a quest plan asked about. A plan looks for an
+/// enemy among all the level's spawns, several times a step; with the names compared for each
+/// of the open world's 54,670 spawns, the plan of `C10A_M7_CleansingTreasure` (three mobs that
+/// only an expedition has) took 1 s on the PC and 2 s on the game VM, in the tick (2026-11-27
+/// 22:38Z). The content does not change while the sim runs, so an answer holds for good.
+#[derive(Debug, Default)]
+pub(super) struct EnemySpawns {
+    known: std::sync::Mutex<HashMap<String, EnemyNames>>,
+}
+
+/// One enemy of [`EnemySpawns`]: the CRC-32 of its lowercase name (a spawn category's id), and
+/// whether each vitals id (a CRC-32) counts as it by name.
+#[derive(Debug)]
+struct EnemyNames {
+    crc: u32,
+    by_vitals: HashMap<u32, bool>,
+}
+
+impl EnemySpawns {
+    /// The CRC-32 of the lowercase name of `enemy`, and whether the vitals of id `vitals` count
+    /// as it by name: the known answer, or `work_out`'s, which is kept.
+    fn named(&self, enemy: &str, vitals: u32, work_out: impl FnOnce() -> bool) -> (u32, bool) {
+        let Ok(mut known) = self.known.lock() else {
+            return (lowercase_crc32(enemy), work_out());
+        };
+        if !known.contains_key(enemy) {
+            let names = EnemyNames {
+                crc: lowercase_crc32(enemy),
+                by_vitals: HashMap::new(),
+            };
+            known.insert(enemy.to_owned(), names);
+        }
+        known.get_mut(enemy).map_or_else(
+            || (lowercase_crc32(enemy), false),
+            |names| {
+                let named = *names.by_vitals.entry(vitals).or_insert_with(work_out);
+                (names.crc, named)
+            },
+        )
+    }
+}
+
+/// Which loot tables give each item a quest plan asked about. A plan with no other source of
+/// its item looks at the loot table of every gatherable and of every spawn of the level, and a
+/// look walks the table and the tables in it: for each of the three items of
+/// `C10A_M7_CleansingTreasure` that took 330 ms on the PC, in the tick (measured 2026-11-28).
+/// The content does not change while the sim runs, so an answer holds for good.
+#[derive(Debug, Default)]
+pub(super) struct ItemTables {
+    known: std::sync::Mutex<HashMap<String, HashMap<String, bool>>>,
+}
+
+impl ItemTables {
+    /// Whether loot table `table` of `loot` gives `item` ([`LootTables::table_drops`]): the
+    /// known answer, or the table's, which is kept.
+    fn gives(&self, loot: &nw_content::loot::LootTables, table: &str, item: &str) -> bool {
+        let Ok(mut known) = self.known.lock() else {
+            return loot.table_drops(table, item);
+        };
+        if !known.contains_key(item) {
+            known.insert(item.to_owned(), HashMap::new());
+        }
+        known.get_mut(item).is_some_and(|tables| {
+            if let Some(gives) = tables.get(table) {
+                return *gives;
+            }
+            let gives = loot.table_drops(table, item);
+            tables.insert(table.to_owned(), gives);
+            gives
+        })
+    }
+}
+
+#[cfg(test)]
+mod enemy_spawns_tests {
+    use nw_formats::objectstream::lowercase_crc32;
+
+    use super::{EnemySpawns, ItemTables};
+
+    #[test]
+    fn a_loot_table_is_looked_at_once_for_each_item() {
+        const TABLE: &str = "Walk_Table";
+        let known = ItemTables::default();
+        let empty = nw_content::loot::LootTables::default();
+        assert!(!known.gives(&empty, TABLE, "Walk_Item"));
+        let kept = known.known.lock().expect("lock");
+        assert!(!kept["Walk_Item"][TABLE], "the answer is kept");
+    }
+
+    #[test]
+    fn the_names_of_a_vitals_id_are_compared_once_for_each_enemy() {
+        const WOLF_VITALS: u32 = 1;
+        let known = EnemySpawns::default();
+        let mut compared = 0;
+        let mut ask = |enemy: &str, counts: bool| {
+            known.named(enemy, WOLF_VITALS, || {
+                compared += 1;
+                counts
+            })
+        };
+        assert_eq!(ask("Wolf", true), (lowercase_crc32("wolf"), true));
+        assert!(ask("Wolf", false).1, "the first answer is kept");
+        assert!(!ask("Boar", false).1, "another enemy has its own answer");
+        assert_eq!(compared, 2);
+    }
 }
 
 impl SimWorld {
@@ -538,6 +647,7 @@ impl SimWorld {
             account_in_probation: false,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
+            holds: nw_bus::StaffHolds::default(),
         };
         self.admit(&admit, *now_ms, *now_ms)
             .map_err(|error| format!("the character was not admitted: {error}"))?;
@@ -853,6 +963,17 @@ pub(crate) enum FlowEvent {
     },
     /// The player died.
     Died,
+}
+
+/// How an encounter that waits for its start object is started
+/// ([`SimWorld::encounter_start`]).
+#[derive(Debug, Clone, PartialEq)]
+enum EncounterStart {
+    /// By the gather of the object of gatherable `gatherable` that stands at the encounter's
+    /// place, its card of slice asset `asset`.
+    Stands { gatherable: String, asset: [u8; 16] },
+    /// By the player's coming: the object of gatherable `gatherable` has yet to come.
+    Awaited { gatherable: String },
 }
 
 /// What a waiting step needs a player to do next. The plan checks the level (a mob of the type,
@@ -1633,17 +1754,21 @@ impl SimWorld {
             })
     }
 
-    /// The vitals id and categories of the spawn that counts as `enemy`, with its spawn
-    /// categories, when the kill types know its vitals.
+    /// Whether the spawn counts as `enemy`: by its vitals id and categories, or by its spawn
+    /// category and that category's groups, when the kill types know its vitals
+    /// ([`kills_count`]). The names are compared once for each vitals id ([`EnemySpawns`]).
     fn walk_counts(&self, spawn: &VitalsSpawn, enemy: &str) -> bool {
-        let content = &self.content;
-        content
-            .kill_types
-            .of(spawn.vitals_id)
-            .is_some_and(|(vitals_id, categories)| {
-                let spawn_categories = content.kill_types.spawn_categories(Some(spawn.category_id));
-                kills_count(enemy, vitals_id, categories, &spawn_categories)
-            })
+        let kill_types = &self.content.kill_types;
+        let Some((vitals_id, categories)) = kill_types.of(spawn.vitals_id) else {
+            return false;
+        };
+        let (enemy_crc, named) = self.enemy_spawns.named(enemy, spawn.vitals_id, || {
+            kills_count(enemy, vitals_id, categories, &[])
+        });
+        named
+            || kill_types
+                .spawn_categories(Some(spawn.category_id))
+                .contains(&enemy_crc)
     }
 
     /// The slice of the open world encounter that spawns the mob of the level's encounter
@@ -1811,17 +1936,22 @@ impl SimWorld {
             return plan;
         };
         let place = position_of(encounter.position);
-        if let Some((slice, asset)) = self
-            .encounter_objects
-            .standing_near(place, START_OBJECT_REACH_M)
-            && let Some(gatherable) = self.start_object_gatherable(slice, place)
-        {
-            return StepPlan::Start {
-                gatherable: gatherable.id.clone(),
-                asset,
-                at: place,
-                event: Box::new(plan),
-            };
+        match self.encounter_start(index, encounter) {
+            Some(EncounterStart::Stands { gatherable, asset }) => {
+                return StepPlan::Start {
+                    gatherable,
+                    asset,
+                    at: place,
+                    event: Box::new(plan),
+                };
+            }
+            Some(EncounterStart::Awaited { gatherable }) => {
+                return StepPlan::AwaitStart {
+                    gatherable,
+                    at: place,
+                };
+            }
+            None => {}
         }
         // A breach ends with the gather of its core or fissure, which its last stage spawns
         // beside the breach's place (`Darkness_SpawnGroup_Major_Master2` at 5087.4 7619.7, its
@@ -1865,8 +1995,9 @@ impl SimWorld {
         // place: it comes to the player there (live 2026-11-25 15:13:14Z: the boars of
         // `WorldEvent_09A_M5_WaveEvent` spawn 62 m from its place, the plan sent the bot to
         // them, out of the 45 m volume, and the encounter with a grace of 0 s reset).
-        let in_volume = position_of(at).horizontal_distance(place)
-            <= super::dungeon_script::fight_radius_m(encounter);
+        let in_volume = position_of(at)
+            .horizontal_distance(super::dungeon_script::volume_middle(encounter))
+            <= super::dungeon_script::volume_radius_m(encounter);
         let at = if in_volume { at } else { encounter.position };
         let kill = StepPlan::Kill {
             spawn: VitalsSpawn {
@@ -1883,6 +2014,118 @@ impl SimWorld {
         StepPlan::Encounter {
             kill: Box::new(kill),
             event: Box::new(plan),
+        }
+    }
+
+    /// How encounter `encounter` (index `index` of the script this sim runs) is started while
+    /// it waits for its start object: by the gather of the object that stands at its place,
+    /// else, in the open world, by the player's coming while its start stage has yet to begin
+    /// (bug in the bot plan, game VM 2026-11-28 17:03:21Z: a player past the quest's trigger
+    /// area step asked the plan of `1625_0100_d_02_02_GameEvent_DefendEncounter` 0.4 s before
+    /// `WorldEvent_SpawnGroup_Enc_1625_LegionAttack` started; the plan was the fight, the bot
+    /// never used the object and `Wave_01: Interact with IO` waited until the reset). `None`
+    /// for an encounter that waits for no start object.
+    fn encounter_start(
+        &self,
+        index: usize,
+        encounter: &nw_world::dungeon_scripts::Encounter,
+    ) -> Option<EncounterStart> {
+        let place = position_of(encounter.position);
+        if let Some((slice, asset)) = self
+            .encounter_objects
+            .standing_near(place, START_OBJECT_REACH_M)
+            && let Some(gatherable) = self.start_object_gatherable(slice, place)
+        {
+            return Some(EncounterStart::Stands {
+                gatherable: gatherable.id.clone(),
+                asset,
+            });
+        }
+        let slice = super::dungeon_script::start_object_slice(encounter)?;
+        let waits = self.dungeon_run.is_none()
+            && self
+                .world_events
+                .as_ref()
+                .is_none_or(|run| run.start_stage_waits(index));
+        let gatherable = self.start_object_gatherable(slice, place)?;
+        waits.then(|| EncounterStart::Awaited {
+            gatherable: gatherable.id.clone(),
+        })
+    }
+
+    /// `plan`, with a kill (or the loot of a kill) of a mob that an open world encounter spawns
+    /// as the start of that encounter while it waits for its start object
+    /// ([`Self::encounter_start`]): the gather of the object when its quest gate is open to
+    /// player `number`, the wait at the encounter's place while the object has yet to come; any
+    /// other plan as it is. An object that the player's quest closed to it is not the player's
+    /// to gather: the server uses it for the player who stands at it
+    /// ([`SimWorld::start_object_gate`], `use_owed_objects`).
+    ///
+    /// Bug in the bot plan, game VM 2026-11-28 16:58:40Z to 17:09:18Z
+    /// (`99B_MSQ_07_cursedcemetery`): a player past the dig step asked the plan of
+    /// `99B_MSQ_07_d_02_04_01_03_Kill_VigilantMoira`, whose own tag `IO_99B_MSQ_07_DigMoira`
+    /// keeps the grave open to the player. The plan was the kill of the placed mob;
+    /// `WorldEvent_SpawnGroup_Enc_99B_MSQ_07_DigMoira` waited at `Wave_01: Interact with IO`
+    /// for 10.5 minutes and its mob never came.
+    fn start_for_kill(&self, number: u64, plan: StepPlan) -> StepPlan {
+        let slice = match &plan {
+            StepPlan::Kill {
+                encounter: Some(slice),
+                ..
+            } => slice,
+            StepPlan::Loot { kill, .. } => match kill.as_ref() {
+                StepPlan::Kill {
+                    encounter: Some(slice),
+                    ..
+                } => slice,
+                _ => return plan,
+            },
+            _ => return plan,
+        };
+        if self.dungeon_run.is_some() {
+            return plan;
+        }
+        // Of a group of spawn groups only the choice runs ([`Self::encounter_firing_at`]).
+        let chosen = |index: usize| {
+            self.world_events
+                .as_ref()
+                .is_none_or(|run| run.chosen(index))
+        };
+        let Some((index, encounter)) = self.encounter_script().and_then(|script| {
+            script
+                .encounters
+                .iter()
+                .enumerate()
+                .find(|(index, encounter)| encounter.slice == *slice && chosen(*index))
+        }) else {
+            return plan;
+        };
+        let place = position_of(encounter.position);
+        match self.encounter_start(index, encounter) {
+            Some(EncounterStart::Stands { gatherable, asset }) => {
+                let crc = Some(lowercase_crc32(&gatherable));
+                let open = self
+                    .encounter_objects
+                    .fresh_within(place, START_OBJECT_REACH_M)
+                    .any(|(object, stands)| {
+                        self.gate_opens(number, self.start_object_gate(object, stands), crc)
+                    });
+                if open {
+                    StepPlan::Start {
+                        gatherable,
+                        asset,
+                        at: place,
+                        event: Box::new(plan),
+                    }
+                } else {
+                    plan
+                }
+            }
+            Some(EncounterStart::Awaited { gatherable }) => StepPlan::AwaitStart {
+                gatherable,
+                at: place,
+            },
+            None => plan,
         }
     }
 
@@ -1904,7 +2147,7 @@ impl SimWorld {
         self.content.gatherables.get(lowercase_crc32(&id))
     }
 
-    fn start_object_gatherable(
+    pub(super) fn start_object_gatherable(
         &self,
         slice: &str,
         place: Position,
@@ -2218,7 +2461,7 @@ impl SimWorld {
                 gatherable
                     .loot_table
                     .as_deref()
-                    .is_some_and(|table| content.loot.table_drops(table, item))
+                    .is_some_and(|table| self.item_tables.gives(&content.loot, table, item))
                     && content
                         .gather_points
                         .first(lowercase_crc32(&gatherable.id))
@@ -2247,9 +2490,8 @@ impl SimWorld {
         }
         if let Some(vitals_id) = self.combat.spawns.iter().find_map(|spawn| {
             let drop = content.mob_loot.of(spawn.vitals_id)?;
-            content
-                .loot
-                .table_drops(&drop.table, item)
+            self.item_tables
+                .gives(&content.loot, &drop.table, item)
                 .then(|| content.kill_types.of(spawn.vitals_id).map(|(id, _)| id))
                 .flatten()
         }) {
@@ -2531,6 +2773,7 @@ impl SimWorld {
                     let plan = self.gather_for_cyclic(entity, plan);
                     let plan = self.item_for_gather(entity, number, plan);
                     let plan = self.encounter_for_event(plan);
+                    let plan = self.start_for_kill(number, plan);
                     let plan = self.camp_for_event(entity, at, plan);
                     let plan = self.craft_for_event(entity, at, plan);
                     let plan = self.fish_for_catch(&content.quest_guide, entity, step, at, plan);
@@ -2759,15 +3002,25 @@ impl SimWorld {
         }
     }
 
-    /// `plan`, with a go step outside the frame (`WorldBounds`) of the running instance's map
-    /// as a stop: the place lies outside the instance, so a player leaves it first; any other
-    /// plan as it is. Live 2026-11-22 14:07:51 UTC: after the Corrupted_Leviathan of the
-    /// `QuestNihilo` trial died, `99D_MSQ_07_PortalFight_triggerArea_exitCorruptionTrigger` asked
-    /// for 8711 7733 of the open world, which the trial's map (777 534, 640 by 640) does not
-    /// hold.
+    /// `plan`, with a go step, or a kill of a mob that no encounter of the instance spawns,
+    /// outside the frame (`WorldBounds`) of the running instance's map as a stop: the place lies
+    /// outside the instance, so a player leaves it first; any other plan as it is. Live
+    /// 2026-11-22 14:07:51 UTC: after the Corrupted_Leviathan of the `QuestNihilo` trial died,
+    /// `99D_MSQ_07_PortalFight_triggerArea_exitCorruptionTrigger` asked for 8711 7733 of the
+    /// open world, which the trial's map (777 534, 640 by 640) does not hold. Bug in the bot
+    /// plan, game VM 2026-11-29 00:24:24Z: a bot whose `99A_MSQ_15_Ritual` had failed asked,
+    /// still in the `QuestHeartforge` instance, for `99B_MSQ_02_d_04_02_02_Kill_2_Squires`; the
+    /// plan was the kill of the open world's `Damned_Axeman_M-F_40` at 8549.1 5852.3, where the
+    /// instance has no mob (0 mob cards in 45 s).
     fn go_outside_instance(&self, plan: StepPlan) -> StepPlan {
-        let StepPlan::Go { at, .. } = &plan else {
-            return plan;
+        let at = match &plan {
+            StepPlan::Go { at, .. } => *at,
+            StepPlan::Kill {
+                spawn,
+                encounter: None,
+                ..
+            } => position_of(spawn.position),
+            _ => return plan,
         };
         let Some(run) = self.instance_run.as_ref() else {
             return plan;
@@ -3462,8 +3715,9 @@ impl SimWorld {
                             .map(|(low, high)| format!(" {PLAN_LEVELS} {low:.1} {high:.1}"))
                             .unwrap_or_default();
                         format!(
-                            " {PLAN_WITHIN} {:.1}{levels}",
-                            super::dungeon_script::fight_radius_m(encounter)
+                            " {PLAN_WITHIN} {:.1} {PLAN_AROUND} {}{levels}",
+                            super::dungeon_script::volume_radius_m(encounter),
+                            at(&super::dungeon_script::volume_middle(encounter))
                         )
                     })
                     .unwrap_or_default();
@@ -4373,6 +4627,35 @@ mod tests {
             go(in_x, in_y),
             "a place in the map's frame is a go step"
         );
+        // Game VM 2026-11-29 00:24:24Z: `99B_MSQ_02_d_04_02_02_Kill_2_Squires`, asked inside
+        // the `QuestHeartforge` instance, was the kill of an open world mob at 8549.1 5852.3.
+        let kill = |x: f32, y: f32, encounter: Option<&str>| StepPlan::Kill {
+            spawn: VitalsSpawn {
+                position: [x, y, 0.0],
+                ..test_spawn(x)
+            },
+            count: 2,
+            territory: None,
+            spawned: false,
+            encounter: encounter.map(str::to_owned),
+        };
+        assert!(
+            matches!(
+                inside.go_outside_instance(kill(8549.1, 5852.3, None)),
+                StepPlan::Stop(Outcome::NotWalked, _)
+            ),
+            "a mob of the open world: the player leaves the instance first"
+        );
+        assert_eq!(
+            inside.go_outside_instance(kill(in_x, in_y, None)),
+            kill(in_x, in_y, None),
+            "a mob in the map's frame is fought"
+        );
+        assert_eq!(
+            inside.go_outside_instance(kill(8549.1, 5852.3, Some(ENCOUNTER_SLICE))),
+            kill(8549.1, 5852.3, Some(ENCOUNTER_SLICE)),
+            "a mob of the instance's own encounter is fought where the encounter spawns it"
+        );
     }
 
     #[test]
@@ -4654,9 +4937,7 @@ mod tests {
     /// slice [`ENCOUNTER_SLICE`] at `encounter_at` whose only stage spawns the test boar;
     /// `starts_by_itself` makes it start when a player comes near.
     fn encounter_world(world_events: bool, starts_by_itself: bool, encounter_at: f32) -> SimWorld {
-        use nw_world::dungeon_scripts::{
-            DungeonScripts, Encounter, LevelScript, Spawn, Stage, Target, TargetMob, TargetSlice,
-        };
+        use nw_world::dungeon_scripts::{Encounter, Spawn, Stage, Target, TargetMob, TargetSlice};
         use nw_world::level_script::{SpawnerKind, SpawnerRules};
 
         let boar = TargetSlice {
@@ -4692,6 +4973,17 @@ mod tests {
             }],
             ..Encounter::default()
         };
+        world_of_encounter(world_events, encounter)
+    }
+
+    /// A world that runs the open world's encounters when `world_events`, with `encounter` as
+    /// the open world's only one.
+    fn world_of_encounter(
+        world_events: bool,
+        encounter: nw_world::dungeon_scripts::Encounter,
+    ) -> SimWorld {
+        use nw_world::dungeon_scripts::{DungeonScripts, LevelScript};
+
         let scripts = DungeonScripts {
             game_modes: std::collections::BTreeMap::from([(
                 OPEN_WORLD_LEVEL.to_owned(),
@@ -4909,7 +5201,10 @@ mod tests {
         let loot = world.loot_from_drop(&level, &step, plan);
         assert_eq!(
             world.plan_what(&loot),
-            format!("loot kill {TEST_MOB} 1 at {SPAWN_X:.1} 10.0 50.0 placed within 30.0"),
+            format!(
+                "loot kill {TEST_MOB} 1 at {SPAWN_X:.1} 10.0 50.0 placed within 30.0 around \
+                 {SPAWN_X:.1} 10.0 50.0"
+            ),
             "the player kills the encounter's own mob in its volume (no game master's mob) and \
              opens its loot bag"
         );
@@ -5239,6 +5534,282 @@ mod tests {
             [format!(
                 "plan z_wait start {START} a28f5f64c3e15e9f9cbe6588b06b71c5 at 8732.3 4251.9 181.2"
             )]
+        );
+    }
+
+    /// Game VM 2026-11-28 17:03:21Z (`1625_0100_brimstoneundersiege`): the plan of a step that
+    /// waits for an encounter's success was asked before the encounter spawned its start
+    /// object. The player awaits the object at the encounter's place; with the object used,
+    /// the plan is the fight.
+    #[test]
+    fn an_encounter_s_start_object_that_has_yet_to_come_is_awaited_at_its_place() {
+        use nw_world::dungeon_scripts::{
+            DungeonScripts, Encounter, LevelScript, ObjectiveSpec, Spawn, Stage, StageObjective,
+            Target, TargetMob, TargetSlice,
+        };
+        const QUEST: &str = "walk_siege";
+        const SUCCESS: &str = "Walk_Siege_WaveComplete";
+        const START: &str = "Walk_Siege";
+        const SLICE: &str = "slices/walk/io_worldevent_walk_siege.dynamicslice";
+        const PLACE: [f32; 3] = [7497.8, 7116.5, 187.6];
+        let (mut world, _) = walk_world();
+        world.settings.world_events = true;
+        world
+            .admit(
+                &super::super::tests::admit_at(1, CELL_M / 2.0, true),
+                NOW,
+                NOW,
+            )
+            .expect("admit");
+        let mut content = (*world.content).clone();
+        content.quests = QuestBook::build(
+            [ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: "s_root".to_owned(),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                task("s_root", "ConsecutiveTaskContainer", &["s_defend"]),
+                TaskRow {
+                    kill_enemy_type: Some(SUCCESS.to_owned()),
+                    ..task("s_defend", "TaskGameEvent", &[])
+                },
+            ]),
+        );
+        content.gatherables =
+            nw_content::gathering::Gatherables::build([nw_content::gathering::Gatherable {
+                id: START.to_owned(),
+                gather_ms: 0,
+                respawn_ms: (0, 0),
+                loot_table: None,
+                loot_container: false,
+                tradeskill: None,
+                tool_required: false,
+                by_hand: true,
+                game_event: Some(format!("{START}_Interact")),
+                animation: None,
+            }]);
+        let interact = Stage {
+            spawns: vec![Spawn {
+                target: 0,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![StageObjective {
+                time_limit_s: 0,
+                succeed_on_timeout: false,
+                failure: false,
+                kind: ObjectiveSpec::SliceDestroyed {
+                    target: Some(0),
+                    required: 1,
+                },
+            }],
+            ..Stage::default()
+        };
+        let object = Target {
+            slices: vec![TargetSlice {
+                path: SLICE.to_owned(),
+                ..TargetSlice::default()
+            }],
+            ..Target::default()
+        };
+        let wave = Target {
+            slices: vec![TargetSlice {
+                mob: Some(TargetMob {
+                    vitals_id: TEST_MOB.to_owned(),
+                    ..TargetMob::default()
+                }),
+                ..TargetSlice::default()
+            }],
+            ..Target::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0],
+            stages: vec![interact],
+            targets: vec![object, wave],
+            rewards: Some(nw_world::level_script::DifficultyRewards {
+                global_event: SUCCESS.to_owned(),
+                ..nw_world::level_script::DifficultyRewards::default()
+            }),
+            ..Encounter::default()
+        };
+        content.dungeon_scripts = DungeonScripts {
+            game_modes: std::collections::BTreeMap::from([(
+                OPEN_WORLD_LEVEL.to_owned(),
+                LevelScript {
+                    encounters: vec![encounter.clone()],
+                    ..LevelScript::default()
+                },
+            )]),
+        };
+        world.content = Arc::new(content);
+        world.start_quest(1, QUEST, NOW).expect("start");
+        assert_eq!(
+            world.quest_plan_lines(1, QUEST),
+            [format!(
+                "plan s_defend await {START} at 7497.8 7116.5 187.6"
+            )],
+            "the encounter is idle: the player's coming starts it"
+        );
+        let mut waits = encounter;
+        waits.stages[0].spawns.clear();
+        assert_eq!(
+            super::super::dungeon_script::start_object_slice(&waits),
+            None,
+            "an encounter that starts with no object has none to await"
+        );
+    }
+
+    /// Game VM 2026-11-28 16:58:40Z (`99B_MSQ_07_cursedcemetery`) and 17:09:08Z
+    /// (`1605_0301_awakenanubis`): a player past the step of the encounter's start object asked
+    /// the plan of the kill of the mob that the encounter spawns after the object's use. The
+    /// player awaits the object, then gathers it when its quest gate is open to him.
+    #[test]
+    fn a_kill_of_a_mob_an_encounter_spawns_after_its_start_object_starts_that_encounter() {
+        use nw_content::interact_tags::{InteractTags, VariantTag};
+        use nw_world::dungeon_scripts::{
+            Encounter, ObjectiveSpec, Spawn, Stage, StageObjective, Target, TargetMob, TargetSlice,
+        };
+        const START: &str = "Walk_Dig";
+        const START_SLICE: &str = "slices/walk/io_worldevent_walk_dig.dynamicslice";
+        const ASSET: &str = "a28f5f64c3e15e9f9cbe6588b06b71c5";
+        const PLACE: [f32; 3] = [SPAWN_X, 10.0, 50.0];
+        let interact = Stage {
+            spawns: vec![Spawn {
+                target: 0,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![StageObjective {
+                time_limit_s: 0,
+                succeed_on_timeout: false,
+                failure: false,
+                kind: ObjectiveSpec::SliceDestroyed {
+                    target: Some(0),
+                    required: 1,
+                },
+            }],
+            ..Stage::default()
+        };
+        let wave = Stage {
+            spawns: vec![Spawn {
+                target: 1,
+                count: 1,
+                ..Spawn::default()
+            }],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            slice: ENCOUNTER_SLICE.to_owned(),
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0],
+            stages: vec![interact, wave],
+            targets: vec![
+                Target {
+                    slices: vec![TargetSlice {
+                        path: START_SLICE.to_owned(),
+                        ..TargetSlice::default()
+                    }],
+                    ..Target::default()
+                },
+                Target {
+                    slices: vec![TargetSlice {
+                        mob: Some(TargetMob {
+                            vitals_id: TEST_MOB.to_owned(),
+                            ..TargetMob::default()
+                        }),
+                        ..TargetSlice::default()
+                    }],
+                    ..Target::default()
+                },
+            ],
+            ..Encounter::default()
+        };
+        let mut world = world_of_encounter(true, encounter);
+        let content_with = |world: &SimWorld, only_on_quest: bool| {
+            let mut content = (*world.content).clone();
+            content.gatherables =
+                nw_content::gathering::Gatherables::build([nw_content::gathering::Gatherable {
+                    id: START.to_owned(),
+                    gather_ms: 0,
+                    respawn_ms: (0, 0),
+                    loot_table: None,
+                    loot_container: false,
+                    tradeskill: None,
+                    tool_required: false,
+                    by_hand: true,
+                    game_event: Some(format!("{START}_Interact")),
+                    animation: None,
+                }]);
+            content.interact_tags = InteractTags::build(&HashMap::new(), [], []).with_gatherables(
+                only_on_quest.then(|| {
+                    (
+                        lowercase_crc32(START),
+                        VariantTag {
+                            tag: "IO_Walk_Dig".to_owned(),
+                            only_on_quest: true,
+                        },
+                    )
+                }),
+            );
+            Arc::new(content)
+        };
+        world.content = content_with(&world, false);
+        let kill = |encounter: Option<&str>| StepPlan::Kill {
+            spawn: encounter_spawn(),
+            count: 1,
+            territory: None,
+            spawned: false,
+            encounter: encounter.map(str::to_owned),
+        };
+        let place = position_of(PLACE);
+        assert_eq!(
+            world.start_for_kill(1, kill(Some(ENCOUNTER_SLICE))),
+            StepPlan::AwaitStart {
+                gatherable: START.to_owned(),
+                at: place,
+            },
+            "the encounter is idle: the player's coming starts it"
+        );
+        assert_eq!(
+            world.start_for_kill(1, kill(None)),
+            kill(None),
+            "a mob of no encounter is fought"
+        );
+        world.encounter_objects = super::super::encounter_roots::EncounterObjects::build(
+            &nw_content::town_props::TownProps::parse(&format!(
+                r#"{{"props": [{{"asset": "{ASSET}", "slice": "{START_SLICE}", "members": []}}]}}"#
+            ))
+            .expect("table"),
+        );
+        world
+            .encounter_objects
+            .spawn(START_SLICE, PLACE, 0.0)
+            .expect("spawned");
+        let started = world.start_for_kill(1, kill(Some(ENCOUNTER_SLICE)));
+        assert_eq!(
+            world.plan_what(&started),
+            format!("start {START} {ASSET} at {SPAWN_X:.1} 10.0 50.0"),
+            "the object stands and waits for no quest: the player gathers it"
+        );
+        let loot = StepPlan::Loot {
+            kill: Box::new(kill(Some(ENCOUNTER_SLICE))),
+            item: Box::new(StepPlan::Wait),
+        };
+        assert!(
+            matches!(world.start_for_kill(1, loot), StepPlan::Start { .. }),
+            "the loot of that kill starts the encounter too"
+        );
+        world.content = content_with(&world, true);
+        assert_eq!(
+            world.start_for_kill(1, kill(Some(ENCOUNTER_SLICE))),
+            kill(Some(ENCOUNTER_SLICE)),
+            "an object that the player's quests closed to him is not his to gather"
         );
     }
 
@@ -5887,8 +6458,8 @@ mod tests {
         };
         let in_volume = world.plan_what(&kill(Some(ENCOUNTER_SLICE)));
         assert!(
-            in_volume.ends_with(" placed within 30.0"),
-            "the encounter's volume radius: {in_volume}"
+            in_volume.contains(" placed within 30.0 around "),
+            "the encounter's volume radius and middle: {in_volume}"
         );
         let plain = world.plan_what(&kill(None));
         assert!(plain.ends_with(" placed"), "a mob of no encounter: {plain}");

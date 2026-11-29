@@ -40,7 +40,9 @@ const AUDIT_SELL: &str = "trading_post_sell";
 const AUDIT_CANCEL: &str = "trading_post_cancel";
 const AUDIT_EXPIRE: &str = "trading_post_expire";
 const AUDIT_DELIVERED: &str = "trading_post_delivered";
-const AUDIT_TRADE: &str = "player_trade";
+/// The economy audit kind of a player trade: the row of the giving character, with the taker as
+/// the other character.
+pub const AUDIT_TRADE: &str = "player_trade";
 
 /// The columns of an order row, with its times as Unix milliseconds.
 macro_rules! order_columns {
@@ -106,7 +108,8 @@ pub enum OrderKind {
 }
 
 impl OrderKind {
-    const fn column(self) -> i16 {
+    /// The stored value of the kind.
+    pub(crate) const fn column(self) -> i16 {
         match self {
             Self::Buy => 0,
             Self::Sell => 1,
@@ -152,7 +155,8 @@ impl OrderStatus {
     }
 }
 
-const STATUS_AVAILABLE: i16 = 0;
+/// The stored status of an open order.
+pub(crate) const STATUS_AVAILABLE: i16 = 0;
 const STATUS_COMPLETED: i16 = 3;
 const STATUS_RESOLVED: i16 = 4;
 
@@ -1404,6 +1408,23 @@ pub async fn return_deliveries(world: &PgPool, deliveries: &[Delivery]) -> Resul
             }),
         )
         .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Owes `deliveries` to their characters: each one's sim gives them at its next delivery round
+/// while the character is online, or after its next join. Its sim writes the economy audit row
+/// when it gives them ([`take_deliveries`]). A staff rollback gives coins and items back
+/// this way.
+///
+/// # Errors
+///
+/// Returns [`DbError::Database`] when PostgreSQL fails (nothing is stored).
+pub async fn owe_deliveries(world: &PgPool, deliveries: &[Delivery]) -> Result<(), DbError> {
+    let mut transaction = serializable(world).await?;
+    for delivery in deliveries {
+        deliver(&mut transaction, delivery).await?;
     }
     transaction.commit().await?;
     Ok(())

@@ -226,12 +226,18 @@ impl ItemRolls {
     /// The best item of `item_id`'s kind: of the items whose `ItemClass` holds the same classes
     /// (the same slot, weapon type or armor weight) and whose gear score is not fixed (a fixed
     /// `GearScoreOverride` marks the playtest and blank items), the one with the highest
-    /// `MaxGearScore`, the lowest id first on a tie; `None` for an unknown item.
-    pub fn best_of_kind(&self, item_id: &str) -> Option<&ItemRollRow> {
+    /// `MaxGearScore`, the lowest id first on a tie, among those `fits` takes; `None` for an
+    /// unknown item or when none fits.
+    pub fn best_of_kind(
+        &self,
+        item_id: &str,
+        fits: impl Fn(&ItemRollRow) -> bool,
+    ) -> Option<&ItemRollRow> {
         let kind = sorted_classes(&self.item(item_id)?.classes);
         self.items
             .values()
             .filter(|row| row.gear_score_override.is_none() && sorted_classes(&row.classes) == kind)
+            .filter(|row| fits(row))
             .max_by(|a, b| {
                 a.max_gear_score
                     .cmp(&b.max_gear_score)
@@ -506,12 +512,20 @@ mod tests {
         );
         assert_eq!(
             rolls
-                .best_of_kind("1hSwordT2_FTUE")
+                .best_of_kind("1hSwordT2_FTUE", |_| true)
                 .map(|best| best.item_id.as_str()),
             Some("Infix_Enrage_1hLongsword"),
             "same classes in any order, highest gear score, lowest id on a tie, no fixed score"
         );
-        assert!(rolls.best_of_kind("no_such_item").is_none());
+        assert_eq!(
+            rolls
+                .best_of_kind("Infix_Enrage_1hLongsword", |row| row.item_id
+                    == "1hSwordT2_FTUE")
+                .map(|best| best.item_id.as_str()),
+            Some("1hSwordT2_FTUE"),
+            "only an item that fits"
+        );
+        assert!(rolls.best_of_kind("no_such_item", |_| true).is_none());
     }
 
     #[test]

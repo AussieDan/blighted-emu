@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 clap.workspace = true
 data-encoding.workspace = true
+mimalloc.workspace = true
 nw-capture.workspace = true
 nw-carrier.workspace = true
 nw-common.workspace = true

@@ -2075,6 +2075,7 @@ pub(super) mod tests {
                 secondary: None,
             },
             flies: false,
+            table: None,
         });
         let mut combat = crate::combat::tests::test_combat();
         combat.data = std::sync::Arc::new(

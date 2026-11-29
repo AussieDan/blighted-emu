@@ -859,8 +859,6 @@ struct Task {
     /// (`99F_MSQ_ER_FightLiang_KillLiang` a game event, `09A_M15_TriggerArea_TrialEnter` a
     /// trigger area), which a player enters first ([`ObjectiveRun::task_game_mode`]).
     game_mode: Option<String>,
-    /// Its row's `OverrideLocation`: where the player does it.
-    place: Option<Position>,
     stay_active: bool,
     parent: Option<usize>,
     children: Vec<usize>,
@@ -1592,7 +1590,6 @@ impl ObjectiveTree {
             kind: kind_of(row),
             interact_tag: row.interact_tag.clone().filter(|tag| !tag.is_empty()),
             game_mode: row.game_mode_id.clone().filter(|mode| !mode.is_empty()),
-            place: row.override_location.as_deref().and_then(location_of),
             stay_active: row.stay_active,
             parent,
             children: Vec::new(),
@@ -2258,8 +2255,8 @@ impl ObjectiveRun {
             })
     }
 
-    /// The places and interact tags of the done object tasks whose fight the player still owes:
-    /// a game event task with an interact tag that is done, so the object is closed to the player
+    /// The interact tag of the last done task (a container too) whose fight the player still
+    /// owes: the task is done, so its object is closed to the player
     /// ([`Self::enables_interact`]), while a task of the same objective still waits for a kill,
     /// for the drop of a kill or for a game event (the result of the object's event).
     ///
@@ -2269,10 +2266,14 @@ impl ObjectiveRun {
     /// `12A_MSQ_15_DefeatNavigator_CollectGun` (the navigator's drop) could not end. The game
     /// client shows the altar's prompt only while its task is active, so the server starts the
     /// object's event for such a player ([`crate::world`], `use_owed_objects`). What retail
-    /// does for a player in this state is Unknown: no capture shows one. Build 25810808: 44
-    /// objectives have a task whose object an open world encounter spawns; 31 of them go on
-    /// with a kill or a kill's drop, the others with a game event.
-    pub(crate) fn owed_interacts(&self) -> Vec<(Position, &str)> {
+    /// does for a player in this state is Unknown: no capture shows one.
+    ///
+    /// Build 25810808: the tag is on the container that the object's game event ends
+    /// (`12A_MSQ_15_DefeatNavigator_AltarContainer` and
+    /// `1602_0401_d_03_container_headofsnake_drusilla`, both `PartialTaskContainer`), not on
+    /// the game event task itself. Bug, game VM 2026-11-28: the first version read only a game
+    /// event task with a tag and a place, so it found neither the altar nor the banner.
+    pub(crate) fn owed_interact(&self) -> Option<&str> {
         let owes_a_fight = self.waiting().any(|kind| {
             matches!(
                 kind,
@@ -2283,18 +2284,16 @@ impl ObjectiveRun {
             )
         });
         if !owes_a_fight {
-            return Vec::new();
+            return None;
         }
         self.tree
             .tasks
             .iter()
             .zip(&self.states)
-            .filter(|(task, state)| {
-                matches!(state, TaskState::Done) && matches!(task.kind, TaskKind::GameEvent { .. })
-            })
-            .filter_map(|(task, _)| Some((task.place?, task.interact_tag.as_deref()?)))
-            .filter(|(_, tag)| !self.enables_interact(tag))
-            .collect()
+            .filter(|(_, state)| matches!(state, TaskState::Done))
+            .filter_map(|(task, _)| task.interact_tag.as_deref())
+            .next_back()
+            .filter(|tag| !self.enables_interact(tag))
     }
 
     /// Whether a task of the puzzle of slayer script `script` waits ([`TaskKind::SlayerScript`]).
@@ -3338,7 +3337,6 @@ pub(crate) mod tests {
     fn a_done_object_task_is_owed_while_its_objective_waits_for_its_fight() {
         const ALTAR_TAG: &str = "IO_MB_MSQ2_DefeatNavigator_Altar";
         const ALTAR_EVENT: &str = "MB_MSQ2_DefeatNavigator_Altar_interact";
-        const ALTAR_PLACE: &str = "7821.835 4206.391 112.389";
         const NAVIGATOR: &str = "Undead_Navigator_Named_12MB01d";
         const GUN: &str = "12A_MSQ_15_PirateBlunderbuss";
         let rows = vec![
@@ -3347,11 +3345,12 @@ pub(crate) mod tests {
                 "ConsecutiveTaskContainer",
                 &["Altar", "Gun", "After"],
             ),
-            container("Altar", "PartialTaskContainer", &["Use", "Kill"]),
+            TaskRow {
+                interact_tag: Some(ALTAR_TAG.to_owned()),
+                ..container("Altar", "PartialTaskContainer", &["Use", "Kill"])
+            },
             TaskRow {
                 kill_enemy_type: Some(ALTAR_EVENT.to_owned()),
-                interact_tag: Some(ALTAR_TAG.to_owned()),
-                override_location: Some(ALTAR_PLACE.to_owned()),
                 target_qty: Some(1),
                 ..row("Use", "TaskGameEvent")
             },
@@ -3370,15 +3369,15 @@ pub(crate) mod tests {
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, 0);
-        assert!(
-            run.owed_interacts().is_empty(),
-            "the altar is open: its task waits"
+        assert_eq!(
+            run.owed_interact(),
+            None,
+            "the altar is open: its container waits"
         );
         run.event(Event::GameEvent(ALTAR_EVENT), 0);
-        let altar = location_of(ALTAR_PLACE).expect("place");
         assert_eq!(
-            run.owed_interacts(),
-            vec![(altar, ALTAR_TAG)],
+            run.owed_interact(),
+            Some(ALTAR_TAG),
             "the altar is closed and the gun is not there"
         );
         run.event(
@@ -3388,10 +3387,7 @@ pub(crate) mod tests {
             },
             0,
         );
-        assert!(
-            run.owed_interacts().is_empty(),
-            "with the gun, no fight is owed"
-        );
+        assert_eq!(run.owed_interact(), None, "with the gun, no fight is owed");
     }
 
     #[test]

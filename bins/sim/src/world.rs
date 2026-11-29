@@ -65,6 +65,7 @@ mod ability_instances;
 mod admin;
 mod afflictions;
 mod afk;
+mod anti_cheat;
 mod arena_match;
 mod asset_script;
 mod attack;
@@ -152,6 +153,7 @@ mod raids;
 mod remote_now;
 mod repair;
 mod replica;
+mod report_proof;
 mod rested;
 mod revive;
 mod rolled_loot;
@@ -169,6 +171,7 @@ mod social_bus;
 mod social_states;
 mod soul_trials;
 mod spell_areas;
+mod staff;
 mod stamina;
 mod statics;
 mod status_effects;
@@ -870,6 +873,8 @@ struct Player {
     defer_throttle_clear: bool,
     /// The client still auto-pins a new quest (2709). A mask of all zeros turns it off.
     auto_pin: bool,
+    /// The chat mute and the jail that staff put on its account ([`staff`]).
+    holds: nw_bus::StaffHolds,
     /// The player's PvP flag is on (after its countdown: [`faction`]); combat counts it.
     pvp_flagged: bool,
     /// Its faction holds the fort of the territory it is in: its character experience gains get
@@ -1282,6 +1287,10 @@ pub struct SimWorld {
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
     world_events: Option<dungeon_script::DungeonRun>,
+    /// Which kinds of spawn count as each enemy of a quest plan ([`quest_walk`]).
+    enemy_spawns: quest_walk::EnemySpawns,
+    /// Which loot tables give each item a quest plan asked about ([`quest_walk`]).
+    item_tables: quest_walk::ItemTables,
     /// The root groups of the open world's encounters ([`encounter_roots`]).
     encounter_roots: encounter_roots::EncounterRoots,
     /// The start objects of the open world's encounters ([`encounter_roots`]).
@@ -1416,6 +1425,9 @@ pub struct SimWorld {
     /// What the players did that leaderboard stats count, since the last
     /// [`SimWorld::take_stat_events`].
     stat_events: Vec<StatEvent>,
+    /// The flag scores of the players and the world audit rows not written yet
+    /// ([`SimWorld::take_audit_rows`]).
+    anti_cheat: anti_cheat::AntiCheat,
     /// The trading post calls, deliveries and player trades of this sim's players.
     economy: economy::Economy,
     /// The status effects of the mobs that have any, by entity number.
@@ -1526,6 +1538,8 @@ struct Arrival {
     pvp_flag_left_ms: Option<u64>,
     /// Whether its client auto-pins a new quest: on at a login, carried by a handoff.
     auto_pin: bool,
+    /// Its account's staff holds.
+    holds: nw_bus::StaffHolds,
 }
 
 impl SimWorld {
@@ -1629,6 +1643,7 @@ impl SimWorld {
             mob_shots: Vec::new(),
             scripted_swings: Vec::new(),
             stat_events: Vec::new(),
+            anti_cheat: anti_cheat::AntiCheat::default(),
             economy: economy::Economy::default(),
             mob_effects: HashMap::new(),
             server_ms: 0,
@@ -1645,6 +1660,8 @@ impl SimWorld {
             dungeon_run: None,
             dungeon_gates: None,
             world_events: None,
+            enemy_spawns: quest_walk::EnemySpawns::default(),
+            item_tables: quest_walk::ItemTables::default(),
             encounter_roots: encounter_roots::EncounterRoots::default(),
             encounter_objects: encounter_roots::EncounterObjects::default(),
             entrance_runs: dungeon_entrances::EntranceRuns::default(),
@@ -1799,6 +1816,7 @@ impl SimWorld {
             pvp_flagged: false,
             pvp_flag_left_ms: None,
             auto_pin: true,
+            holds: admit.holds,
         };
         self.check(&arrival)?;
         let login = if let Some(level_info) = &level_info {
@@ -1963,6 +1981,7 @@ impl SimWorld {
             pvp_flagged: offer.pvp_flagged,
             pvp_flag_left_ms: offer.pvp_flag_left_ms,
             auto_pin: offer.auto_pin,
+            holds: offer.holds,
         };
         self.check(&arrival)?;
         let level_change = if let Some(level_info) = &level_info {
@@ -2165,21 +2184,37 @@ impl SimWorld {
             return Err(MoveError::Dead);
         }
         let limits = self.move_limits_of(entity);
-        let (result, last_good) = {
+        let (result, last_good, jump) = {
             let mut body = self
                 .world
                 .get_mut::<Body>(entity)
                 .ok_or(MoveError::NotInWorld)?;
+            let jump = body.motion.jump(next, now_ms);
             (
                 body.motion
                     .try_move(&limits, &*self.ground, &self.settings.bounds, next, now_ms),
                 body.motion.position(),
+                jump,
             )
         };
         let grounded = self
             .ground
             .height_at(next.x, next.y)
             .is_none_or(|height| next.z >= height - GROUNDED_SLACK_M);
+        if let Err(refusal) = result {
+            let suspect =
+                if refusal == MoveRefusal::TooFast && anti_cheat::is_teleport(&limits, jump) {
+                    anti_cheat::Suspect::Teleport
+                } else {
+                    anti_cheat::Suspect::Move(refusal)
+                };
+            self.note_suspect(
+                entity,
+                suspect,
+                || serde_json::json!({ "x": next.x, "y": next.y, "z": next.z }),
+                now_ms,
+            );
+        }
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return result.map_err(MoveError::Refused);
         };
@@ -2526,6 +2561,7 @@ impl SimWorld {
                 }
             }
         }
+        self.note_placement(entity, now_ms);
     }
 
     /// Removes a player.
@@ -2975,6 +3011,7 @@ impl SimWorld {
         self.tick_item_effects(server_time);
         self.tick_stamina(now_ms);
         self.server_ms = server_time;
+        self.hold_jailed(now_ms);
         self.tick_day_phase();
         self.tick_pvp_flags(now_ms);
         self.tick_duels();
@@ -5379,6 +5416,7 @@ impl SimWorld {
                     throttle_cleared: false,
                     defer_throttle_clear: false,
                     auto_pin: arrival.auto_pin,
+                    holds: arrival.holds,
                     pvp_flagged: arrival.pvp_flagged,
                     fort_experience_bonus: false,
                     territory_experience_share: 0.0,
@@ -6869,6 +6907,7 @@ fn handoff_offer(
         pvp_flagged: player.pvp_flagged,
         pvp_flag_left_ms: player.pvp_wait.left_ms(now_ms),
         auto_pin: player.auto_pin,
+        holds: player.holds,
     }
 }
 
@@ -7266,6 +7305,7 @@ mod tests {
             account_in_probation: false,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
+            holds: nw_bus::StaffHolds::default(),
         }
     }
 

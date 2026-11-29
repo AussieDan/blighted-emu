@@ -3,7 +3,7 @@
 // admin) and the audit log.
 
 import { playerEntity, selectionRows } from '/web/entity.js';
-import { sendGmAndSay } from '/web/gm.js';
+import { RANK_NAMES, sendGmAndSay } from '/web/gm.js';
 import { mountPlayerControls } from '/web/gm-player.js';
 
 const ME_URL = '/api/auth/me';
@@ -15,7 +15,6 @@ const VIEW_URL = '/api/live/view';
 const ONLINE_REFRESH_MS = 2000;
 const ADMIN_HEADERS = Object.freeze({ 'X-Blighted-Admin': '1' });
 const HEAD_ADMIN = 'head_admin';
-const RANK_NAMES = Object.freeze({ csr: 'CSR', game_master: 'Game master', head_admin: 'Head admin' });
 
 /** The columns of the audit table: time, who, rank, command, target, result. */
 const AUDIT_COLUMNS = 6;

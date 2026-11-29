@@ -53,6 +53,7 @@ use nw_sim_core::{
 };
 
 use super::abilities::fresh_aim;
+use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
 use super::gear::{Gear, unix_ns};
 use super::hit_reaction::{Grit, PlayerReaction, ReactionCount};
@@ -79,6 +80,16 @@ pub(super) const PLAYER_KILL_EVENT: &str = "PlayerKill";
 /// How high above the sea a player still swims (Inferred: retail swam at 0.0 to 1.55 m above the
 /// tutorial's sea and walked onto the beach at 3.5 m).
 const SWIM_HEIGHT_M: f32 = 1.6;
+/// How far from its death place an open-world player may come back at a public respawn point (a
+/// shrine, a settlement or outpost, a permanent camp, a war camp), across the ground. Observed
+/// (probe `respawnstore` of the tools repository, 2026-11-28): 108 retail requests (1938) of 137
+/// ledgers that named a capital of the open world moved the player 1.2 to 1,420.8 m from its
+/// death place (the farthest: `NH-MSQ-3` 579.012 s, the eighth-nearest shrine; `MSQ20-lv65`
+/// 856.202 s, 1,218.0 m), so retail offers more than the nearest point. The one longer move,
+/// 6,802.8 m (`soultrialhealervg` 411.772 s), left a soul trial for the open world. Inferred: a
+/// margin over the farthest; a point farther away is a client that names a point it was not
+/// offered, and it comes back at the known point nearest its death.
+const RESPAWN_REACH_M: f32 = 2_000.0;
 
 /// The armor slots whose items rate a player's armor (`ArmorItemDefinitions`).
 const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
@@ -1280,7 +1291,7 @@ impl SimWorld {
             .motion
             .position();
         if reach_m.is_some_and(|reach_m| at.horizontal_distance(from) > reach_m) {
-            return Err(AttackRefusal::OutOfReach);
+            return Err(self.out_of_reach(entity, now_ms));
         }
         if self
             .world
@@ -1501,8 +1512,8 @@ impl SimWorld {
                 .attack(damage_id)
                 .ok_or(AttackRefusal::NotWeaponAttack)?
                 .clone();
-            if paced && self.too_fast(&vitals, now_ms) {
-                return Err(AttackRefusal::TooFast);
+            if paced {
+                self.check_pace(entity, &vitals, now_ms)?;
             }
             let pvp = PvpStrike {
                 entity,
@@ -1528,16 +1539,16 @@ impl SimWorld {
             .combat
             .data
             .attack(damage_id)
-            .ok_or(AttackRefusal::NotWeaponAttack)?;
+            .ok_or(AttackRefusal::NotWeaponAttack)?
+            .clone();
         if reach_m.is_some_and(|reach_m| view.position.horizontal_distance(position) > reach_m) {
-            return Err(AttackRefusal::OutOfReach);
+            return Err(self.out_of_reach(entity, now_ms));
         }
-        if paced && self.too_fast(&vitals, now_ms) {
-            return Err(AttackRefusal::TooFast);
+        if paced {
+            self.check_pace(entity, &vitals, now_ms)?;
         }
         // The weapon in the hand, else the config's; its gear score sets the armor share.
         let held = self.held_weapon(entity);
-        let row = row.clone();
         let outcome = self.strike(
             Strike {
                 entity,
@@ -1562,12 +1573,39 @@ impl SimWorld {
         Ok(outcome)
     }
 
-    /// Whether an attack at `now_ms` comes sooner than the attack interval after the last one
-    /// of `vitals`.
-    fn too_fast(&self, vitals: &Vitals, now_ms: u64) -> bool {
-        vitals
+    /// The refusal of an attack of player `entity` at `now_ms` on a target out of reach, counted
+    /// for its flag score.
+    fn out_of_reach(&mut self, entity: Entity, now_ms: u64) -> AttackRefusal {
+        self.note_suspect(
+            entity,
+            Suspect::AttackOutOfReach,
+            || serde_json::Value::Null,
+            now_ms,
+        );
+        AttackRefusal::OutOfReach
+    }
+
+    /// Refuses an attack of player `entity` at `now_ms` that comes sooner than the attack
+    /// interval after the last one of `vitals`, and counts the refusal for its flag score.
+    fn check_pace(
+        &mut self,
+        entity: Entity,
+        vitals: &Vitals,
+        now_ms: u64,
+    ) -> Result<(), AttackRefusal> {
+        let too_fast = vitals
             .last_attack_ms
-            .is_some_and(|last| now_ms.saturating_sub(last) < self.combat.min_attack_interval_ms)
+            .is_some_and(|last| now_ms.saturating_sub(last) < self.combat.min_attack_interval_ms);
+        if !too_fast {
+            return Ok(());
+        }
+        self.note_suspect(
+            entity,
+            Suspect::AttackTooFast,
+            || serde_json::Value::Null,
+            now_ms,
+        );
+        Err(AttackRefusal::TooFast)
     }
 
     /// Lands one hit of `strike` at `now_ms`: rolls the damage of its weapon (else the config's)
@@ -1696,6 +1734,13 @@ impl SimWorld {
         let through = block.map_or(1.0, |guard| f64::from(1.0 - guard.mitigation));
         // A hit of a few thousand points.
         hit.amount = (f64::from(hit.amount) * effects_scale * through).round() as u32;
+        hit.amount = self.checked_hit(
+            entity,
+            target,
+            (&attack, self.combat.min_attack_interval_ms),
+            hit.amount,
+            now_ms,
+        );
         let threat = row.threat.saturating_add(u64::from(hit.amount));
         let outcome = match &view.owner {
             None => self
@@ -1877,6 +1922,12 @@ impl SimWorld {
         if last_shot_frame
             .is_some_and(|last| u64::from(request.frame.wrapping_sub(last)) < shot_records(attack))
         {
+            self.note_suspect(
+                entity,
+                Suspect::AttackTooFast,
+                || serde_json::Value::Null,
+                now_ms,
+            );
             return refused(AttackRefusal::TooFast);
         }
         let fired = self
@@ -1930,7 +1981,7 @@ impl SimWorld {
                     return Err(AttackRefusal::Returning);
                 }
                 if view.position.horizontal_distance(position) > range_m {
-                    return Err(AttackRefusal::OutOfReach);
+                    return Err(self.out_of_reach(entity, now_ms));
                 }
                 self.strike(
                     Strike {
@@ -2071,7 +2122,9 @@ impl SimWorld {
     /// (respawn note, 2026-09-18: retail moved its three open-world deaths 305 to 541 m): in the
     /// tutorial at the start of its newest fight ([`Tutorial::respawn_at`]); in the open world
     /// at the respawn point `point` its client chose, else at the known point nearest its death
-    /// ([`nw_content::respawn_points`]). No mob keeps it as a target, a respawn point is walked
+    /// ([`nw_content::respawn_points`]). In the open world a public point farther than
+    /// [`RESPAWN_REACH_M`] from the death place is not taken: the player comes back at the point
+    /// nearest its death, and the try counts for its flag score. No mob keeps it as a target, a respawn point is walked
     /// floor, and the body falls from its new place to the floor it finds (in the tutorial after
     /// the move into the water: into the sea). Gives where it came back.
     ///
@@ -2132,11 +2185,27 @@ impl SimWorld {
         } else {
             // A point no capture shows is a capital of the level: an inn or a respawn camp the
             // player bound (travel study: retail's 1938 named the bound ids).
-            let at = point
-                .and_then(|point| {
-                    respawn_point(point)
-                        .or_else(|| self.content.travel.spawn_point(point))
-                        .or_else(|| self.own_spawn_point(entity, point, died_at))
+            let public = point.and_then(|point| {
+                respawn_point(point).or_else(|| self.content.travel.spawn_point(point))
+            });
+            let out_of_reach = !self.instance_sim
+                && public.is_some_and(|[x, y, _]| {
+                    died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M
+                });
+            if out_of_reach {
+                self.note_suspect(
+                    entity,
+                    Suspect::FarRespawn,
+                    || serde_json::json!({ "point": point, "at": public }),
+                    now_ms,
+                );
+            }
+            let at = public
+                .filter(|_| !out_of_reach)
+                .or_else(|| {
+                    point
+                        .filter(|_| public.is_none())
+                        .and_then(|point| self.own_spawn_point(entity, point, died_at))
                 })
                 .unwrap_or_else(|| nearest_respawn_point([died_at.x, died_at.y, died_at.z]));
             let at = Position {
@@ -3912,7 +3981,7 @@ impl SimWorld {
                 weapon.block_stability
             });
         if let Some(strike) = &intent.strike {
-            let Some(row) = data.table_attack(&strike.table, &strike.row) else {
+            let Some(row) = data.mob_attack(&strike.table, &strike.row) else {
                 tracing::warn!(mob = intent.mob, ?strike, "mob damage row missing");
                 return plain;
             };
@@ -5999,6 +6068,56 @@ mod tests {
             boosted,
             "the cooldown ran out"
         );
+    }
+
+    #[test]
+    fn a_hit_above_its_ceiling_is_clamped_and_flagged() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        use nw_content::passive_abilities::PassiveAbilities;
+        const PASSIVE: &str = "Passive_Test_StackedPastEveryRetailOne";
+        /// A passive `BaseDamage` far past every retail modifier sum.
+        const BASE_DAMAGE: f64 = 50.0;
+        let rows: [nw_content::generated::AbilityData; 1] =
+            [serde_json::from_value(serde_json::json!({
+                "ability_id": PASSIVE,
+                "on_hit": true,
+                "base_damage": BASE_DAMAGE,
+                "damage_table_row": LIGHT,
+            }))
+            .expect("row")];
+        let mut world = fight();
+        let mut content = (*world.content).clone();
+        content.attribute_bonuses = AttributeBonuses::build([(0, 0, PASSIVE.to_owned())], []);
+        content.passive_abilities = PassiveAbilities::build(&rows, []);
+        world.content = Arc::new(content);
+        let before = mob_health(&mut world).current();
+        world
+            .attack(&connection(1), mob(), LIGHT, NOW)
+            .expect("hit");
+        let dealt = before - mob_health(&mut world).current();
+        let unclamped = f64::from(SWORD_HIT) * (1.0 + BASE_DAMAGE);
+        assert!(
+            f64::from(dealt) < unclamped / 2.0,
+            "clamped: {dealt} of about {unclamped}"
+        );
+        let rows = world.take_audit_rows(NOW);
+        assert!(
+            rows.iter()
+                .any(|row| (row.command.as_str(), row.target.as_str())
+                    == ("damage", "above_ceiling")),
+            "flagged: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_hit_is_under_its_ceiling_and_not_flagged() {
+        let mut world = fight();
+        let before = mob_health(&mut world).current();
+        world
+            .attack(&connection(1), mob(), LIGHT, NOW)
+            .expect("hit");
+        assert_eq!(before - mob_health(&mut world).current(), SWORD_HIT);
+        assert!(world.take_audit_rows(NOW).is_empty());
     }
 
     #[test]
@@ -9123,15 +9242,55 @@ mod tests {
         assert!(world.world.get::<Player>(entity).expect("player").moved);
     }
 
+    /// A retail respawn point (FFA_LightningStrikeDeath).
+    const CHOSEN_POINT: u64 = 14_639_843_741_699_618_923;
+
     #[test]
     fn a_respawn_goes_to_the_point_the_client_chose() {
-        /// A retail respawn point (FFA_LightningStrikeDeath).
-        const POINT: u64 = 14_639_843_741_699_618_923;
+        /// Where the player died: within the reach of the point.
+        const OFF_POINT_M: f32 = RESPAWN_REACH_M - 100.0;
         let mut world = dead_fight();
+        let [x, y, z] = respawn_point(CHOSEN_POINT).expect("point");
+        let entity = world.player_by_number(1).expect("player");
+        let died_at = Position {
+            x: x + OFF_POINT_M,
+            y,
+            z,
+        };
+        world.place_player(entity, died_at, None, Placement::Stand, NOW);
         let at = world
-            .request_respawn(&connection(1), Some(POINT), NOW + MIN_RESPAWN_MS)
+            .request_respawn(&connection(1), Some(CHOSEN_POINT), NOW + MIN_RESPAWN_MS)
             .expect("respawn");
-        assert_eq!(Some([at.x, at.y, at.z]), respawn_point(POINT));
+        assert_eq!([at.x, at.y, at.z], [x, y, z]);
+    }
+
+    #[test]
+    fn a_respawn_point_far_from_the_death_place_is_not_taken() {
+        let mut world = dead_fight();
+        let entity = world.player_by_number(1).expect("player");
+        let died_at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let [x, y, _] = respawn_point(CHOSEN_POINT).expect("point");
+        assert!(
+            died_at.horizontal_distance(Position { x, y, z: died_at.z }) > RESPAWN_REACH_M,
+            "the test's death place is far from the point"
+        );
+        let at = world
+            .request_respawn(&connection(1), Some(CHOSEN_POINT), NOW + MIN_RESPAWN_MS)
+            .expect("respawn");
+        assert_eq!(
+            [at.x, at.y, at.z],
+            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
+            "the point nearest the death instead"
+        );
+        assert!(
+            world.take_audit_rows(NOW + MIN_RESPAWN_MS).is_empty(),
+            "one try is no flag"
+        );
     }
 
     #[test]

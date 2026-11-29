@@ -84,9 +84,42 @@ bushes, the sea, and the players and mobs near the camera.
   - Only players who are online can be moved.
 - Ban an account: by login name, Discord user id or Discord username. A banned account cannot log
   in.
-- Admin ranks (head admin only): who may use the site. A CSR may only kick. A game master may do
-  every other command and bans. A head admin may also set ranks.
-- Audit log: every GM command and every admin login.
+- Admin ranks (head admin only): who may use the site. A CSR (the moderator role) may kick, and
+  on the Staff page see the reports, warn and mute. A game master may do every other GM command,
+  bans and jails. A head admin (the admin role) may also set ranks and roll back coins and items.
+- Audit log: every GM command, every staff action and every admin login.
+
+### Staff
+
+The player reports, the world audit log and the staff actions. It needs `[staff]` in the
+configuration (the world database of the `[live]` world) and the global database of `[access]`.
+
+- Reports: the reports players made, newest first. Show the open ones, the closed ones or all,
+  by reason value or by the reported character. Pick one to see its proof (what the servers
+  saved at the report) and to put the reported character into the act form. Close it with what
+  staff did.
+- Act on a player: a character id (from a report, a world audit row, or typed) and a reason.
+  Every action writes an audit row with who did it, the target and the reason.
+  - Warn: the player reads the warning as a system chat line. It must be in the game.
+  - Kick: the sims save and close every player of the account.
+  - Mute: for some minutes the account's chat lines go to nobody; the player reads how long the
+    mute runs. 0 minutes lifts it.
+  - Jail: for some minutes the account's players are held at the jail, a point of the open sea
+    far from every coast (our choice). A player that leaves it (fast travel, respawn, swim) goes
+    back at once. A player in a dungeon goes to the jail when it is back in the open world.
+    0 minutes lifts it; the player then leaves by fast travel or the inn.
+  - Ban: for some hours, or for good with no hours. The account's players leave the game and
+    the account cannot log in until the ban ends. The GM page's Unban ends both kinds.
+  - A mute, a jail and a ban stay over a log out: the servers read them at each join.
+- World audit log (game master): the GM commands the sims ran and the players they flagged. Pick
+  a row to see its values.
+- Coins and items (game master to see, admin to roll back): the coin and item changes of the
+  character. Tick rows and roll them back: what the character got is taken (through its sim
+  when it is in the game, from its saved coins and bag when not), and what it lost is given back
+  at its next delivery round. A take of more than the character holds is refused and changes
+  nothing. A row is rolled back once only. A give-back has the item's base values (the rows do
+  not keep perks or gear score).
+- Roles: the lowest role of each action. A higher role does all a lower one does.
 
 ### Studio
 

@@ -42,7 +42,9 @@ use nw_db::{
     save_character_items, save_character_position, save_character_progression,
     save_character_quests, save_published_look, submit_stats,
 };
-use nw_db::{SavedGatherNode, level_gather_nodes, save_gather_node, world_clock_start};
+use nw_db::{
+    SavedGatherNode, insert_world_audit, level_gather_nodes, save_gather_node, world_clock_start,
+};
 use nw_messages::ArenaClientMsg;
 use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
@@ -395,6 +397,8 @@ struct Inbox {
     social: nw_bus::Subscription<SocialDeliveries>,
     /// The social service's coin moves (company treasury).
     coins: nw_bus::Subscription<CoinTransfer>,
+    /// The social service's questions for the proof of a player report.
+    report_proofs: nw_bus::Subscription<nw_bus::ReportProofQuery>,
     /// The director's instance commands (open, close, add a member).
     instance: nw_bus::Subscription<InstanceCommand>,
     /// The director's news of this sim's queued players.
@@ -420,6 +424,9 @@ impl Inbox {
             admin: bus.subscribe(subject::sim_admin(world_id, sim)).await?,
             social: bus.subscribe(subject::sim_social(world_id, sim)).await?,
             coins: bus.subscribe(subject::sim_coins(world_id, sim)).await?,
+            report_proofs: bus
+                .subscribe(subject::sim_report_proof(world_id, sim))
+                .await?,
             instance: bus.subscribe(subject::sim_instance(world_id, sim)).await?,
             queue: bus.subscribe(subject::sim_queue(world_id, sim)).await?,
             war_instances: bus.subscribe(subject::sims_war(world_id)).await?,
@@ -465,6 +472,8 @@ struct Loop {
     global_db: PgPool,
     world: SimWorld,
     gateways: GatewayTracker,
+    /// When the last heartbeat step ran: a longer gap than the interval is time the sim was held.
+    last_heartbeat: Instant,
     forwards: ForwardTable,
     queue: SaveQueue<SavedPosition>,
     item_queue: SaveQueue<ItemSave>,
@@ -542,6 +551,7 @@ pub async fn serve(
             Arc::clone(&settings.content),
         ),
         gateways: GatewayTracker::new(settings.heartbeat_interval, settings.heartbeat_misses),
+        last_heartbeat: Instant::now(),
         forwards: ForwardTable::new(settings.forward_ttl_ms),
         outputs: Publisher::start(bus.clone(), OUTPUT_QUEUE),
         sims: Publisher::start(bus.clone(), SIM_QUEUE),
@@ -653,6 +663,10 @@ pub async fn serve(
             Some(transfer) = inbox.coins.next() => match transfer {
                 Ok(transfer) => state.move_coins(transfer),
                 Err(error) => tracing::warn!(%error, "bad coin move"),
+            },
+            Some(query) = inbox.report_proofs.next() => match query {
+                Ok(query) => state.answer_report_proof(query),
+                Err(error) => tracing::warn!(%error, "bad report proof query"),
             },
             Some(answer) = answers.recv() => state.handoff_done(answer),
             Some(saved) = state.saves.join_next() => state.saved(saved),
@@ -1835,6 +1849,7 @@ impl Loop {
             self.save(death);
         }
         self.add_stats();
+        self.write_audit(now_ms);
         self.run_economy_jobs();
         self.run_skin_jobs();
         self.run_territory_jobs(now_ms);
@@ -1899,6 +1914,22 @@ impl Loop {
                     metrics::counter!(METRIC_FAILED_STATS).increment(1);
                     tracing::error!(%error, values = updates.len(), "leaderboard stats lost");
                 }
+            }
+        });
+    }
+
+    /// Writes the world audit rows since the last call (GM commands, flags) in a task. A refused
+    /// batch is lost and logged.
+    fn write_audit(&mut self, now_ms: u64) {
+        let rows = self.world.take_audit_rows(now_ms);
+        if rows.is_empty() {
+            return;
+        }
+        let world = self.db.clone();
+        let sim = self.settings.sim_id.to_string();
+        tokio::spawn(async move {
+            if let Err(error) = insert_world_audit(&world, &sim, &rows).await {
+                tracing::error!(%error, rows = rows.len(), "world audit rows lost");
             }
         });
     }
@@ -2018,7 +2049,15 @@ impl Loop {
         if !self.beats.send(subject, beat) {
             tracing::warn!("heartbeat dropped; NATS is behind");
         }
-        for gateway in self.gateways.silent(Instant::now()) {
+        let now = Instant::now();
+        let held = now
+            .saturating_duration_since(self.last_heartbeat)
+            .saturating_sub(self.settings.heartbeat_interval);
+        self.last_heartbeat = now;
+        if !held.is_zero() {
+            self.gateways.sim_was_held(held);
+        }
+        for gateway in self.gateways.silent(now) {
             tracing::warn!(%gateway, "gateway silent; its players leave");
             self.drop_gateway(&gateway);
         }
@@ -2132,6 +2171,12 @@ impl Loop {
         let reply = self.world.move_coins(&transfer.message, self.now_ms());
         tracing::info!(id = %transfer.message.id, character = %transfer.message.character, change = transfer.message.change, ?reply, "treasury coins");
         self.reply(transfer, reply);
+    }
+
+    /// Answers the social service with this sim's proof of a player report.
+    fn answer_report_proof(&self, query: Incoming<nw_bus::ReportProofQuery>) {
+        let answer = self.world.report_proof(query.message.character);
+        self.reply(query, answer);
     }
 
     /// Saves `departures`, and starts the waiting saves again.
@@ -3519,6 +3564,7 @@ mod tests {
             account_in_probation: false,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
+            holds: nw_bus::StaffHolds::default(),
         }
     }
 
@@ -4293,6 +4339,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_report_proof_query_gets_the_place_of_a_player_here() {
+        const PLAYER_X: f32 = 1000.0;
+        with_databases(async |db| {
+            let ada = character(db).await;
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let gateway = TestGateway::start(&bus, world_id, true).await;
+            let sim = Running::start(&bus, settings(world_id, "sim"), db).await;
+            let tables = publish_tables(&bus, world_id, slots(&bus, world_id, &[sim.id()]).await);
+            let player = admit_at(gateway.connection(CONNECTION), ada, PLAYER_X);
+            admit(&bus, world_id, sim.id(), &player).await;
+            let ask = async |character| {
+                bus.request::<_, nw_bus::ReportProofAnswer>(
+                    subject::sim_report_proof(world_id, sim.id()),
+                    &nw_bus::ReportProofQuery { character },
+                    WAIT,
+                )
+                .await
+            };
+            let here = ask(ada.1).await.expect("an answer");
+            let place = here.place.expect("the player is here");
+            assert!((place.position[0] - PLAYER_X).abs() < f32::EPSILON);
+            assert!(here.refusals.is_empty(), "no refused action yet");
+            let stranger = ask(Uuid::new_v4()).await.expect("an answer");
+            assert_eq!(stranger, nw_bus::ReportProofAnswer::default());
+            tables.abort();
+            sim.stop().await;
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_mob_of_the_other_sim_kills_a_player_through_the_bus() {
         with_databases(async |db| {
             let mut combat = lethal_combat();
@@ -4636,6 +4714,7 @@ mod tests {
                 pvp_flagged: false,
                 pvp_flag_left_ms: None,
                 auto_pin: true,
+                holds: nw_bus::StaffHolds::default(),
             };
             let subject = subject::sim_handoff(world_id, &id);
             let mut reply: Result<HandoffReply, BusError> = Err(BusError::NoReplySubject);

@@ -244,10 +244,6 @@ const WATER_GATHERABLE: &str = "Water";
 /// client's interaction reach is Unknown here; generous, so a large node such as a tree, whose
 /// level point is its trunk, and a position a moment old still pass).
 const GATHER_REACH_M: f32 = 15.0;
-/// How far from the place of its quest task a start object may stand to be that task's object.
-/// Inferred: the altar of `12A_MSQ_15_DefeatNavigator` stands 6.8 m from its task's
-/// `OverrideLocation` (encounter spawn 7820.244 4212.967, task 7821.835 4206.391).
-const OWED_OBJECT_PLACE_M: f32 = 10.0;
 /// How near a player must be to a closed start object whose fight it still owes for the object's
 /// event to start. Inferred: the `InteractionRadius` of the altar's variant
 /// (`MB_MSQ2_DefeatNavigator_Altar`, 3.25 m); the player stands where it would use the object.
@@ -1177,11 +1173,11 @@ impl SimWorld {
 
     /// A start object that a living player stands at goes as if that player had gathered it,
     /// when the player's quest closed the object to it and still waits for the fight the object
-    /// starts ([`ObjectiveRun::owed_interacts`]): the object's stage ends and its event runs
+    /// starts ([`ObjectiveRun::owed_interact`]): the object's stage ends and its event runs
     /// again. The player's own task of the object is done, so no game event and no loot go to it.
-    /// Only the object that starts an event goes ([`super::dungeon_script::DungeonRun::starts_its_event`]),
-    /// and only for a task whose tag is a gatherable's: an object a later stage spawns (the
-    /// altar's rubble) and a breach's objects are the player's own to use.
+    /// Only the object that starts an event goes, and only while the event waits for it
+    /// ([`super::dungeon_script::DungeonRun::starts_its_event`]): an object a later stage spawns
+    /// (the altar's rubble) and a breach's objects are the player's own to use.
     fn use_owed_objects(&mut self, now_ms: u64) {
         for (number, object) in self.owed_objects() {
             let in_use = self
@@ -1204,7 +1200,8 @@ impl SimWorld {
     }
 
     /// The standing start objects whose fight a living player at them still owes: each player
-    /// and object, an object once.
+    /// and object, an object once. An object is the one of a quest's owed tag when that tag
+    /// opens it to a player ([`Self::start_object_gate`]).
     fn owed_objects(&mut self) -> Vec<(u64, u64)> {
         let mut query = self.world.query::<(&Player, &Body, &super::Vitals)>();
         let players: Vec<(u64, Position)> = query
@@ -1212,27 +1209,49 @@ impl SimWorld {
             .filter(|(_, _, vitals)| !vitals.fallen())
             .map(|(player, body, _)| (player.number, body.motion.position()))
             .collect();
-        let mut owed: Vec<(u64, u64)> = players
-            .into_iter()
-            .flat_map(|(number, at)| {
-                self.quests_of_player(number)
-                    .iter()
-                    .flat_map(|quest| quest.run.owed_interacts())
-                    .filter(|(_, tag)| !self.content.interact_tags.gatherables_with(tag).is_empty())
-                    .flat_map(|(place, _)| {
-                        self.encounter_objects
-                            .fresh_within(place, OWED_OBJECT_PLACE_M)
+        let mut owed: Vec<(u64, u64)> = Vec::new();
+        for (number, at) in players {
+            let tags: Vec<&str> = self
+                .quests_of_player(number)
+                .iter()
+                .filter_map(|quest| quest.run.owed_interact())
+                .collect();
+            if tags.is_empty() {
+                continue;
+            }
+            owed.extend(
+                self.encounter_objects
+                    .fresh_within(at, OWED_OBJECT_REACH_M)
+                    .filter(|(object, stands)| {
+                        self.start_object_gate(*object, *stands)
+                            .iter()
+                            .any(|open| tags.iter().any(|tag| tag.eq_ignore_ascii_case(open)))
                     })
-                    .filter(move |(_, stands)| {
-                        stands.horizontal_distance(at) <= OWED_OBJECT_REACH_M
-                    })
-                    .map(move |(object, _)| (number, object))
-            })
-            .collect();
+                    .map(|(object, _)| (number, object)),
+            );
+        }
         // One use of an object, also for two players or two quests at it.
         owed.sort_unstable_by_key(|(_, object)| *object);
         owed.dedup_by_key(|(_, object)| *object);
         owed
+    }
+
+    /// The interact tags of which an active task must hold one for a player to use start object
+    /// `object`, which stands at `stands` ([`nw_content::interact_tags::InteractTags::quest_gate`]
+    /// of the object and of the gatherable of its slice); empty for an object that waits for no
+    /// quest.
+    pub(super) fn start_object_gate(&self, object: u64, stands: Position) -> &[String] {
+        let Some((facet, slice)) = self
+            .encounter_objects
+            .facet_of(object)
+            .zip(self.encounter_objects.slice_of(object))
+        else {
+            return &[];
+        };
+        let gatherable = self
+            .start_object_gatherable(slice, stands)
+            .map(|gatherable| lowercase_crc32(&gatherable.id));
+        self.content.interact_tags.quest_gate(facet, gatherable)
     }
 
     /// The corpses whose time came at `now_ms` go (`nw_content::corpse_times`): a
@@ -3758,8 +3777,8 @@ pub(crate) mod tests {
         use nw_content::interact_tags::{InteractTags, VariantTag};
 
         use crate::world::encounter_roots::EncounterObjects;
-        const ALTAR: &str =
-            "slices/monarchsbluffs/ioquest/io_12a_defeatnavigator_12mb01_altar.dynamicslice";
+        /// A start object slice named after its gatherable, as the open world's are.
+        const ALTAR: &str = "slices/monarchsbluffs/ioquest/io_worldevent_mb_msq2_defeatnavigator_altar.dynamicslice";
         const ALTAR_EVENT: &str = "MB_MSQ2_DefeatNavigator_Altar_interact";
         const ALTAR_TAG: &str = "IO_MB_MSQ2_DefeatNavigator_Altar";
         const ALTAR_GATHERABLE: &str = "MB_MSQ2_DefeatNavigator_Altar";
@@ -3788,13 +3807,17 @@ pub(crate) mod tests {
             }],
             TaskBook::new(vec![
                 TaskRow {
-                    sub_tasks: vec!["Use".to_owned(), "Gun".to_owned()],
+                    sub_tasks: vec!["Altar".to_owned(), "Gun".to_owned()],
                     ..task("Root", "ConsecutiveTaskContainer")
+                },
+                // Build 25810808: the tag is on the container the altar's game event ends.
+                TaskRow {
+                    sub_tasks: vec!["Use".to_owned()],
+                    interact_tag: Some(ALTAR_TAG.to_owned()),
+                    ..task("Altar", "PartialTaskContainer")
                 },
                 TaskRow {
                     kill_enemy_type: Some(ALTAR_EVENT.to_owned()),
-                    interact_tag: Some(ALTAR_TAG.to_owned()),
-                    override_location: Some(format!("{} {} {}", at.x, at.y, at.z)),
                     ..task("Use", "TaskGameEvent")
                 },
                 TaskRow {
@@ -3812,6 +3835,7 @@ pub(crate) mod tests {
                 only_on_quest: true,
             },
         )]);
+        content.gatherables = Gatherables::build([gatherable(ALTAR_GATHERABLE, true)]);
         world.content = Arc::new(content);
         let table = nw_content::town_props::TownProps::parse(&format!(
             r#"{{"props": [{{"asset": "11223344556677889900aabbccddeeff", "slice": "{ALTAR}",

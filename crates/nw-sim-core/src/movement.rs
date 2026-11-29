@@ -312,7 +312,8 @@ impl MoveLimits {
         })
     }
 
-    fn max_budget_m(&self) -> f32 {
+    /// The longest move the distance budget allows: `max_speed_mps * burst_seconds`.
+    pub fn max_budget_m(&self) -> f32 {
         self.max_speed_mps * self.burst_seconds
     }
 
@@ -405,6 +406,16 @@ pub struct MotionState {
     pub budget_m: f32,
 }
 
+/// What a move to a place costs from the last good position: the distance it spends of the
+/// budget and the server time since the last good move.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Jump {
+    /// The horizontal distance plus the climb, metres.
+    pub cost_m: f32,
+    /// Server milliseconds since the last good move.
+    pub elapsed_ms: u64,
+}
+
 /// The checked movement of one entity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
@@ -467,6 +478,21 @@ impl Motion {
         }
     }
 
+    /// What a move to `next` received at `received_ms` costs from the last good position. A time
+    /// before the last good move gives 0 ms.
+    pub fn jump(&self, next: Position, received_ms: u64) -> Jump {
+        Jump {
+            cost_m: self.cost_m(next),
+            elapsed_ms: received_ms.saturating_sub(self.time_ms),
+        }
+    }
+
+    /// The budget a move to `next` spends: its horizontal distance plus its climb.
+    fn cost_m(&self, next: Position) -> f32 {
+        let climb = (next.z - self.position.z).max(0.0);
+        self.position.horizontal_distance(next) + climb
+    }
+
     /// Checks a move to `next` that the server received at `received_ms` (its own monotonic clock,
     /// never the client's). An accepted move becomes the last good position; a refused move
     /// changes nothing.
@@ -493,8 +519,7 @@ impl Motion {
         };
         let earned = limits.max_speed_mps * elapsed_ms as f32 / MILLIS_PER_SECOND;
         let budget = (self.budget_m + earned).min(limits.max_budget_m());
-        let climb = (next.z - self.position.z).max(0.0);
-        let cost = self.position.horizontal_distance(next) + climb;
+        let cost = self.cost_m(next);
         if cost > budget {
             return Err(MoveRefusal::TooFast);
         }
@@ -841,6 +866,21 @@ mod tests {
             roof.try_move(&limits(), &Flat, &bounds(), jump_down, time),
             Ok(GroundCheck::Checked)
         );
+    }
+
+    #[test]
+    fn a_jump_is_the_cost_and_the_time_since_the_last_good_move() {
+        let motion = Motion::new(at(10.0, GROUND_HEIGHT), START_MS, &limits());
+        let jump = motion.jump(at(13.0, GROUND_HEIGHT + 4.0), START_MS + STEP_MS);
+        assert!(
+            (jump.cost_m - 7.0).abs() < TOLERANCE,
+            "3 m across and a 4 m climb"
+        );
+        assert_eq!(jump.elapsed_ms, STEP_MS);
+        let fall = motion.jump(at(10.0, GROUND_HEIGHT - 9.0), START_MS - 1);
+        assert!(fall.cost_m.abs() < TOLERANCE, "a fall is free");
+        assert_eq!(fall.elapsed_ms, 0, "a time before the last good move");
+        assert!((limits().max_budget_m() - RUN_SPEED * (1.0 + MARGIN) * BURST).abs() < TOLERANCE);
     }
 
     #[test]

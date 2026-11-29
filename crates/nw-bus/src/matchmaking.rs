@@ -38,6 +38,10 @@ pub struct QueueJoin {
     /// catacombs solo join of `CATACOMBS2` (4.546 s), matched alone with no pop. Inferred: the
     /// meaning (a fill request); a mode with a fill wait reads it.
     pub fill: bool,
+    /// The game mode (`GameModeID`) of the instance the match opens, when it is not the queue's
+    /// own `game_mode`: a random expedition queue (queue name `Dungeon`) opens the expedition
+    /// its sim picked, whose map is `level`.
+    pub instance_game_mode: Option<String>,
 }
 
 /// A sim to the director: one queue call of a player.
@@ -139,6 +143,7 @@ mod tests {
             game_mode: "Arena3v3".to_owned(),
             level: "nw_arena01".to_owned(),
             fill: true,
+            instance_game_mode: Some("DungeonAmrine".to_owned()),
         });
         let bytes = encode(&join).expect("encode");
         assert_eq!(decode::<QueueCall>(&bytes).expect("decode"), join);

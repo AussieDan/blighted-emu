@@ -26,6 +26,10 @@ const SECONDS_PER_MS: f64 = 0.001;
 const MS_PER_SECOND: f64 = 1000.0;
 /// The unique index of company names.
 const COMPANY_NAME_INDEX: &str = "company_name_idx";
+/// The world audit rows of the reported player that a report's proof keeps, newest first
+/// (Inferred: some flag rows and the GM commands around them; a flag row comes at most every
+/// five minutes, so these cover hours of play).
+pub const REPORT_AUDIT_ROWS: i64 = 20;
 const LANGUAGE_FIELD: &str = "language";
 pub(crate) const LEVEL_FIELD: &str = "level";
 const FACTION_FIELD: &str = "faction";
@@ -253,6 +257,10 @@ pub struct PlayerReport {
     pub detail: String,
     /// The client's locale.
     pub locale: String,
+    /// What the service and the sims knew at the report (world migration 0051): a JSON object
+    /// with a `target` object, into which the insert puts the reported player's last world
+    /// audit rows (`audit`).
+    pub proof: serde_json::Value,
 }
 
 /// The whole social state of a world.
@@ -712,15 +720,20 @@ pub async fn remove_social_link(
     Ok(())
 }
 
-/// Stores a player report.
+/// Stores a player report. Its proof gets the reported player's last [`REPORT_AUDIT_ROWS`]
+/// world audit rows, newest first, as `target.audit` (an empty list when it has none).
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Database`] when PostgreSQL fails.
+/// Returns [`DbError::Database`] when PostgreSQL fails, or refuses a proof that is not a JSON
+/// object.
 pub async fn insert_player_report(world: &PgPool, report: &PlayerReport) -> Result<(), DbError> {
     sqlx::query(
         "INSERT INTO player_report (reporter_id, reported_id, reported_name, reason, category, \
-         comment, detail, locale) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         comment, detail, locale, proof) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+         jsonb_set($9, '{target,audit}', COALESCE((SELECT jsonb_agg(to_jsonb(audit_row) ORDER BY \
+         audit_row.id DESC) FROM (SELECT id, at, kind, sim, command, target, detail, result \
+         FROM world_audit WHERE character_id = $2 ORDER BY id DESC LIMIT $10) audit_row), '[]')))",
     )
     .bind(report.reporter)
     .bind(report.reported)
@@ -730,6 +743,8 @@ pub async fn insert_player_report(world: &PgPool, report: &PlayerReport) -> Resu
     .bind(&report.comment)
     .bind(&report.detail)
     .bind(&report.locale)
+    .bind(&report.proof)
+    .bind(REPORT_AUDIT_ROWS)
     .execute(world)
     .await?;
     Ok(())
@@ -1267,6 +1282,107 @@ mod infra_tests {
             assert!(records.companies.is_empty() && records.members.is_empty());
         })
         .await;
+    }
+
+    fn report(reporter: Uuid, reported: Uuid, proof: serde_json::Value) -> PlayerReport {
+        PlayerReport {
+            reporter,
+            reported,
+            reported_name: "Bob".to_owned(),
+            reason: 4,
+            category: 2,
+            comment: String::new(),
+            detail: String::new(),
+            locale: "en-US".to_owned(),
+            proof,
+        }
+    }
+
+    fn audit_row(character: Uuid, command: &str) -> crate::WorldAuditEntry {
+        crate::WorldAuditEntry {
+            kind: crate::WorldAuditKind::Suspect,
+            at_unix_ms: 1_800_000_000_000,
+            account: Uuid::new_v4(),
+            character,
+            command: command.to_owned(),
+            target: "too_fast".to_owned(),
+            detail: serde_json::json!({ "score": 30.0 }),
+            result: "flagged".to_owned(),
+        }
+    }
+
+    /// The stored proofs, in report order.
+    async fn proofs(pool: &PgPool) -> Vec<serde_json::Value> {
+        sqlx::query_scalar("SELECT proof FROM player_report ORDER BY report_id")
+            .fetch_all(pool)
+            .await
+            .expect("proofs")
+    }
+
+    #[tokio::test]
+    async fn a_report_keeps_its_proof_with_the_last_audit_rows_of_the_target() {
+        let stored = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let ann = character(pool, "Ann").await;
+            let bob = character(pool, "Bob").await;
+            let rows: Vec<crate::WorldAuditEntry> = (0..=REPORT_AUDIT_ROWS)
+                .map(|row| audit_row(bob, &format!("move{row}")))
+                .chain([audit_row(ann, "attack")])
+                .collect();
+            crate::insert_world_audit(pool, "sim-a", &rows)
+                .await
+                .expect("audit");
+            let proof = serde_json::json!({ "at_ms": 5, "target": { "chat": [] } });
+            insert_player_report(pool, &report(ann, bob, proof))
+                .await
+                .expect("report");
+            insert_player_report(pool, &report(bob, ann, serde_json::json!({ "target": {} })))
+                .await
+                .expect("report");
+            proofs(pool).await
+        })
+        .await;
+        let audit = stored[0]["target"]["audit"].as_array().expect("audit rows");
+        assert_eq!(stored[0]["at_ms"], 5);
+        assert_eq!(stored[0]["target"]["chat"], serde_json::json!([]));
+        assert_eq!(
+            audit.len(),
+            usize::try_from(REPORT_AUDIT_ROWS).expect("small")
+        );
+        let newest = format!("move{REPORT_AUDIT_ROWS}");
+        assert_eq!(audit[0]["command"], newest.as_str(), "newest first");
+        assert_eq!(audit[0]["sim"], "sim-a");
+        assert_eq!(audit[0]["detail"]["score"], 30.0);
+        assert!(
+            audit.iter().all(|row| row["command"] != "move0"),
+            "the oldest row is past the limit"
+        );
+        let other = stored[1]["target"]["audit"].as_array().expect("audit rows");
+        assert_eq!(other.len(), 1, "only the rows of its own target");
+        assert_eq!(other[0]["command"], "attack");
+    }
+
+    #[tokio::test]
+    async fn the_proof_migration_gives_old_reports_an_empty_object_and_refuses_other_json() {
+        let (stored, refused) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let ann = character(pool, "Ann").await;
+            sqlx::query(
+                "INSERT INTO player_report (reporter_id, reported_id, reported_name, reason, \
+                 category, comment, detail, locale) VALUES ($1, $1, '', 0, 0, '', '', '')",
+            )
+            .bind(ann)
+            .execute(pool)
+            .await
+            .expect("a report without a proof");
+            let refused = insert_player_report(pool, &report(ann, ann, serde_json::json!([])))
+                .await
+                .is_err();
+            (proofs(pool).await, refused)
+        })
+        .await;
+        assert_eq!(stored, vec![serde_json::json!({})]);
+        assert!(refused, "a proof that is not an object");
     }
 
     #[tokio::test]

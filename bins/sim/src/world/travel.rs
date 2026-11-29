@@ -131,6 +131,11 @@ const LOADING_SCREEN: bool = true;
 const DOOR_SPHERE_RADIUS_M: f32 = 3.25;
 /// How many door sphere radii a pass may cross at most.
 const DOOR_PASS_RADII: f32 = 2.0;
+/// How far from a capital (an inn, a teleporter) a player may be to check in at it or to use
+/// it, across the ground. Inferred: the client's interaction reach is a few metres, and the
+/// object may stand some metres from its capital's place; generous, so that only a use from far
+/// away is refused.
+const CAPITAL_USE_REACH_M: f32 = 50.0;
 /// The decoration result of a done change (`eHousingDecorationResult_Success`, retail 0).
 const DECORATION_SUCCESS: u8 = 0;
 /// `eHousingDecorationResult_NotOwner` (the client's enum order, Inferred from success 0).
@@ -1363,6 +1368,20 @@ impl SimWorld {
         self.quest_event(number, Event::GameEvent(CHART_EVENT), now_ms);
     }
 
+    /// Whether player `entity` is within [`CAPITAL_USE_REACH_M`] of the capital `capital`
+    /// (across the ground); `false` for a capital whose place the level does not give.
+    fn capital_in_reach(&self, entity: Entity, capital: u64) -> bool {
+        let Some([x, y, z]) = self.content.travel.spawn_point(capital) else {
+            return false;
+        };
+        self.world.get::<Body>(entity).is_some_and(|body| {
+            body.motion
+                .position()
+                .horizontal_distance(Position { x, y, z })
+                <= CAPITAL_USE_REACH_M
+        })
+    }
+
     /// A travel interaction (`kind`) of player `number` (`entity`): `false` for another kind.
     pub(super) fn travel_interaction(
         &mut self,
@@ -1412,6 +1431,15 @@ impl SimWorld {
             }
             kind::OPEN_INN => self.send_travel(entity, &[accepted]),
             APPLY_ALL_RESOURCES_KIND => self.ask_camp_build(entity, number, request, now_ms),
+            kind::SET_SPAWN_POINT if !self.capital_in_reach(entity, request.target_entity) => {
+                tracing::info!(
+                    player = number,
+                    inn = request.target_entity,
+                    "inn check in from out of reach refused"
+                );
+                let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
+                self.send_travel(entity, &[refused]);
+            }
             kind::SET_SPAWN_POINT => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                     player.travel.saved.inn = Some(request.target_entity);
@@ -1425,6 +1453,7 @@ impl SimWorld {
                     .travel
                     .teleporter(request.target_entity)
                     .copied()
+                    .filter(|_| self.capital_in_reach(entity, request.target_entity))
                 {
                     Some(teleporter) => {
                         self.send_travel(entity, &[accepted]);
@@ -1442,14 +1471,22 @@ impl SimWorld {
                         tracing::info!(
                             player = number,
                             teleporter = request.target_entity,
-                            "interaction with an unknown teleporter refused"
+                            "interaction with an unknown or out of reach teleporter refused"
                         );
                         let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
                         self.send_travel(entity, &[refused]);
                     }
                 }
             }
-            kind::HOUSING_PURCHASE | kind::HOUSING_ENTER => {
+            // The purchase screen gets the plot's house info at once: Observed, retail sent 3692
+            // 5 to 10 ms after accepting each of 4 purchase screens (`house_purchase`,
+            // `buy_house_in_corinth` twice, `Hive house plot`) and before the client's 3700.
+            kind::HOUSING_PURCHASE => {
+                self.note_plot(entity, request.target);
+                self.send_travel(entity, &[accepted]);
+                self.plot_info(entity, number);
+            }
+            kind::HOUSING_ENTER => {
                 self.note_plot(entity, request.target);
                 self.send_travel(entity, &[accepted]);
             }
@@ -2481,6 +2518,8 @@ mod tests {
     const TELEPORTER_TO: [f32; 3] = [3_473.92, 6_723.95, 86.13];
     const TELEPORTER_YAW: f32 = -1.571;
     const TELEPORTER_DELAY_MS: u64 = 1_000;
+    /// The teleporter capital's place: by the player's start.
+    const TELEPORTER_AT: [f32; 3] = [START_X + 5.0, 10.0, 50.0];
     /// A retail camp placement's skin (`campskin_egyptian02_a`).
     const CAMP_SKIN: u32 = 0xbff6_8c5c;
     /// The azoth cap (`Azoth_Currency` rank 0 `MaximumInfluence`, content bundle 25810808), the
@@ -2501,7 +2540,7 @@ mod tests {
                 territory: Some(u32::from(TERRITORY)),
             }],
             HashMap::from([(u32::from(HIDDEN_TERRITORY), DISCOVERED.to_owned())]),
-            HashMap::from([(INN, INN_AT)]),
+            HashMap::from([(INN, INN_AT), (TELEPORTER_ID, TELEPORTER_AT)]),
             None,
             TravelKeys::default(),
         )
@@ -2601,6 +2640,12 @@ mod tests {
             .expect("body")
             .motion
             .position()
+    }
+
+    /// Places the player at `at` at `now_ms`, as a walk there.
+    fn stand_at(world: &mut SimWorld, [x, y, z]: [f32; 3], now_ms: u64) {
+        let entity = entity(world);
+        world.place_player(entity, Position { x, y, z }, None, Placement::Stand, now_ms);
     }
 
     fn call(world: &mut SimWorld, call: TravelClientMsg, now_ms: u64) {
@@ -3278,6 +3323,7 @@ mod tests {
             Some(ServerMessage::Travel(TravelServerMsg::DemolishCamp { .. }))
         ));
         assert_eq!(validated(&messages), [(kind::BIND_TO_CAMP, ACCEPTED)]);
+        stand_at(&mut world, INN_AT, NOW);
         assert!(world.travel_interaction(
             entity,
             PLAYER,
@@ -3353,9 +3399,22 @@ mod tests {
         }
     }
 
-    /// Joins the test player in the test territory with `coins` and a bed in its bag, and
-    /// buys the plot's house.
+    /// Joins the test player in the test territory with `coins` and a bed in its bag, opens
+    /// the plot's purchase screen and buys its house; the purchase screen's answers are taken.
     fn home_owner(coins: u64) -> (SimWorld, Entity) {
+        let (mut world, entity) = at_purchase_screen(coins);
+        travel_answers(&mut world, NOW);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::BuyHome { header },
+            NOW + 1,
+        );
+        (world, entity)
+    }
+
+    /// Joins the test player in the test territory with `coins` and a bed in its bag, and
+    /// opens the plot's purchase screen.
+    fn at_purchase_screen(coins: u64) -> (SimWorld, Entity) {
         let mut world = world();
         let entity = entity(&mut world);
         let bed = world.content.kits.item(BED).cloned().expect("bed");
@@ -3374,12 +3433,22 @@ mod tests {
             b"@ui_housing",
             NOW
         ));
-        housing_call(
-            &mut world,
-            |header| TravelClientMsg::BuyHome { header },
-            NOW + 1,
-        );
         (world, entity)
+    }
+
+    #[test]
+    fn the_purchase_screen_gets_the_plot_s_house_info_at_once() {
+        let (mut world, _) = at_purchase_screen(TIER_2_COST);
+        let answers = travel_answers(&mut world, NOW);
+        let plot_id = id_of_raw(&PLOT);
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [TravelServerMsg::HouseInfo { house_score: 0, plot, .. }]
+                    if plot.id == PLOT && plot.facet == plot_id
+            ),
+            "{answers:?}"
+        );
     }
 
     fn bag_count(world: &SimWorld, entity: Entity, item: &str) -> u32 {
@@ -3598,6 +3667,7 @@ mod tests {
             ),
             "no inn bound"
         );
+        stand_at(&mut world, INN_AT, NOW + 2);
         assert!(world.travel_interaction(
             entity,
             PLAYER,
@@ -3605,6 +3675,7 @@ mod tests {
             b"@inn",
             NOW + 2
         ));
+        stand_at(&mut world, HERE, NOW + 2);
         call(&mut world, recall(TERRITORY), NOW + 3);
         answers(&mut world, NOW + 3 + CHANNEL_MS);
         let at = body(&mut world);
@@ -3625,6 +3696,37 @@ mod tests {
             .travel;
         assert!(saved.inn_recalled_ms > 0);
         assert_eq!(world.content.travel.inn_cooldown_ms, INN_COOLDOWN_MS);
+    }
+
+    #[test]
+    fn a_teleporter_and_an_inn_check_in_from_far_away_are_refused() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        stand_at(&mut world, SHRINE, NOW);
+        for (kind, capital) in [
+            (kind::TELEPORTER, TELEPORTER_ID),
+            (kind::SET_SPAWN_POINT, INN),
+        ] {
+            assert!(world.travel_interaction(entity, PLAYER, request(kind, capital), b"", NOW));
+        }
+        assert_eq!(
+            validated(&answers(&mut world, NOW + 1)),
+            [
+                (kind::TELEPORTER, INTERACTION_REFUSED),
+                (kind::SET_SPAWN_POINT, INTERACTION_REFUSED)
+            ]
+        );
+        answers(&mut world, NOW + TELEPORTER_DELAY_MS);
+        let at = body(&mut world);
+        assert_eq!([at.x, at.y], [SHRINE[0], SHRINE[1]], "not moved");
+        let inn = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .travel
+            .saved
+            .inn;
+        assert_eq!(inn, None, "no inn bound");
     }
 
     #[test]

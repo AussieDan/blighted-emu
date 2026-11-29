@@ -224,6 +224,11 @@ async fn serve_async(
         db.clone(),
         crate::trading_post::EXPIRY_SWEEP_INTERVAL,
     ));
+    // The world's daily coin and item totals; one director checks them for every sim.
+    tokio::spawn(crate::economy_check::check_economy(
+        db.clone(),
+        crate::economy_check::ECONOMY_CHECK_INTERVAL,
+    ));
     tracing::info!(world = %config.world_id, level = %config.level, "serving");
     let shutdown = async {
         // A failed signal handler means the director runs until killed.

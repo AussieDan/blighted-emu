@@ -2,6 +2,8 @@
 // GM commands of the admin pages: checks what the forms hold and sends it.
 
 const GM_PREFIX = '/api/gm/';
+/** The name each admin rank shows on the pages. */
+export const RANK_NAMES = Object.freeze({ csr: 'CSR', game_master: 'Game master', head_admin: 'Head admin' });
 const ADMIN_HEADERS = Object.freeze({ 'X-Blighted-Admin': '1', 'Content-Type': 'application/json' });
 /** Most GM mobs one spawn makes (the sim's limit). */
 export const MAX_SPAWN = 50;

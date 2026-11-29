@@ -17,15 +17,16 @@ use std::time::{Duration, Instant};
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 use nw_bus::{
-    Bus, BusError, BusId, CoinReply, GroupAnswer, GroupQuery, Publisher, SimHeartbeat, SocialBatch,
-    SocialDeliveries, heartbeat_silence, subject,
+    Bus, BusError, BusId, CoinReply, GroupAnswer, GroupQuery, Publisher, ReportProofAnswer,
+    ReportProofQuery, SimHeartbeat, SocialBatch, SocialDeliveries, heartbeat_silence, subject,
 };
 use nw_common::logging::{LoggingError, init_logging};
 use nw_common::time::unix_ms;
 use nw_db::{DbError, PgPool, WORLD_MIGRATOR, check_schema, load_social};
 use nw_formats::pak::PakError;
 use nw_social::{
-    CompanyRules, Effect, Loaded, SocialRules, SocialWorld, StoreOp, TreasuryOutcome, VoiceService,
+    CompanyRules, Effect, Loaded, PendingReport, SocialRules, SocialWorld, StoreOp,
+    TreasuryOutcome, VoiceService,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -51,6 +52,10 @@ const FLUSH: Duration = Duration::from_millis(33);
 /// timeout, a sim that missed one answer gets four more, well inside the sim's memory of done
 /// moves, `sim` `COIN_MOVE_MEMORY_MS`).
 const COIN_MOVE_ATTEMPTS: u32 = 5;
+/// Longest wait for a sim's proof of a player report (Inferred: a sim answers in its next
+/// tick; a sim that is held longer gives the report without its part, and the report is
+/// stored all the same).
+const REPORT_PROOF_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest wait for a connection of the global database (the privacy settings).
 const PRIVACY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Milliseconds per second, for the configured company wait.
@@ -539,6 +544,22 @@ impl Loop {
                         .push(answer);
                 }
                 Effect::Store(op) => self.queue_store(StoreJob::Op(op)).await,
+                Effect::Report(pending) => {
+                    let bus = self.bus.clone();
+                    let stores = self.stores.clone();
+                    let world_id = self.world_id;
+                    tokio::spawn(async move {
+                        let report = with_sim_proof(&bus, world_id, pending).await;
+                        if stores
+                            .send(StoreJob::Op(StoreOp::Report(report)))
+                            .await
+                            .is_err()
+                        {
+                            metrics::counter!(METRIC_FAILED_STORES).increment(1);
+                            tracing::error!("store task ended; a player report is not stored");
+                        }
+                    });
+                }
                 Effect::FindAccount { character } => {
                     self.queue_store(StoreJob::FindAccount(character)).await;
                 }
@@ -669,6 +690,46 @@ async fn coin_move(
         }
     }
     None
+}
+
+/// The report of `pending` with the proof of the sims of its two players, asked at once.
+async fn with_sim_proof(bus: &Bus, world_id: Uuid, pending: PendingReport) -> nw_db::PlayerReport {
+    let (reporter, target) = tokio::join!(
+        report_proof(
+            bus,
+            world_id,
+            pending.reporter_sim.as_ref(),
+            pending.report.reporter
+        ),
+        report_proof(
+            bus,
+            world_id,
+            pending.target_sim.as_ref(),
+            pending.report.reported
+        ),
+    );
+    pending.finish(reporter, target)
+}
+
+/// Asks `sim` for the place and the last refusals of `character`; `None` when the player is
+/// offline (no sim) or the sim did not answer in [`REPORT_PROOF_TIMEOUT`].
+async fn report_proof(
+    bus: &Bus,
+    world_id: Uuid,
+    sim: Option<&BusId>,
+    character: Uuid,
+) -> Option<ReportProofAnswer> {
+    let sim = sim?;
+    bus.request(
+        subject::sim_report_proof(world_id, sim),
+        &ReportProofQuery { character },
+        REPORT_PROOF_TIMEOUT,
+    )
+    .await
+    .inspect_err(|error| {
+        tracing::warn!(%error, %sim, %character, "report proof got no answer");
+    })
+    .ok()
 }
 
 /// Runs `write` until it is stored or the database refuses it for good: a lost or busy database

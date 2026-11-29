@@ -6,6 +6,12 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+/// The allocator of the process: it gives freed memory back to the system. With the system's
+/// own allocator a sim kept the memory of the content tables it reads and drops at its start
+/// (544 MB of 2.3 GB for an open world sim, measured 2026-11-28).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// The committed example configuration.
 const DEFAULT_CONFIG: &str = "config/sim.toml";
 
