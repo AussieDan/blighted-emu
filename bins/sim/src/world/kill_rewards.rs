@@ -32,9 +32,11 @@
 //! `2026-11-13-kill-xp-rounding.md`). Inferred: the meta achievement and season counters stay the
 //! killer's, and an instance kill keeps the run share above, not the credit modifier.
 //!
-//! A quest kill and the loot bags of a kill in a catacombs run or an expedition are the killer's
-//! and each player's that its credit takes ([`SimWorld::kill_credit_takers`]; Inferred: the
-//! open-world credit rule above); in the open world they are the killer's alone.
+//! A quest kill and the loot bags of a kill are the killer's and each player's that its credit
+//! takes ([`SimWorld::kill_credit_takers`]), in an instance and in the open world (Observed in
+//! an expedition, [`SimWorld::drop_loot`]; Observed: the "Loot" modifier of the event credit
+//! data is 1.0 for each count of credited players, so each credited player has loot; Inferred:
+//! the open world credits a quest kill and a bag as it credits the experience above).
 //!
 //! A killer on another sim gets nothing here, as it gets no loot (its sim does not hear of the
 //! kill). A tutorial mob's character experience comes from the tutorial's own order (its
@@ -258,21 +260,10 @@ impl SimWorld {
     }
 
     /// The players a kill of mob `mob` by player `killer` (entity number) credits for its quest
-    /// kill and its loot bags on a sim of the instance kind `kind` (module text): in a catacombs
-    /// run or an expedition the killer and each other player whose hits credit it and that
-    /// stands in the credit range, elsewhere the killer alone. The hits stay for the kill's
-    /// rewards.
-    pub(super) fn kill_credit_takers(
-        &mut self,
-        kind: Option<InstanceKind>,
-        mob: u64,
-        killer: u64,
-    ) -> Vec<u64> {
-        let instance = matches!(
-            kind,
-            Some(InstanceKind::Catacombs | InstanceKind::Expedition)
-        );
-        let Some(entity) = self.player_by_number(killer).filter(|_| instance) else {
+    /// kill and its loot bags (module text): the killer and each other player whose hits credit
+    /// it and that stands in the credit range. The hits stay for the kill's rewards.
+    pub(super) fn kill_credit_takers(&mut self, mob: u64, killer: u64) -> Vec<u64> {
+        let Some(entity) = self.player_by_number(killer) else {
             return vec![killer];
         };
         let (max_health, at) = self.credit_mob(mob);
@@ -841,36 +832,29 @@ mod tests {
         assert_eq!(state(&mut world, HELPER).0, SHARED);
     }
 
-    /// An instance quest kill counts for the killer and each hitting player in the credit
-    /// range, not for a player with no hits; the open-world quest kill stays the killer's.
+    /// A quest kill counts for the killer and each hitting player in the credit range, not for a
+    /// player with no hits.
     #[test]
-    fn an_instance_quest_kill_counts_for_each_hitting_player_and_the_open_world_for_the_killer() {
+    fn a_quest_kill_counts_for_the_killer_and_each_hitting_player_in_range() {
         const IDLE: u64 = PLAYER + 3;
         let (mut world, mob, credit) =
             world_with_a_credit_mob(&[(PLAYER, 0.0), (HELPER, 1.0), (FAR, FAR_X), (IDLE, 2.0)]);
         for number in [PLAYER, HELPER, FAR] {
             world.note_mob_damage(mob, number, credit);
         }
-        for kind in [InstanceKind::Expedition, InstanceKind::Catacombs] {
-            assert_eq!(
-                world.kill_credit_takers(Some(kind), mob, PLAYER),
-                [PLAYER, HELPER],
-                "{kind:?}: the killer and the hitting member; not the far one, not the idle one"
-            );
-        }
         assert_eq!(
-            world.kill_credit_takers(Some(InstanceKind::Expedition), mob, HELPER),
-            [HELPER, PLAYER],
-            "a member's kill counts for the leader that hit too"
+            world.kill_credit_takers(mob, PLAYER),
+            [PLAYER, HELPER],
+            "the killer and the hitting player; not the far one, not the idle one"
         );
         assert_eq!(
-            world.kill_credit_takers(None, mob, PLAYER),
-            [PLAYER],
-            "the open world's killer alone"
+            world.kill_credit_takers(mob, HELPER),
+            [HELPER, PLAYER],
+            "another player's kill counts for the first that hit too"
         );
         world.reward_kill(mob, PLAYER);
         assert_eq!(
-            world.kill_credit_takers(Some(InstanceKind::Expedition), mob, PLAYER),
+            world.kill_credit_takers(mob, PLAYER),
             [PLAYER],
             "the kill's rewards took the hits"
         );

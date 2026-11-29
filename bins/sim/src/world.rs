@@ -12592,12 +12592,10 @@ mod tests {
     }
 
     /// Retail `EXP-The-Dynasty-Shipyard`: a group member that hit the summoner without the
-    /// killing hit got its own bag with its quest item. An instance kill drops a bag for the
-    /// killer and each hitting player, none for a player with no hits; an open-world kill
-    /// drops the killer's alone.
+    /// killing hit got its own bag with its quest item. A kill drops a bag for the killer and
+    /// each hitting player, none for a player with no hits.
     #[test]
-    fn an_instance_kill_drops_a_quest_bag_for_each_hitting_player() {
-        use nw_content::instances::InstanceKind;
+    fn a_kill_drops_a_quest_bag_for_each_hitting_player() {
         const HELPER: u64 = 2;
         const IDLE: u64 = 3;
         let mut world = dust_world();
@@ -12615,18 +12613,12 @@ mod tests {
             world.note_mob_damage(mob, number, credit);
         }
         let dust = [vec![(DUST.to_owned(), 1)]];
-        world.drop_loot_of(None, mob, 1, NOW);
-        assert_eq!(world.bags.items_for(1), dust);
-        assert!(
-            world.bags.items_for(HELPER).is_empty(),
-            "the open world's killer alone"
-        );
-        world.drop_loot_of(Some(InstanceKind::Expedition), mob, 1, NOW);
-        assert_eq!(world.bags.items_for(1).len(), 2, "the killer's second bag");
+        world.drop_loot(mob, 1, NOW);
+        assert_eq!(world.bags.items_for(1), dust, "the killer's bag");
         assert_eq!(
             world.bags.items_for(HELPER),
             dust,
-            "the hitting member's own bag"
+            "the hitting player's own bag"
         );
         assert!(
             world.bags.items_for(IDLE).is_empty(),

@@ -19,7 +19,6 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
 use nw_bus::LootLimitCount;
-use nw_content::instances::InstanceKind;
 use nw_content::loot::{LootContext, LootRoll};
 use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
@@ -1023,30 +1022,16 @@ impl SimWorld {
         }
     }
 
-    /// Mob `mob`, killed by player `killer` at `now_ms`, drops its loot bags on this sim's
-    /// instance kind ([`SimWorld::drop_loot_of`]).
+    /// Mob `mob`, killed by player `killer` at `now_ms`, drops a loot bag for each player the
+    /// kill credits ([`SimWorld::kill_credit_takers`]): the killer and each player whose hits
+    /// credit it, each with its own roll and quest drops (Observed: `EXP-The-Dynasty-Shipyard`
+    /// 94.2-95.9 s and `dungeon_dynasty_tank_` 365.3-408.5 s, the recording player hit
+    /// `Dynasty_Summoner_Named_DG_Ebonscale_00` without the killing hit, looted a bag at its
+    /// corpse and its `0899_0801_d_02_TaskHaveAndReturnItems_Shackles` was complete at 97.1 s
+    /// and 419.1 s; Inferred: a player with no hits gets no bag, and the open world drops the
+    /// bags as an expedition does, [`super::kill_rewards`]).
     pub(super) fn drop_loot(&mut self, mob: u64, killer: u64, now_ms: u64) {
-        let kind = self.instance_kind();
-        self.drop_loot_of(kind, mob, killer, now_ms);
-    }
-
-    /// Mob `mob`, killed by player `killer` at `now_ms` on a sim of the instance kind `kind`,
-    /// drops a loot bag for each player the kill credits there
-    /// ([`SimWorld::kill_credit_takers`]): in a catacombs run or an expedition the killer and
-    /// each player whose hits credit it, each with its own roll and quest drops (Observed:
-    /// `EXP-The-Dynasty-Shipyard` 94.2-95.9 s and `dungeon_dynasty_tank_` 365.3-408.5 s, the recording
-    /// player hit `Dynasty_Summoner_Named_DG_Ebonscale_00` without the killing hit, looted a bag
-    /// at its corpse and its `0899_0801_d_02_TaskHaveAndReturnItems_Shackles` was complete at
-    /// 97.1 s and 419.1 s; Inferred: a player with no hits gets no bag), elsewhere the killer
-    /// alone ([`SimWorld::drop_loot_for`]).
-    pub(super) fn drop_loot_of(
-        &mut self,
-        kind: Option<InstanceKind>,
-        mob: u64,
-        killer: u64,
-        now_ms: u64,
-    ) {
-        for taker in self.kill_credit_takers(kind, mob, killer) {
+        for taker in self.kill_credit_takers(mob, killer) {
             self.drop_loot_for(mob, taker, now_ms);
         }
     }

@@ -2509,6 +2509,10 @@
               "proof": "tests"
             },
             {
+              "check": "A shared kill in the open world (2026-11-29): each player whose hits credit the kill gets the quest kill and its own loot bag with its own quest items, as in an expedition. Before the fix only the killer got them, so a second player at the same quest mobs could not collect its items (found by two test bots at one story step). Tests only; not seen with two players.",
+              "proof": "tests"
+            },
+            {
               "check": "Territory standing XP bonus: each `TB_GainXP` point of the territory the player is in raises its character experience (3 % for the first point, 12.3 % for five; fitted to retail kills, more than five points follow the same curve).",
               "proof": "tests"
             },
@@ -5030,7 +5034,8 @@
     "Mob patrols and chases (2026-11-23, tests only): camp mobs on a path of two or four points walk it again, and a mob that runs at a player follows the player and no longer runs to the old place. Live 2026-11-24: a player saw the camp mobs patrol again.",
     "Mob attacks (2026-11-24, tests only): a javelin skeleton no longer starts a new throw each tick at mid range; an attack that cannot be cut plays to its end.",
     "World events, the random expedition queue and game master mobs (2026-11-28, tests; some by bots on the PC): a player who took part in a world event gets its end, a won event does not reset in its clean-up, a random expedition match moves its players into the expedition, `!gearup` gives only a weapon that can attack, a game master mob sleeps with no player near, and the director gives no instance to a sim it stopped.",
-    "Story quest fights that start at a quest object (2026-11-28, bots on the game server): the test bot's plan now uses the object again for a character that comes back to the kill step, leaves a trial before a quest of the open world, fights a mob that stands just outside the fight's area, and aims a ranged shot at the mob. Five story quests that stopped the ranged and magic class bots complete. Open: `99C_MSQ_10_Andrometus` stopped one bot (cause not known)."
+    "Story quest fights that start at a quest object (2026-11-28, bots on the game server): the test bot's plan now uses the object again for a character that comes back to the kill step, leaves a trial before a quest of the open world, fights a mob that stands just outside the fight's area, and aims a ranged shot at the mob. Five story quests that stopped the ranged and magic class bots complete. Open: `99C_MSQ_10_Andrometus` stopped one bot (cause not known).",
+    "Shared kills in the open world (2026-11-29, tests only): a quest kill and the quest items of a loot bag now go to each player that hit the mob, not to the killer alone. Found when two test bots fought the same mobs at a story step and one could not collect its items. Not seen with two players yet."
   ],
   "clientBuild": "25810808",
   "updated": "2026-11-29",

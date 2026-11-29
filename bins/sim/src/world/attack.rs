@@ -3394,8 +3394,7 @@ impl SimWorld {
         let spawn_categories = content
             .kill_types
             .spawn_categories(self.mobs.category_of(mob));
-        let kind = self.instance_kind();
-        for taker in self.kill_credit_takers(kind, mob, killer) {
+        for taker in self.kill_credit_takers(mob, killer) {
             self.quest_event(
                 taker,
                 Event::Killed {
