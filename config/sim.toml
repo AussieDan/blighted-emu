@@ -50,6 +50,10 @@ instance_request_timeout_ms = 65000
 # Whether the mobs walk on the walk map: a mob then takes no step onto a place where its body
 # does not stand (beside a wall, on a pile of bricks). Left out, it is on.
 # mob_walk_map = false
+# The beach a new character goes to after the tutorial: "monarchs_bluffs" or "windsward". A
+# tutorial sim reads it. Left out (or "random"), each new character gets one of the two with
+# the same chance.
+# start_beach = "monarchs_bluffs"
 # The most players this sim takes. The world director puts the free places into the login
 # queue.
 max_players = 2000
