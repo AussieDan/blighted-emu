@@ -57,8 +57,10 @@ use nw_sim_core::character::yaw_axes;
 use nw_sim_core::{Ground, Position};
 
 use super::attack::counter_is_newer;
+use super::gear::ItemReason;
 use super::quest_objects::grant;
 use super::tradeskill::{gain_progression, progression_gain};
+use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, send_now, unix_ns};
 use crate::objectives::{Event, FishCaught, FishingStep};
 
@@ -1283,7 +1285,12 @@ impl SimWorld {
             .bait_of_item(&item)
             .zip(water)
             .is_some_and(|(bait, water)| bait.works(water, phase));
-        (works && player.gear.as_mut()?.take(&item, ONE_BAIT)).then_some(item)
+        (works
+            && player
+                .gear
+                .as_mut()?
+                .take(&item, ONE_BAIT, ItemReason::Fishing))
+        .then_some(item)
     }
 
     /// The cast of player `entity` ends: its bait `item` comes back unless `loss_chance` takes it.
@@ -1295,7 +1302,7 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some((gear, kit)) = player.gear.as_mut().zip(content.kits.item(item))
         {
-            gear.add(kit, ONE_BAIT);
+            gear.add(kit, ONE_BAIT, ItemReason::Fishing);
         }
     }
 
@@ -1502,7 +1509,12 @@ impl SimWorld {
             gain_progression(&mut player, &content, mastery, gain);
         }
         tracing::debug!(player = number, item = %fight.item, "fish caught");
-        self.give_loot(number, vec![(fight.item.clone(), ONCE)], now_ms);
+        self.give_loot(
+            number,
+            vec![(fight.item.clone(), ONCE)],
+            ItemReason::Fishing,
+            now_ms,
+        );
         self.quest_event(
             number,
             Event::FishCaught(FishCaught {
@@ -1541,15 +1553,18 @@ impl SimWorld {
             {
                 grant(
                     &mut player,
-                    &Reward {
-                        item: None,
-                        ..reward.clone()
-                    },
+                    (
+                        &Reward {
+                            item: None,
+                            ..reward.clone()
+                        },
+                        CoinReason::Fishing,
+                    ),
                     &content.gameplay,
                 );
             }
             if let Some(item) = reward.item.clone() {
-                self.give_loot(number, vec![item], now_ms);
+                self.give_loot(number, vec![item], ItemReason::Fishing, now_ms);
             }
         }
         self.quest_event(number, Event::GameEvent(event), now_ms);
@@ -2008,7 +2023,7 @@ mod tests {
                 player
                     .gear
                     .as_mut()
-                    .map(|gear| gear.renew(&pole, 1, FISHING_SLOT, 0))
+                    .map(|gear| gear.renew(&pole, (1, FISHING_SLOT), 0, ItemReason::GmGive))
             })
             .expect("gear");
         world.accept_quest(NUMBER, QUEST, None, NOW).expect("quest");
@@ -2124,7 +2139,7 @@ mod tests {
                 player
                     .gear
                     .as_mut()
-                    .map(|gear| gear.renew(&pole, 1, FISHING_SLOT, 0))
+                    .map(|gear| gear.renew(&pole, (1, FISHING_SLOT), 0, ItemReason::GmGive))
             })
             .expect("gear");
         assert!(world.wears_pole(entity));
@@ -2203,8 +2218,13 @@ mod tests {
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
-            gear.renew(&musket, 1, slot::MAIN_HAND_OPTION_1, 0);
-            gear.renew(&pole, 1, FISHING_SLOT, 0);
+            gear.renew(
+                &musket,
+                (1, slot::MAIN_HAND_OPTION_1),
+                0,
+                ItemReason::GmGive,
+            );
+            gear.renew(&pole, (1, FISHING_SLOT), 0, ItemReason::GmGive);
             assert!(gear.draw(MUSKET_OPTION, NOW, 0));
         }
         let in_hand = |world: &SimWorld| {
@@ -2306,7 +2326,7 @@ mod tests {
                 player
                     .gear
                     .as_mut()
-                    .map(|gear| gear.renew(&pole, 1, FISHING_SLOT, 0))
+                    .map(|gear| gear.renew(&pole, (1, FISHING_SLOT), 0, ItemReason::GmGive))
             })
             .expect("gear");
         world.ids.time_change_time = 0;

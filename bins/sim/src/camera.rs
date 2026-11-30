@@ -27,6 +27,13 @@ pub struct RecordView {
     pub camera: Option<Position>,
 }
 
+impl RecordView {
+    /// The frame time, s: the record's, else the client's 30 Hz input's.
+    pub fn frame_s(&self) -> f32 {
+        self.frame_s.unwrap_or(DEFAULT_FRAME_S)
+    }
+}
+
 /// The view of each record of `records` (newest first, as the client sends them), each record
 /// taking the fields it leaves out from the newer one.
 pub fn record_views(records: &[InputRecord]) -> Vec<RecordView> {
@@ -75,7 +82,7 @@ pub fn track_input(record: &InputRecord, seen: RecordView) -> Option<TrackInput>
         character: CharacterInput {
             intent,
             yaw,
-            dt_s: seen.frame_s.unwrap_or(DEFAULT_FRAME_S),
+            dt_s: seen.frame_s(),
         },
         view: seen
             .camera

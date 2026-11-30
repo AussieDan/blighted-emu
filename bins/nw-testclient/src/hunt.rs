@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nw_messages::{
-    BodyCodec, ClientInputMsg, InputPosition, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    BodyCodec, ClientInputMsg, FrameKey, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
     REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, WorldPosition,
 };
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
@@ -29,6 +29,7 @@ use crate::fleet::{
     FleetSettings, NewBot, NewClient, error_kinds, ratio, run_fleet,
 };
 use crate::pair::{Check, INPUT_CHANNEL, SEND_INTERVAL};
+use crate::record_walk::{InputDevice, Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
 use crate::udp::RepOutcome;
 use crate::view::CombatView;
@@ -75,8 +76,6 @@ pub struct HuntSettings {
     /// The hunt starts, east and north, in metres; a bot that sees no mob goes to its home
     /// around the start nearest where it appeared.
     pub starts: Vec<[f32; 2]>,
-    /// Walking speed, in metres per second.
-    pub speed_mps: f32,
     /// A bot attacks a mob within this distance, in metres.
     pub reach_m: f32,
     /// Time between two attacks of a bot.
@@ -90,13 +89,16 @@ pub struct HuntSettings {
 /// What a bot does on one tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HuntAction {
-    /// A position input.
-    Move(InputPosition),
-    /// An attack input at the position, looking at the mob with the yaw: the swing points
-    /// where the client looks.
+    /// A walk to the place, stopping short of it ([`crate::record_walk::Mover`]).
+    Move {
+        /// The place.
+        to: Position,
+        /// How far short of it the body stops, m.
+        stop_m: f32,
+    },
+    /// An attack where the bot stands, looking at the mob with the yaw: the swing points where
+    /// the client looks.
     Attack {
-        /// Where the bot stands.
-        at: InputPosition,
         /// Where it looks: the yaw toward the mob.
         yaw: f32,
     },
@@ -138,7 +140,7 @@ pub struct Hunter {
     /// The last own place the server sent; a new one means the server placed the bot (its
     /// spawn, a respawn, a correction).
     server_place: Option<WorldPosition>,
-    /// Where the bot is: the last position it sent, or the server's newer place.
+    /// Where the bot is: its body, or the server's newer place.
     here: Option<[f32; 3]>,
     lived_again: u64,
     /// The bot's 2071 count so far.
@@ -172,10 +174,13 @@ impl Hunter {
     }
 
     /// What to do `since` the registration, with the last own place the server sent `own`, the
-    /// mobs in view and the 4299 count so far.
+    /// bot's own body `body` (its walk, [`crate::record_walk::Mover`]), the mobs in view and the
+    /// 4299 count so far.
+    #[allow(clippy::too_many_arguments, reason = "what one bot saw in one tick")]
     pub fn step(
         &mut self,
         own: WorldPosition,
+        body: Option<Position>,
         mobs: &[(u64, WorldPosition)],
         deaths: u64,
         since: Duration,
@@ -190,6 +195,8 @@ impl Hunter {
                 self.phase = Phase::Hunting;
                 return None;
             }
+        } else if let Some(body) = body {
+            self.here = Some([body.x, body.y, body.z]);
         }
         if self.home.is_none() {
             self.settle(own);
@@ -308,16 +315,14 @@ impl Hunter {
                     y: mob.y,
                     z: mob.z(),
                 };
-                let yaw = yaw_toward(from, to);
-                InputPosition::from_metres(here[0], here[1], here[2])
-                    .map(|at| HuntAction::Attack { at, yaw })
+                Some(HuntAction::Attack {
+                    yaw: yaw_toward(from, to),
+                })
             }
             Some((_, mob, _)) => {
-                self.move_toward(here, [mob.x, mob.y], reach_m * STOP_SHARE, since, ground)
+                self.move_toward([mob.x, mob.y], reach_m * STOP_SHARE, since, ground)
             }
-            None if planar(here, home) > reach_m => {
-                self.move_toward(here, home, 0.0, since, ground)
-            }
+            None if planar(here, home) > reach_m => self.move_toward(home, 0.0, since, ground),
             None => None,
         }
     }
@@ -328,22 +333,25 @@ impl Hunter {
             .is_none_or(|sent| since.saturating_sub(sent) >= SEND_INTERVAL)
     }
 
-    /// One walk step from `from` toward `goal`, stopping `stop_m` short of it, on the ground.
+    /// The walk toward `goal`, stopping `stop_m` short of it, on the ground's height there.
     fn move_toward(
         &mut self,
-        from: [f32; 3],
         goal: [f32; 2],
         stop_m: f32,
         since: Duration,
         ground: &(dyn Ground + Send + Sync),
     ) -> Option<HuntAction> {
-        let elapsed = self
-            .last_sent
-            .map_or(SEND_INTERVAL, |sent| since.saturating_sub(sent));
-        let (next, here) = walk_step(from, goal, stop_m, self.settings.speed_mps, elapsed, ground)?;
-        self.here = Some(here);
+        let here = self.here?;
         self.last_sent = Some(since);
-        Some(HuntAction::Move(next))
+        let z = ground.height_at(goal[0], goal[1]).unwrap_or(here[2]);
+        Some(HuntAction::Move {
+            to: Position {
+                x: goal[0],
+                y: goal[1],
+                z,
+            },
+            stop_m,
+        })
     }
 
     /// Where the bot waits while it sees no mob; `None` before its first position.
@@ -373,31 +381,6 @@ impl Hunter {
             Phase::Hunting | Phase::Dead { .. } => None,
         }
     }
-}
-
-/// One walk step of `elapsed` at `speed_mps` from `from` toward `goal`, stopping `stop_m` short
-/// of it, on the ground: the input position and the place in metres; `None` when the bot is
-/// there.
-pub(crate) fn walk_step(
-    from: [f32; 3],
-    goal: [f32; 2],
-    stop_m: f32,
-    speed_mps: f32,
-    elapsed: Duration,
-    ground: &(dyn Ground + Send + Sync),
-) -> Option<(InputPosition, [f32; 3])> {
-    let (east, north) = (goal[0] - from[0], goal[1] - from[1]);
-    let distance = east.hypot(north);
-    let length = (speed_mps * elapsed.as_secs_f32()).min(distance - stop_m);
-    if length <= 0.0 {
-        return None;
-    }
-    let (x, y) = (
-        from[0] + east / distance * length,
-        from[1] + north / distance * length,
-    );
-    let z = ground.height_at(x, y).unwrap_or(from[2]);
-    Some((InputPosition::from_metres(x, y, z)?, [x, y, z]))
 }
 
 fn horizontal(own: WorldPosition, to: [f32; 2]) -> f32 {
@@ -546,22 +529,21 @@ impl HuntReport {
     }
 }
 
-/// The input records of one attack: the press and the release.
-const ATTACK_RECORDS: u16 = 2;
 /// A bot looks level.
 const LEVEL_PITCH: f32 = 0.0;
-/// The counter of a bot's first input record; the server reads only records after the last.
-const FIRST_INPUT_COUNTER: u16 = 1;
+/// The frames of one light attack: the press, then the release in the next record.
+pub(crate) const ATTACK_FRAMES: [&[FrameKey]; 2] =
+    [&[FrameKey::AttackPress], &[FrameKey::AttackRelease]];
 
 /// One bot during its run.
 struct HuntBot {
     hunter: Hunter,
     ground: Arc<dyn Ground + Send + Sync>,
+    /// Its own body: every input record ([`Mover`]).
+    mover: Mover,
     view: CombatView,
     own: Option<WorldPosition>,
     clock: BundleClock,
-    /// The counter of the next attack's input records; each attack takes two.
-    input_counter: u16,
     unread_messages: u64,
     first_unread: Option<String>,
 }
@@ -578,7 +560,14 @@ impl FleetBot for HuntBot {
         let bundles_before = self.view.bundles();
         for received in outcome.messages.drain(..) {
             match self.view.read(&received) {
-                Ok(Some(position)) => self.own = Some(position),
+                Ok(Some(position)) => {
+                    self.own = Some(position);
+                    self.mover.server_place(Position {
+                        x: position.x,
+                        y: position.y,
+                        z: position.z(),
+                    });
+                }
                 Ok(None) => {}
                 Err(error) => {
                     self.unread_messages += 1;
@@ -596,26 +585,32 @@ impl FleetBot for HuntBot {
         let mobs: Vec<(u64, WorldPosition)> = self.view.mobs().collect();
         self.hunter.saw_hits(self.view.hits_dealt());
         self.hunter.saw_own_life(self.view.own_dead(), since);
-        let action = self
-            .hunter
-            .step(own, &mobs, self.view.deaths(), since, &*self.ground);
+        let action = self.hunter.step(
+            own,
+            self.mover.place(),
+            &mobs,
+            self.view.deaths(),
+            since,
+            &*self.ground,
+        );
         match action {
-            None => Ok(()),
-            Some(HuntAction::Move(position)) => {
-                send_input(client, &ClientInputMsg::position(position))
-            }
-            Some(HuntAction::Attack { at, yaw }) => {
-                let counter = self.input_counter;
-                self.input_counter = counter.wrapping_add(ATTACK_RECORDS);
-                let input = ClientInputMsg::attack(at, counter).looking([yaw, LEVEL_PITCH]);
-                send_input(client, &input)
+            None => {}
+            Some(HuntAction::Move { to, stop_m }) => self.mover.go_to(to, stop_m),
+            Some(HuntAction::Attack { yaw }) => {
+                self.mover.halt();
+                self.mover.look([yaw, LEVEL_PITCH]);
+                self.mover.press(&ATTACK_FRAMES);
             }
             Some(HuntAction::Respawn) => client.send_message(
                 INPUT_CHANNEL,
                 true,
                 REQUEST_RESPAWN_TYPE_INDEX,
                 RequestRespawnMsg::default().encode()?,
-            ),
+            )?,
+        }
+        match self.mover.frame(since) {
+            Some(input) => send_input(client, &input),
+            None => Ok(()),
         }
     }
 
@@ -668,7 +663,7 @@ pub(crate) fn send_input(client: &mut RepClient, input: &ClientInputMsg) -> Resu
 pub async fn run_hunt(
     http: &Client,
     settings: Arc<HuntSettings>,
-    ground: Arc<dyn Ground + Send + Sync>,
+    ground: WalkGround,
     new_client: NewClient,
     stop: watch::Receiver<bool>,
     report: impl FnMut(String),
@@ -676,11 +671,11 @@ pub async fn run_hunt(
     let fleet = Arc::new(settings.fleet.clone());
     let new_bot: NewBot<HuntBot> = Arc::new(move |n| HuntBot {
         hunter: Hunter::new(Arc::clone(&settings), n),
-        ground: Arc::clone(&ground),
+        ground: Arc::clone(&ground.0),
+        mover: Mover::new(InputDevice::Keys, (Arc::clone(&ground.0), ground.1)),
         view: CombatView::default(),
         own: None,
         clock: BundleClock::new(),
-        input_counter: FIRST_INPUT_COUNTER,
         unread_messages: 0,
         first_unread: None,
     });
@@ -697,7 +692,6 @@ mod tests {
 
     const ORIGIN: f32 = 1000.0;
     const HEIGHT: f32 = 50.0;
-    const SPEED_MPS: f32 = 4.0;
     const REACH_M: f32 = 2.5;
     const ATTACK_INTERVAL: Duration = Duration::from_millis(600);
     const RESPAWN_WAIT: Duration = Duration::from_millis(2500);
@@ -711,7 +705,6 @@ mod tests {
         Arc::new(HuntSettings {
             fleet: test_fleet(DURATION),
             starts: vec![[ORIGIN, ORIGIN]],
-            speed_mps: SPEED_MPS,
             reach_m: REACH_M,
             attack_interval: ATTACK_INTERVAL,
             respawn_wait: RESPAWN_WAIT,
@@ -725,53 +718,55 @@ mod tests {
 
     fn x_of(action: Option<HuntAction>) -> f32 {
         match action {
-            Some(HuntAction::Move(position) | HuntAction::Attack { at: position, .. }) => {
-                position.x
-            }
-            other => panic!("not a position: {other:?}"),
+            Some(HuntAction::Move { to, .. }) => to.x,
+            other => panic!("not a walk: {other:?}"),
         }
     }
 
-    /// The server sends no own place while the bot walks: it goes on from where it sent itself.
+    /// The bot's body at `x`.
+    fn body(x: f32) -> Option<Position> {
+        Some(Position {
+            x,
+            y: ORIGIN,
+            z: HEIGHT,
+        })
+    }
+
+    /// The server sends no own place while the bot walks: it goes on from where its body walked
+    /// ([`crate::record_walk::Mover`]).
     #[test]
-    fn a_bot_walks_to_the_nearest_mob_and_stops_in_reach() {
+    fn a_bot_walks_to_the_nearest_mob_and_swings_once_in_reach() {
         let mut hunter = Hunter::new(settings(), 0);
         let mobs = [(FAR_MOB, at(ORIGIN + 20.0)), (MOB, at(ORIGIN - 10.0))];
         let own = at(ORIGIN);
-        let mut since = SEND_INTERVAL;
-        let first = hunter.step(own, &mobs, 0, since, &NoGround);
-        assert!(matches!(first, Some(HuntAction::Move(_))));
-        assert!(x_of(first) < ORIGIN, "toward the nearer mob, west");
-        let step_m = SPEED_MPS * SEND_INTERVAL.as_secs_f32();
+        let since = SEND_INTERVAL;
+        let first = hunter.step(own, None, &mobs, 0, since, &NoGround);
+        let Some(HuntAction::Move { to, stop_m }) = first else {
+            panic!("a walk first: {first:?}");
+        };
         assert!(
-            (ORIGIN - x_of(first) - step_m).abs() < 0.01,
-            "at walking speed"
+            (to.x - (ORIGIN - 10.0)).abs() < 0.01 && (to.y - ORIGIN).abs() < 0.01,
+            "toward the nearer mob, west: {to:?}"
         );
-        let mut attacked_at = None;
-        for _ in 0..100 {
-            since += SEND_INTERVAL;
-            match hunter.step(own, &mobs, 0, since, &NoGround) {
-                Some(HuntAction::Move(_)) => {}
-                Some(HuntAction::Attack { at, yaw }) => {
-                    attacked_at = Some((at.x, yaw));
-                    break;
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        let (attacked_at, yaw) = attacked_at.expect("an attack in reach");
-        assert!((attacked_at - (ORIGIN - 10.0)).abs() <= REACH_M);
+        assert!((stop_m - REACH_M * STOP_SHARE).abs() < f32::EPSILON);
+        let walked = body(ORIGIN - 10.0 + REACH_M * STOP_SHARE);
+        let Some(HuntAction::Attack { yaw }) =
+            hunter.step(own, walked, &mobs, 0, since + SEND_INTERVAL, &NoGround)
+        else {
+            panic!("an attack in reach");
+        };
         assert!(
             (yaw - std::f32::consts::FRAC_PI_2).abs() < 0.01,
             "the mob is west: looking west, {yaw}"
         );
+        let since = since + SEND_INTERVAL;
         assert_eq!(
-            hunter.step(own, &mobs, 0, since + SEND_INTERVAL, &NoGround),
+            hunter.step(own, walked, &mobs, 0, since + SEND_INTERVAL, &NoGround),
             None,
             "the next attack waits for the interval"
         );
         assert!(matches!(
-            hunter.step(own, &mobs, 0, since + ATTACK_INTERVAL, &NoGround),
+            hunter.step(own, walked, &mobs, 0, since + ATTACK_INTERVAL, &NoGround),
             Some(HuntAction::Attack { .. })
         ));
     }
@@ -792,9 +787,9 @@ mod tests {
         let on_ledge =
             WorldPosition::from_metres(ORIGIN + 1.0, ORIGIN, HEIGHT + LEDGE_M).expect("finite");
         let mobs = [(MOB, on_ledge), (FAR_MOB, at(ORIGIN - 10.0))];
-        let first = hunter.step(at(ORIGIN), &mobs, 0, SEND_INTERVAL, &Flat);
+        let first = hunter.step(at(ORIGIN), None, &mobs, 0, SEND_INTERVAL, &Flat);
         assert!(
-            matches!(first, Some(HuntAction::Move(_))) && x_of(first) < ORIGIN,
+            x_of(first) < ORIGIN,
             "not the ledge mob 1 m east, the far one west: {first:?}"
         );
     }
@@ -805,8 +800,9 @@ mod tests {
         let own = at(ORIGIN);
         let mobs = [(MOB, at(ORIGIN + 1.0)), (FAR_MOB, at(ORIGIN - 30.0))];
         let mut since = SEND_INTERVAL;
-        let swing =
-            |hunter: &mut Hunter, since: Duration| hunter.step(own, &mobs, 0, since, &NoGround);
+        let swing = |hunter: &mut Hunter, since: Duration| {
+            hunter.step(own, None, &mobs, 0, since, &NoGround)
+        };
         for _ in 0..MAX_SWINGS_WITHOUT_HIT {
             assert!(matches!(
                 swing(&mut hunter, since),
@@ -826,13 +822,13 @@ mod tests {
         since += ATTACK_INTERVAL;
         let next = swing(&mut hunter, since);
         assert!(
-            matches!(next, Some(HuntAction::Move(_))) && x_of(next) < ORIGIN,
+            x_of(next) < ORIGIN,
             "after its swings without a hit it walks to the other mob: {next:?}"
         );
         since += LEAVE_MOB;
         let later = swing(&mut hunter, since);
         assert!(
-            matches!(later, Some(HuntAction::Move(_))) && x_of(later) > x_of(next),
+            matches!(later, Some(HuntAction::Attack { yaw }) if (yaw + std::f32::consts::FRAC_PI_2).abs() < 0.01),
             "later it may pick the mob again, back east: {later:?}"
         );
     }
@@ -840,13 +836,13 @@ mod tests {
     #[test]
     fn a_new_server_place_moves_the_bot() {
         let mut hunter = Hunter::new(settings(), 0);
-        hunter.step(at(ORIGIN), &[], 0, SEND_INTERVAL, &NoGround);
-        let pushed = at(ORIGIN - 5.0);
-        let next = hunter.step(pushed, &[], 0, SEND_INTERVAL * 2, &NoGround);
-        let step_m = SPEED_MPS * SEND_INTERVAL.as_secs_f32();
+        hunter.step(at(ORIGIN), None, &[], 0, SEND_INTERVAL, &NoGround);
+        let home = hunter.home().expect("a home");
+        let pushed = at(home[0] - 5.0);
+        let next = hunter.step(pushed, body(home[0]), &[], 0, SEND_INTERVAL * 2, &NoGround);
         assert!(
-            (x_of(next) - (ORIGIN - 5.0)).abs() <= step_m + 0.01,
-            "on from the server's place: {next:?}"
+            (x_of(next) - home[0]).abs() < 0.01,
+            "the server's new place counts over the body: back home from it, {next:?}"
         );
     }
 
@@ -854,7 +850,7 @@ mod tests {
     fn home_after(settings: &Arc<HuntSettings>, n: usize, own: WorldPosition) -> [f32; 2] {
         let mut hunter = Hunter::new(Arc::clone(settings), n);
         assert_eq!(hunter.home(), None, "no home before a position");
-        hunter.step(own, &[], 0, SEND_INTERVAL, &NoGround);
+        hunter.step(own, None, &[], 0, SEND_INTERVAL, &NoGround);
         hunter.home().expect("a home")
     }
 
@@ -862,11 +858,14 @@ mod tests {
     fn a_bot_without_a_mob_walks_to_its_home() {
         let mut hunter = Hunter::new(settings(), 0);
         let away = at(ORIGIN + 30.0);
-        assert!(x_of(hunter.step(away, &[], 0, SEND_INTERVAL, &NoGround)) < ORIGIN + 30.0);
+        assert!(x_of(hunter.step(away, None, &[], 0, SEND_INTERVAL, &NoGround)) < ORIGIN + 30.0);
         let [x, y] = home_after(&settings(), 0, at(ORIGIN));
         let home = WorldPosition::from_metres(x, y, HEIGHT).expect("finite");
         let mut waiting = Hunter::new(settings(), 0);
-        assert_eq!(waiting.step(home, &[], 0, SEND_INTERVAL, &NoGround), None);
+        assert_eq!(
+            waiting.step(home, None, &[], 0, SEND_INTERVAL, &NoGround),
+            None
+        );
     }
 
     #[test]
@@ -878,7 +877,7 @@ mod tests {
         });
         let mut hunter = Hunter::new(Arc::clone(&two), 0);
         let appeared = at(ORIGIN + 20.0);
-        hunter.step(appeared, &[], 0, SEND_INTERVAL, &NoGround);
+        hunter.step(appeared, None, &[], 0, SEND_INTERVAL, &NoGround);
         let home = hunter.home().expect("a home");
         assert!(
             (home[0] - ORIGIN).hypot(home[1] - ORIGIN) <= START_SPREAD_M + 0.01,
@@ -914,10 +913,11 @@ mod tests {
         let mobs = [(MOB, at(ORIGIN + 1.0))];
         let died = Duration::from_secs(10);
         let own = at(ORIGIN);
-        assert_eq!(hunter.step(own, &mobs, 1, died, &NoGround), None);
+        assert_eq!(hunter.step(own, None, &mobs, 1, died, &NoGround), None);
         assert_eq!(
             hunter.step(
                 own,
+                None,
                 &mobs,
                 1,
                 died + RESPAWN_WAIT - SEND_INTERVAL,
@@ -927,19 +927,19 @@ mod tests {
             "dead: no move, no attack"
         );
         assert_eq!(
-            hunter.step(own, &mobs, 1, died + RESPAWN_WAIT, &NoGround),
+            hunter.step(own, None, &mobs, 1, died + RESPAWN_WAIT, &NoGround),
             Some(HuntAction::Respawn)
         );
         let asked = died + RESPAWN_WAIT;
         assert_eq!(hunter.waiting_since(), Some(asked));
         assert_eq!(
-            hunter.step(own, &mobs, 1, asked + SEND_INTERVAL, &NoGround),
+            hunter.step(own, None, &mobs, 1, asked + SEND_INTERVAL, &NoGround),
             None,
             "waits for the server's place"
         );
         let respawn_point = at(ORIGIN + RESPAWN_POINT_M);
         assert_eq!(
-            hunter.step(respawn_point, &mobs, 1, asked * 2, &NoGround),
+            hunter.step(respawn_point, None, &mobs, 1, asked * 2, &NoGround),
             None
         );
         assert_eq!((hunter.lived_again(), hunter.waiting_since()), (1, None));
@@ -953,14 +953,14 @@ mod tests {
         let own = at(ORIGIN);
         hunter.saw_own_life(true, login);
         assert_eq!(
-            hunter.step(own, &mobs, 0, login, &NoGround),
+            hunter.step(own, None, &mobs, 0, login, &NoGround),
             None,
             "dead: no attack"
         );
         let asked = login + RESPAWN_WAIT;
         hunter.saw_own_life(true, asked);
         assert_eq!(
-            hunter.step(own, &mobs, 0, asked, &NoGround),
+            hunter.step(own, None, &mobs, 0, asked, &NoGround),
             Some(HuntAction::Respawn)
         );
         hunter.saw_own_life(true, asked + SEND_INTERVAL);
@@ -968,7 +968,7 @@ mod tests {
         let respawn_point = at(ORIGIN + RESPAWN_POINT_M);
         hunter.saw_own_life(false, asked * 2);
         assert_eq!(
-            hunter.step(respawn_point, &mobs, 0, asked * 2, &NoGround),
+            hunter.step(respawn_point, None, &mobs, 0, asked * 2, &NoGround),
             None
         );
         assert_eq!((hunter.lived_again(), hunter.waiting_since()), (1, None));
@@ -980,7 +980,7 @@ mod tests {
         for since in [SEND_INTERVAL, SEND_INTERVAL + RESPAWN_WAIT * 2] {
             hunter.saw_own_life(false, since);
             assert_ne!(
-                hunter.step(at(ORIGIN), &[], 0, since, &NoGround),
+                hunter.step(at(ORIGIN), None, &[], 0, since, &NoGround),
                 Some(HuntAction::Respawn),
                 "alive: no respawn request"
             );

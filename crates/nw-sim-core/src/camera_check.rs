@@ -260,6 +260,16 @@ pub struct CameraCheck {
     was_resting: bool,
 }
 
+/// What a [`CameraCheck`] learned of the client's camera: its boom, its last boom, its zoom and
+/// the steady records toward the zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraLearning {
+    boom_m: Option<f32>,
+    last_boom_m: Option<f32>,
+    steady_records: u8,
+    zoom_m: Option<f32>,
+}
+
 impl Default for CameraCheck {
     fn default() -> Self {
         Self {
@@ -346,6 +356,25 @@ impl CameraCheck {
             zoom_m: self.zoom_m,
             ..Self::default()
         };
+    }
+
+    /// What it learned of the client's camera so far.
+    pub const fn learning(&self) -> CameraLearning {
+        CameraLearning {
+            boom_m: self.boom_m,
+            last_boom_m: self.last_boom_m,
+            steady_records: self.steady_records,
+            zoom_m: self.zoom_m,
+        }
+    }
+
+    /// Goes back to what it had learned at `learning`: the records since then teach it nothing
+    /// of the boom and the zoom (a jump's: [`crate::tracking::TrackedBody::record`]).
+    pub const fn keep_learning(&mut self, learning: CameraLearning) {
+        self.boom_m = learning.boom_m;
+        self.last_boom_m = learning.last_boom_m;
+        self.steady_records = learning.steady_records;
+        self.zoom_m = learning.zoom_m;
     }
 
     /// The boom the check holds, once a camera fitted.

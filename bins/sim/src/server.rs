@@ -107,6 +107,13 @@ const HANDOFF_QUEUE: usize = 1024;
 /// ([`waiting`]): a border crowd's offers go first, and the tick still gets its turn (a take
 /// is about 0.04 ms, so a full burst of both is about 1 ms of a 33 ms tick).
 const HANDOFF_BURST: usize = 16;
+/// Most input batches the loop takes before one wait ([`waiting_inputs`]). The gateways send a
+/// batch each 10 ms and a long tick (over 33 ms, half the ticks of the VM bot run of
+/// 2026-11-30) gave the loop one batch a round, about one a tick: the inputs waited up to 30
+/// minutes behind each other, and a player's leave behind its old inputs. A record takes some
+/// 10 us (the real-level measure `input_records_cost_on_the_real_open_world`), so a burst of
+/// batches is a few milliseconds of a tick.
+const INPUT_BURST: usize = 64;
 /// Output batches that may wait for NATS (one per gateway per tick); more are dropped and
 /// counted, so a NATS outage never sends minutes of old bundles.
 pub const OUTPUT_QUEUE: usize = 256;
@@ -382,6 +389,13 @@ fn waiting<T>(queue: &mut mpsc::Receiver<T>, most: usize) -> impl Iterator<Item 
     std::iter::from_fn(|| queue.try_recv().ok()).take(most)
 }
 
+/// The input batches that wait in `inputs` now, at most [`INPUT_BURST`], in their order.
+fn waiting_inputs(
+    inputs: &mut nw_bus::Subscription<InputBatch>,
+) -> impl Iterator<Item = Result<nw_bus::Incoming<InputBatch>, nw_bus::BusError>> + '_ {
+    std::iter::from_fn(|| inputs.try_next()).take(INPUT_BURST)
+}
+
 /// The subscriptions of one sim.
 struct Inbox {
     admits: nw_bus::Subscription<Admit>,
@@ -625,6 +639,12 @@ pub async fn serve(
         for answer in waiting(&mut answers, HANDOFF_BURST) {
             state.handoff_done(answer);
         }
+        for batch in waiting_inputs(&mut inbox.inputs) {
+            match batch {
+                Ok(batch) => state.inputs(batch.message),
+                Err(error) => tracing::warn!(%error, "bad input batch"),
+            }
+        }
         tokio::select! {
             () = &mut shutdown => break,
             Some(admit) = inbox.admits.next() => match admit {
@@ -735,6 +755,7 @@ impl Loop {
     /// Adds the player of an admit. A position, an item list, quests or a progression of this
     /// sim that is still waiting to be saved is newer than the database, so it wins.
     fn admit(&mut self, admit: Incoming<Admit>) {
+        self.take_over(&admit.message);
         let mut message = admit.message.clone();
         if let Some(unsaved) = self.queue.latest(message.character) {
             let [x, y, z] = unsaved.metres();
@@ -782,6 +803,28 @@ impl Loop {
         };
         self.reply(admit, reply);
         self.count_players();
+    }
+
+    /// A login of a character whose player is still here on another connection takes the
+    /// player over: the old session is saved and removed, its client gets the retail kick and
+    /// its gateway closes it, as a GM kick does ([`Removal::Kick`]). The user's rule
+    /// (2026-11-30); the retail rule is Unknown. Without it a client that crashed was refused
+    /// ([`WorldError::CharacterInWorld`]) until its old connection timed out (VM 2026-11-30
+    /// 08:07Z kill, refused at 08:09:10Z, in at 08:10:09Z). The save goes first, so the admit
+    /// takes the old session's newest position, items, quests and progression.
+    fn take_over(&mut self, arrival: &Admit) {
+        if !arrival.login {
+            return;
+        }
+        let Some(entity) = self.world.number_of_character(arrival.character) else {
+            return;
+        };
+        if self.world.connection_of(entity).as_ref() == Some(&arrival.connection) {
+            return;
+        }
+        tracing::info!(character = %arrival.character, "a login takes over the character's session");
+        self.remove_player(entity, Removal::Kick);
+        self.social_left(arrival.character);
     }
 
     /// Answers a request from its own task, so a slow NATS link never stops the tick.
@@ -1196,8 +1239,7 @@ impl Loop {
             metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
             return;
         };
-        self.world
-            .travel_input(connection, &input.records, self.now_ms());
+        self.world.travel_input(connection, &input.records);
         // The mount keys first: a dash or a ride changes the speeds the move takes.
         self.world
             .mount_input(connection, &input.records, self.now_ms());
@@ -1918,18 +1960,26 @@ impl Loop {
         });
     }
 
-    /// Writes the world audit rows since the last call (GM commands, flags) in a task. A refused
-    /// batch is lost and logged.
+    /// Writes the world audit rows since the last call (GM commands, flags) and the players'
+    /// summed coin and item changes by reason in a task. A refused batch is lost and logged.
     fn write_audit(&mut self, now_ms: u64) {
         let rows = self.world.take_audit_rows(now_ms);
-        if rows.is_empty() {
+        let changes = self.world.take_economy_changes(now_ms);
+        if rows.is_empty() && changes.is_empty() {
             return;
         }
         let world = self.db.clone();
         let sim = self.settings.sim_id.to_string();
         tokio::spawn(async move {
-            if let Err(error) = insert_world_audit(&world, &sim, &rows).await {
+            if !rows.is_empty()
+                && let Err(error) = insert_world_audit(&world, &sim, &rows).await
+            {
                 tracing::error!(%error, rows = rows.len(), "world audit rows lost");
+            }
+            if !changes.is_empty()
+                && let Err(error) = nw_db::insert_economy_changes(&world, &sim, &changes).await
+            {
+                tracing::error!(%error, rows = changes.len(), "economy change rows lost");
             }
         });
     }
@@ -2494,6 +2544,27 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             .collect(),
         done: quests.done.clone(),
     }
+}
+
+/// The whole state of the character of `departure` taken at `taken_at_ms`, as its item and
+/// progression saves store it, for an economy change that stores it in its own transaction
+/// ([`nw_db::CharacterSave`]); `None` for a departure without items or progression (the
+/// tutorial).
+pub(crate) fn character_save(
+    departure: &Departure,
+    taken_at_ms: u64,
+) -> Option<nw_db::CharacterSave> {
+    Some(nw_db::CharacterSave {
+        character: departure.character,
+        items: saved_items(departure.items.as_ref()?),
+        inventory: departure
+            .inventory
+            .as_ref()
+            .map(saved_inventory)
+            .unwrap_or_default(),
+        progression: saved_progression(departure.progression.as_ref()?, taken_at_ms),
+        taken_at_ms,
+    })
 }
 
 /// The progression as the database stores it, taken at unix ms `taken_at_ms`.
@@ -3881,14 +3952,6 @@ mod tests {
                 gateway.bundle_from(sim.id(), CONNECTION).await,
                 vec![CONNECTION]
             );
-            let again = Admit {
-                connection: gateway.connection(CONNECTION + 1),
-                ..first
-            };
-            assert!(matches!(
-                admit(&bus, world_id, sim.id(), &again).await,
-                AdmitReply::Refused { .. }
-            ));
             let left = SimInput::Left {
                 connection: gateway.connection(CONNECTION),
             };
@@ -4004,6 +4067,44 @@ mod tests {
                     done: vec![DONE_QUEST.to_owned()],
                 })
             );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_login_of_a_character_takes_its_session_over() {
+        /// The connection of the second login.
+        const SECOND_CONNECTION: u64 = CONNECTION + 1;
+        with_databases(async |db| {
+            let ada = character(db).await;
+            let bus = test_bus().await;
+            let world_id = Uuid::new_v4();
+            let mut gateway = TestGateway::start(&bus, world_id, true).await;
+            let sim = Running::start(&bus, settings(world_id, "sim"), db).await;
+            let first = admit_at(gateway.connection(CONNECTION), ada, BORDER_X);
+            admit(&bus, world_id, sim.id(), &first).await;
+            gateway.bundle_from(sim.id(), CONNECTION).await;
+            let second = Admit {
+                entity: SECOND_CONNECTION,
+                ..admit_at(gateway.connection(SECOND_CONNECTION), ada, BORDER_X)
+            };
+            assert_eq!(
+                admit(&bus, world_id, sim.id(), &second).await,
+                AdmitReply::Admitted
+            );
+            let closed = gateway
+                .until(|output| match output {
+                    GatewayOutput::Close { connection } => Some(connection),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(closed, CONNECTION, "the old session closes");
+            assert_eq!(
+                gateway.bundle_from(sim.id(), SECOND_CONNECTION).await,
+                vec![SECOND_CONNECTION],
+                "the new login plays"
+            );
+            sim.stop().await;
         })
         .await;
     }

@@ -88,6 +88,7 @@ use std::collections::HashMap;
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
+use super::gear::ItemReason;
 use super::outpost_rush::{TEAMS, TRENCH_FOLDER, VERTICAL_FOLDER, team_scores};
 use super::outpost_rush_doors::ISLAND_FOLDER;
 use super::outpost_rush_events::NO_NUMBER;
@@ -524,7 +525,11 @@ impl SimWorld {
             .get_mut::<Player>(entity)
             .and_then(|mut player| {
                 let gear = player.gear.as_mut()?;
-                Some(gear.take_as(kind.stone, ONE, nw_messages::items::SYNC_CRAFT_USED))
+                Some(gear.take_as(
+                    kind.stone,
+                    (ONE, nw_messages::items::SYNC_CRAFT_USED),
+                    ItemReason::Pvp,
+                ))
             })
             .unwrap_or(false);
         if !taken {

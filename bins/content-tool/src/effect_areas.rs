@@ -54,6 +54,9 @@ const SOURCE: &str = "content-tool effect-areas (game paks and content bundle)";
 const SLICES_FOLDER: &str = "slices/";
 /// The extension of a spell slice's pak entry.
 const DYNAMIC_SLICE_EXTENSION: &str = ".dynamicslice";
+/// The slices [`read_slices`] parses at one time: `read_each` keeps every parsed slice of its
+/// call until it returns, and all the open world's slices at once took more than 28 GB.
+const SLICES_PER_READ: usize = 2048;
 
 /// A failed build.
 #[derive(Debug, thiserror::Error)]
@@ -271,12 +274,14 @@ fn read_slices(
     paths: &[String],
     mut visit: impl FnMut(&str, &Element) -> Result<(), EffectAreasBuildError>,
 ) -> Result<(), EffectAreasBuildError> {
-    for (path, read) in index.read_each(paths, |path, bytes| stream_of(path, &bytes)) {
-        let root = read.map_err(|source| EffectAreasBuildError::Pak {
-            path: path.clone(),
-            source,
-        })??;
-        visit(&path, &root)?;
+    for batch in paths.chunks(SLICES_PER_READ) {
+        for (path, read) in index.read_each(batch, |path, bytes| stream_of(path, &bytes)) {
+            let root = read.map_err(|source| EffectAreasBuildError::Pak {
+                path: path.clone(),
+                source,
+            })??;
+            visit(&path, &root)?;
+        }
     }
     Ok(())
 }

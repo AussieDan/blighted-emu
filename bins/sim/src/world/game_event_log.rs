@@ -39,10 +39,12 @@ use nw_messages::{
     MAX_GAME_EVENTS, MemberState, ReplicatedList, RewardItem,
 };
 
+use super::gear::ItemReason;
 use super::quest_objects::grant;
 use super::seasons::{SEASON_PASS, SeasonEvent};
 use super::status_effects::GainKind;
 use super::tradeskill::{AZOTH_CURRENCY, ONE_FIRING};
+use super::wallet::CoinReason;
 use super::{Player, SimWorld, unix_ns};
 use crate::objectives::Event;
 
@@ -244,7 +246,11 @@ impl SimWorld {
                 experience: reward.experience,
                 ..Reward::default()
             };
-            grant(&mut player, &wallet, &content.gameplay);
+            grant(
+                &mut player,
+                (&wallet, CoinReason::GameEvent),
+                &content.gameplay,
+            );
         }
         let gains = [
             (PVP_XP, GainKind::Progression, reward.pvp_xp),
@@ -264,7 +270,9 @@ impl SimWorld {
         let items = reward
             .item
             .clone()
-            .map(|item| self.give_loot_listed(number, vec![item], self.server_ms))
+            .map(|item| {
+                self.give_loot_listed(number, vec![item], ItemReason::GameEvent, self.server_ms)
+            })
             .unwrap_or_default();
         let granted = GrantedEvent {
             coins: reward.coins,

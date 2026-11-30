@@ -32,13 +32,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nw_capture::decode::INLINE_UUID_CLASS;
 use nw_capture::{Decoder, SERVER_TO_CLIENT, ledger_records};
 use nw_content::Tables;
+use nw_content::ftue_entities::{FACET_LEN, GDE_REF_LEN, facet_of};
 use nw_content::ids::vitals_ids;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::{
-    ALC_TYPE_INDEX, AssetId, BodyCodec, BundleMember, BundlePayload, GDE_METADATA_COMPONENT,
-    GDE_METADATA_TYPE_INDEX, MemberState, PAPERDOLL_TYPE_INDEX, PLAYER_SLICE_ASSET,
-    REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, ReplicatedStateBundle, VITALS_TYPE_INDEX, Writer,
+    ALC_TYPE_INDEX, AssetId, BodyCodec, BundleMember, BundlePayload, DAMAGE_RECEIVER_TYPE_INDEX,
+    GDE_METADATA_COMPONENT, GDE_METADATA_TYPE_INDEX, MemberState, ON_DAMAGE_TYPE_INDEX,
+    OnDamageMsg, PAPERDOLL_TYPE_INDEX, PLAYER_SLICE_ASSET, POSITION_IN_THE_WORLD_TYPE_INDEX,
+    REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, ReplicatedStateBundle, VITALS_TYPE_INDEX,
+    WorldPosition, Writer,
 };
 use nw_reflect::{TypeId, decode_type_id};
 use serde::{Deserialize, Serialize};
@@ -330,8 +333,12 @@ pub struct MemberForm {
 pub struct FirstForm {
     /// The asset sub id of the spawn card.
     pub sub_id: u32,
-    /// The component of the `ALCReplicatedState`.
-    pub alc_component: u64,
+    /// The component of the `ALCReplicatedState`; `None` for a mob placed by its
+    /// `PositionInTheWorldReplicatedState` alone (a totem: `Lost_Totem_60` of
+    /// `0716_0101_malevolentofferings`).
+    pub alc_component: Option<u64>,
+    /// The component of the `PositionInTheWorldReplicatedState` of a mob with no ALC state.
+    pub position_component: Option<u64>,
     /// The component of the vitals state.
     pub vitals_component: u64,
     /// The other members.
@@ -409,10 +416,41 @@ pub struct PrefabCounts {
     /// The paperdoll changes right after the card, by form.
     #[serde(with = "pairs")]
     pub drawn: BTreeMap<MemberForm, FormCounts>,
+    /// What retail did with the prefab ([`Behaviour`]).
+    #[serde(default)]
+    pub behaviour: Behaviour,
+}
+
+/// What retail did with the entities of one prefab while they were in view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Behaviour {
+    /// Entities with a `DamageReceiverComponentReplicatedState` whose health fell below the
+    /// health of their card (a hit, or a death). An entity without one is not counted: an object
+    /// that carries its owner's vitals shows its owner's health (the standing `Dryad_Siren`
+    /// objects of the siren boss, no damage receiver, health falling with the boss's).
+    #[serde(default)]
+    pub hurt: u32,
+    /// Hits on the own player (`OnDamage`, type 3601) that named one of its entities as the
+    /// attacker.
+    #[serde(default)]
+    pub struck: u32,
+    /// Entities with a later `PositionInTheWorldReplicatedState` at another place than their
+    /// card's.
+    #[serde(default)]
+    pub moved: u32,
+}
+
+impl Behaviour {
+    fn add(&mut self, other: Self) {
+        self.hurt = self.hurt.saturating_add(other.hurt);
+        self.struck = self.struck.saturating_add(other.struck);
+        self.moved = self.moved.saturating_add(other.moved);
+    }
 }
 
 impl PrefabCounts {
     fn merge(&mut self, other: Self) {
+        self.behaviour.add(other.behaviour);
         for (form, counts) in other.first {
             self.first.entry(form).or_default().merge(counts);
         }
@@ -453,8 +491,12 @@ pub fn scan_ledger(bytes: &[u8]) -> LedgerTally {
         }
         if record.direction == SERVER_TO_CLIENT {
             for delivered in &output.envelopes {
-                if delivered.envelope.type_index() == Some(REPLICATED_STATE_BUNDLE_TYPE_INDEX) {
-                    scan.bundle(record.context, &delivered.envelope.body);
+                match delivered.envelope.type_index() {
+                    Some(REPLICATED_STATE_BUNDLE_TYPE_INDEX) => {
+                        scan.bundle(record.context, &delivered.envelope.body);
+                    }
+                    Some(ON_DAMAGE_TYPE_INDEX) => scan.damage(&delivered.envelope.body),
+                    _ => {}
                 }
             }
         }
@@ -476,6 +518,14 @@ struct LiveMob {
     card_ms: u64,
     /// Its first paperdoll change was seen, or came too late.
     drawn: bool,
+    /// The health of its card, when the card has a damage receiver ([`Behaviour::hurt`]).
+    card_health: Option<f32>,
+    /// The place of its card's position state.
+    card_place: Option<WorldPosition>,
+    /// Its health fell below `card_health`.
+    hurt: bool,
+    /// A later position state put it at another place.
+    moved: bool,
 }
 
 /// The scan of one ledger.
@@ -483,12 +533,25 @@ struct LiveMob {
 struct LedgerScan {
     /// Mobs in view, by connection context and slot.
     live: HashMap<(u64, u16), LiveMob>,
+    /// The prefab of each mob card seen, by the facet entity of its `GdeRef`.
+    facets: HashMap<[u8; FACET_LEN], PrefabKey>,
     tally: LedgerTally,
     /// The time of the record being read (ledger ms).
     now_ms: u64,
 }
 
 impl LedgerScan {
+    /// One hit on the own player: its attacker's prefab struck.
+    fn damage(&mut self, body: &[u8]) {
+        let Ok(damage) = OnDamageMsg::decode(body) else {
+            return;
+        };
+        if let Some(key) = self.facets.get(&damage.u64_c.to_be_bytes()) {
+            let behaviour = &mut self.tally.prefabs.entry(*key).or_default().behaviour;
+            behaviour.struck = behaviour.struck.saturating_add(1);
+        }
+    }
+
     /// One server bundle: its stopped slots first, then its groups.
     fn bundle(&mut self, context: u64, body: &[u8]) {
         let Ok(bundle) = ReplicatedStateBundle::decode(body) else {
@@ -568,6 +631,9 @@ impl LedgerScan {
             let fresh = group.members.iter().any(|member| {
                 matches!(&member.state, Some(MemberState::Alc(alc)) if alc.is_fresh_card())
             });
+            if let Some(gde_ref) = group.card_gde_ref() {
+                self.facets.insert(facet_of(&gde_ref), key);
+            }
             self.live.insert(
                 slot,
                 LiveMob {
@@ -575,9 +641,39 @@ impl LedgerScan {
                     dead: false,
                     card_ms: self.now_ms,
                     drawn: !fresh,
+                    card_health: group
+                        .members
+                        .iter()
+                        .any(|member| member.class == DAMAGE_RECEIVER_TYPE_INDEX)
+                        .then(|| group.health())
+                        .flatten(),
+                    card_place: group.place(),
+                    hurt: false,
+                    moved: false,
                 },
             );
             return;
+        }
+        let Some(mob) = self.live.get_mut(&slot) else {
+            return;
+        };
+        let hurt = !mob.hurt
+            && group
+                .health()
+                .zip(mob.card_health)
+                .is_some_and(|(health, card)| health < card);
+        let moved = !mob.moved
+            && group
+                .place()
+                .zip(mob.card_place)
+                .is_some_and(|(place, card)| place != card);
+        if hurt || moved {
+            mob.hurt |= hurt;
+            mob.moved |= moved;
+            let key = mob.key;
+            let behaviour = &mut self.tally.prefabs.entry(key).or_default().behaviour;
+            behaviour.hurt = behaviour.hurt.saturating_add(u32::from(hurt));
+            behaviour.moved = behaviour.moved.saturating_add(u32::from(moved));
         }
         let Some(mob) = self.live.get_mut(&slot) else {
             return;
@@ -623,10 +719,19 @@ fn first_group(
     group: &WalkedGroup,
     payload: &[u8],
 ) -> Option<(PrefabKey, FirstForm, Vec<Vec<u8>>)> {
+    // A mob moves by its ALC state; one that stands (a totem) has its place alone.
     let alc = group
         .members
         .iter()
-        .position(|member| member.class == ALC_TYPE_INDEX)?;
+        .position(|member| member.class == ALC_TYPE_INDEX);
+    let position = group
+        .members
+        .iter()
+        .position(|member| member.class == POSITION_IN_THE_WORLD_TYPE_INDEX)
+        .filter(|_| alc.is_none());
+    if alc.is_none() && position.is_none() {
+        return None;
+    }
     let (vitals, vitals_id) = group
         .members
         .iter()
@@ -651,7 +756,8 @@ fn first_group(
     };
     let form = FirstForm {
         sub_id: asset.sub_id,
-        alc_component: group.members[alc].component,
+        alc_component: alc.map(|alc| group.members[alc].component),
+        position_component: position.map(|position| group.members[position].component),
         vitals_component: group.members[vitals].component,
         rest,
     };
@@ -817,14 +923,35 @@ impl WalkedGroup {
             })
     }
 
-    fn sets_zero_health(&self) -> bool {
-        self.members.iter().any(|member| match &member.state {
-            Some(MemberState::Vitals(vitals)) => vitals
-                .slot_0
-                .and_then(|slot| slot.health_amount)
-                .is_some_and(|health| health <= DEAD_HEALTH),
-            _ => false,
+    /// The `GdeRef` of the spawn card in the group.
+    fn card_gde_ref(&self) -> Option<[u8; GDE_REF_LEN]> {
+        self.members
+            .iter()
+            .filter(|member| member.is_card())
+            .find_map(|member| match &member.state {
+                Some(MemberState::GdeMetadata(card)) => card.gde_ref,
+                _ => None,
+            })
+    }
+
+    /// The health its vitals state sets.
+    fn health(&self) -> Option<f32> {
+        self.members.iter().find_map(|member| match &member.state {
+            Some(MemberState::Vitals(vitals)) => vitals.slot_0.and_then(|slot| slot.health_amount),
+            _ => None,
         })
+    }
+
+    /// The place its position state sets.
+    fn place(&self) -> Option<WorldPosition> {
+        self.members.iter().find_map(|member| match &member.state {
+            Some(MemberState::Position(state)) => state.position,
+            _ => None,
+        })
+    }
+
+    fn sets_zero_health(&self) -> bool {
+        self.health().is_some_and(|health| health <= DEAD_HEALTH)
     }
 }
 
@@ -923,7 +1050,7 @@ fn is_card_start(payload: &[u8], at: usize) -> bool {
 }
 
 /// One state of a table entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberEntry {
     /// The component index.
     pub component: u64,
@@ -934,7 +1061,7 @@ pub struct MemberEntry {
 }
 
 /// One entry of the table: one vitals id and asset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefabEntry {
     /// The `vitalsId`.
     pub vitals_id: u32,
@@ -944,8 +1071,12 @@ pub struct PrefabEntry {
     pub asset: String,
     /// The asset sub id.
     pub sub_id: u32,
-    /// The component of the `ALCReplicatedState`.
-    pub alc_component: u64,
+    /// The component of the `ALCReplicatedState`; none for a mob with no ALC state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alc_component: Option<u64>,
+    /// The component of the `PositionInTheWorldReplicatedState` of a mob with no ALC state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_component: Option<u64>,
     /// The component of the vitals state.
     pub vitals_component: u64,
     /// The other states of the most common first group.
@@ -954,9 +1085,13 @@ pub struct PrefabEntry {
     pub death_members: Vec<MemberEntry>,
     /// The paperdoll states of the most common change right after the card; empty when none was
     /// seen.
+    #[serde(default)]
     pub drawn_members: Vec<MemberEntry>,
     /// First groups seen.
     pub seen: u32,
+    /// What retail did with its entities; zero in a table made before it was counted.
+    #[serde(default)]
+    pub behaviour: Behaviour,
     /// Classes of the members left out of `first_members` and `death_members`.
     pub skipped_classes: Vec<u64>,
 }
@@ -1008,6 +1143,7 @@ impl PrefabTable {
                     asset: hex::encode(key.asset),
                     sub_id: first_form.sub_id,
                     alc_component: first_form.alc_component,
+                    position_component: first_form.position_component,
                     vitals_component: first_form.vitals_component,
                     first_members: member_entries(&first_form.rest, first),
                     death_members: death
@@ -1020,6 +1156,7 @@ impl PrefabTable {
                         .first
                         .values()
                         .fold(0, |seen, form| seen.saturating_add(form.seen)),
+                    behaviour: counts.behaviour,
                     skipped_classes: skipped,
                 })
             })
@@ -1059,6 +1196,42 @@ pub fn vitals_names(tables: &Tables) -> HashMap<u32, String> {
             .or_insert_with(|| id.to_owned());
     }
     names
+}
+
+/// Adds to `entries` each entry of `earlier` (the table the scan replaces) whose vitals id and
+/// asset no scanned ledger showed, and gives those added. The ledgers of a capture can leave the
+/// capture folders after a scan (20 vitals ids of the 2026-11-23 table, `Wolf_Black_51` seen 59
+/// times among them, are in no ledger of the capture folders of 2026-11-30, read with the miner
+/// of 2026-11-17 or of 2026-11-30), and a retail kind seen once stays a retail kind.
+pub fn keep_unseen(entries: &mut Vec<PrefabEntry>, earlier: Vec<PrefabEntry>) -> Vec<PrefabEntry> {
+    let scanned: HashSet<(u32, String)> = entries
+        .iter()
+        .map(|entry| (entry.vitals_id, entry.asset.clone()))
+        .collect();
+    let kept: Vec<PrefabEntry> = earlier
+        .into_iter()
+        .filter(|entry| !scanned.contains(&(entry.vitals_id, entry.asset.clone())))
+        .collect();
+    entries.extend(kept.iter().cloned());
+    entries
+        .sort_by(|left, right| (left.vitals_id, &left.asset).cmp(&(right.vitals_id, &right.asset)));
+    kept
+}
+
+/// The entries of the table file at `path`; none when there is no file.
+///
+/// # Errors
+///
+/// Returns [`MobPrefabsError`] when the file cannot be read or is not the table.
+pub fn read_entries(path: &Path) -> Result<Vec<PrefabEntry>, MobPrefabsError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(MobPrefabsError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 /// Writes the entries as a JSON array, making the folder when needed.
@@ -1340,6 +1513,117 @@ mod tests {
         }
     }
 
+    /// What retail did with a standing prefab: a later lower health counts as hurt only through
+    /// a damage receiver (an object that carries its boss's vitals shows the boss's health), a
+    /// later place counts as a move, and a hit on the own player that names its card's facet
+    /// entity counts as a strike.
+    #[test]
+    fn a_prefab_s_hurts_moves_and_strikes_are_counted() {
+        const POSITION_COMPONENT: u64 = 3;
+        const GDE_REF: [u8; GDE_REF_LEN] = [7; GDE_REF_LEN];
+        const HIT: f32 = 10.0;
+        let place = |x: f32| {
+            member(
+                POSITION_COMPONENT,
+                MemberState::Position(nw_messages::PositionInTheWorldReplicatedState {
+                    position: WorldPosition::from_metres(x, 2.0, 3.0),
+                    ..nw_messages::PositionInTheWorldReplicatedState::default()
+                }),
+            )
+        };
+        let card_with_ref = member(
+            GDE_METADATA_COMPONENT,
+            MemberState::GdeMetadata(GdeMetadataReplicatedState {
+                asset: Some(asset()),
+                gde_ref: Some(GDE_REF),
+            }),
+        );
+        let standing = |receiver: bool| -> Vec<Vec<u8>> {
+            let mut members = vec![card_with_ref.clone(), place(1.0), vitals(HEALTH)];
+            if receiver {
+                members.push(damage_receiver());
+            }
+            members.iter().map(bytes).collect()
+        };
+        let later: Vec<Vec<u8>> = [place(4.0), vitals(HEALTH - HIT)]
+            .iter()
+            .map(bytes)
+            .collect();
+        let mut scan = LedgerScan::default();
+        scan.payload(CONTEXT, &payload(&[(INTEREST, standing(true))]));
+        scan.payload(CONTEXT, &payload(&[(INTEREST, later.clone())]));
+        let hit = OnDamageMsg {
+            head_a: 0,
+            head_b: 0,
+            u64_c: u64::from_be_bytes(facet_of(&GDE_REF)),
+            raw_2: [0; 2],
+            u32_d: 0,
+            triple: [0; 3],
+            items: Vec::new(),
+        };
+        scan.damage(&hit.encode().expect("hit"));
+        let entries = entries_of(scan);
+        assert_eq!(
+            entries[0].behaviour,
+            Behaviour {
+                hurt: 1,
+                struck: 1,
+                moved: 1
+            }
+        );
+        let mut scan = LedgerScan::default();
+        scan.payload(CONTEXT, &payload(&[(INTEREST, standing(false))]));
+        scan.payload(CONTEXT, &payload(&[(INTEREST, later)]));
+        assert_eq!(entries_of(scan)[0].behaviour.hurt, 0, "no damage receiver");
+    }
+
+    /// A full scan keeps the entries of the table before whose kinds no ledger shows now, and
+    /// the scanned entries replace the others.
+    #[test]
+    fn a_scan_keeps_the_kinds_no_ledger_shows_now() {
+        let mut scan = LedgerScan::default();
+        scan.payload(CONTEXT, &payload(&[(INTEREST, first_group())]));
+        let mut entries = entries_of(scan);
+        let mut stale = entries[0].clone();
+        stale.seen = 99;
+        let mut gone = entries[0].clone();
+        gone.vitals_id = SAILOR_VITALS + 1;
+        let kept = keep_unseen(&mut entries, vec![stale, gone.clone()]);
+        assert_eq!(kept, vec![gone]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seen, 1, "the scan's entry replaces the old one");
+    }
+
+    /// A mob card with no ALC state and a position state (retail `Lost_Totem_60`) gives an
+    /// entry placed by that state; one with neither gives none.
+    #[test]
+    fn a_first_group_without_an_alc_state_gives_an_entry_placed_by_its_position() {
+        const POSITION_COMPONENT: u64 = 3;
+        let place = member(
+            POSITION_COMPONENT,
+            MemberState::Position(nw_messages::PositionInTheWorldReplicatedState {
+                position: nw_messages::WorldPosition::from_metres(1.0, 2.0, 3.0),
+                ..nw_messages::PositionInTheWorldReplicatedState::default()
+            }),
+        );
+        let standing: Vec<Vec<u8>> = [card(asset()), place, vitals(HEALTH)]
+            .iter()
+            .map(bytes)
+            .collect();
+        let mut scan = LedgerScan::default();
+        scan.payload(CONTEXT, &payload(&[(INTEREST, standing)]));
+        let entries = entries_of(scan);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].alc_component, entries[0].position_component),
+            (None, Some(POSITION_COMPONENT))
+        );
+        let placeless: Vec<Vec<u8>> = [card(asset()), vitals(HEALTH)].iter().map(bytes).collect();
+        let mut scan = LedgerScan::default();
+        scan.payload(CONTEXT, &payload(&[(INTEREST, placeless)]));
+        assert!(entries_of(scan).is_empty());
+    }
+
     #[test]
     fn a_first_group_gives_an_entry_with_the_other_members_by_component() {
         let mut scan = LedgerScan::default();
@@ -1351,7 +1635,8 @@ mod tests {
                 vitals_name: Some(SAILOR_NAME.to_owned()),
                 asset: SAILOR_ASSET.to_owned(),
                 sub_id: DYNAMIC_SLICE_SUB_ID,
-                alc_component: ALC_COMPONENT,
+                alc_component: Some(ALC_COMPONENT),
+                position_component: None,
                 vitals_component: VITALS_COMPONENT,
                 first_members: vec![
                     entry(DAMAGE_COMPONENT, &damage_receiver()),
@@ -1363,6 +1648,7 @@ mod tests {
                 death_members: Vec::new(),
                 drawn_members: Vec::new(),
                 seen: 1,
+                behaviour: Behaviour::default(),
                 skipped_classes: Vec::new(),
             }]
         );

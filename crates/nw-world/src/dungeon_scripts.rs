@@ -511,6 +511,11 @@ pub struct Encounter {
     /// (stronghold siren 4, morgaine 4, the remnant 3).
     #[serde(default)]
     pub objectives_component: Option<u64>,
+    /// The schedule its spawner spawns in (the spawner's schedule constraint); `None` when it
+    /// spawns at any time. Observed: each world boss encounter's spawner names its boss's
+    /// schedule (`WorldBoss_SpawnGroup_BRIGHTWOOD_Admiral2` `Admiral2`).
+    #[serde(default)]
+    pub schedule: Option<crate::level_script::ScheduleConstraint>,
 }
 
 /// The name of the root task container (`ConsecutiveTaskContainer`, lower-case CRC-32

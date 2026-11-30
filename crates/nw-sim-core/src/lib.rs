@@ -31,7 +31,7 @@ pub use cells::{
 pub use character::{Character, CharacterInput, Intent, MountPace, MountPaces, Posture};
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,
-    mob_hit, mob_max_health, player_hit, player_max_health, weapon_damage_scale,
+    mob_base_hit, mob_hit, mob_max_health, player_hit, player_max_health, weapon_damage_scale,
 };
 pub use equip_load::{EquipLoad, EquipLoadLimits};
 pub use footing::{Footing, WaterDepth};
@@ -40,10 +40,10 @@ pub use interest::{Interest, InterestChanges};
 pub use level_ground::{LevelGround, player_level_ground};
 pub use movement::{
     CellBounds, Ground, GroundCheck, Jump, Motion, MotionState, MoveLimits, MoveLimitsError,
-    MoveRefusal, Position,
+    MoveRefusal, NoGround, Position,
 };
 pub use new_player::{
-    OPEN_WORLD_START, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,
+    StartBeach, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,
     TUTORIAL_START_FLOOR, at_tutorial_exit,
 };
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};

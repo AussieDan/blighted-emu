@@ -22,6 +22,7 @@ use crate::ftue_entities::FtueEntitiesError;
 use crate::level_doors::LevelDoorsBuildError;
 use crate::map_tiles::MapTilesError;
 use crate::mob_prefabs::MobPrefabsError;
+use crate::quest_volumes::QuestVolumesBuildError;
 use crate::roads::RoadsError;
 use crate::source::SourceError;
 use crate::water::WaterError;
@@ -88,6 +89,9 @@ pub enum ToolError {
     /// The level doors file cannot be built.
     #[error(transparent)]
     LevelDoors(#[from] LevelDoorsBuildError),
+    /// The quest volume file cannot be built.
+    #[error(transparent)]
+    QuestVolumes(#[from] QuestVolumesBuildError),
     /// The breach tiers file cannot be made.
     #[error(transparent)]
     BreachTiers(#[from] BreachTiersError),

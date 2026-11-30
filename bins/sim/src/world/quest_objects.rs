@@ -27,8 +27,10 @@ use nw_sim_core::Position;
 
 use super::attack::counter_is_newer;
 use super::crafting::{CARD_COMPONENT, gde_ref_of};
+use super::gear::ItemReason;
 use super::slots::Slot;
 use super::statics::object_gathered_whole;
+use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
 use crate::player_content::QuestObjects;
@@ -137,12 +139,16 @@ pub(super) fn places<'a>(poi_tags: &'a PoiTags, territories: &[u16]) -> Vec<&'a 
         .collect()
 }
 
-/// Gives `reward`'s coins and experience to `player`, under the remote config's wallet cap
-/// and character experience multiplier (`gameplay`).
-pub(super) fn grant(player: &mut Player, reward: &Reward, gameplay: &GameplayConfig) {
+/// Gives `reward`'s coins (for `reason`) and experience to `player`, under the remote config's
+/// wallet cap and character experience multiplier (`gameplay`).
+pub(super) fn grant(
+    player: &mut Player,
+    (reward, reason): (&Reward, CoinReason),
+    gameplay: &GameplayConfig,
+) {
     if reward.coins > 0 {
-        player.coins = with_coins(player.coins, reward.coins, gameplay.wallet_cap);
-        player.coins_changed = true;
+        let coins = with_coins(player.coins, reward.coins, gameplay.wallet_cap);
+        player.set_coins(coins, reason);
     }
     gain_experience(player, reward.experience, &gameplay.xp);
 }
@@ -327,11 +333,20 @@ impl SimWorld {
                 ));
                 send_now(&mut self.combat_messages, &player.connection, &[start]);
             }
-            grant(&mut player, &reward, &self.content.gameplay);
+            grant(
+                &mut player,
+                (&reward, CoinReason::GameEvent),
+                &self.content.gameplay,
+            );
         }
         tracing::info!(player = number, event, whisper = ?reward.whisper, "game event");
         self.grant_event_standing(number, event);
-        self.give_loot(number, reward.item.into_iter().collect(), now_ms);
+        self.give_loot(
+            number,
+            reward.item.into_iter().collect(),
+            ItemReason::GameEvent,
+            now_ms,
+        );
         self.quest_event(number, Event::GameEvent(event), now_ms);
     }
 
@@ -515,7 +530,7 @@ impl SimWorld {
             .cloned()
         {
             let loot = self.quest_drops(number, None, &gatherable);
-            self.give_loot(number, loot, now_ms);
+            self.give_loot(number, loot, ItemReason::GameEvent, now_ms);
         }
         self.quest_event(number, Event::GameEvent(&event), now_ms);
     }

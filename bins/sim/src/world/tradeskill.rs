@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::factions::faction_name;
-use nw_content::progression::{Mastery, RankPerks};
+use nw_content::progression::{Mastery, MasteryKind, RankPerks};
 use nw_content::rewards::{EventGrant, Reward};
 use nw_content::tradeskill_xp::{NEUTRAL_MODIFIER, gather_reward};
 
@@ -41,9 +41,10 @@ use super::game_event_log::GrantedEvent;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
 use super::status_effects::GainKind;
+use super::wallet::CoinReason;
 use super::{Player, SimWorld};
 use crate::charting::{NEUTRAL_STANDING_MODIFIER, RANK_UP_EVENT};
-use crate::player_content::PlayerContent;
+use crate::player_content::{PlayerContent, ProgressionReward};
 
 /// How the reward of one firing scales.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,7 +214,11 @@ impl SimWorld {
                 coins,
                 ..Reward::default()
             };
-            grant(&mut player, &reward, &content.gameplay);
+            grant(
+                &mut player,
+                (&reward, CoinReason::Tradeskill),
+                &content.gameplay,
+            );
             granted.coins = coins;
         }
         if let Some(achievement) = &event_grant.achievement {
@@ -294,6 +299,42 @@ impl SimWorld {
         {
             let (kind, points) = (GainKind::FactionTokens, grant.faction_tokens);
             self.gain_categorical(number, event, tokens, kind, points, times);
+        }
+    }
+
+    /// Gives player `number` the `ProgressionReward` `reward` of its finished quest `objective`:
+    /// the progression takes the reward's rank ([`Mastery::at_rank`]) and gains its points
+    /// (a faction's reputation and tokens as such a gain, [`Self::gain_categorical`]).
+    pub(super) fn give_progression_reward(
+        &mut self,
+        number: u64,
+        objective: &str,
+        reward: &ProgressionReward,
+    ) {
+        let content = Arc::clone(&self.content);
+        let Some(mastery) = content.progression.categorical(&reward.id) else {
+            tracing::debug!(player = number, objective, progression = %reward.id, "reward of no known progression");
+            return;
+        };
+        let Some(entity) = self.player_by_number(number) else {
+            return;
+        };
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let ranked = mastery.at_rank(player.masteries.experience(mastery), reward.rank);
+        player.masteries.set(mastery, ranked);
+        let tokens = faction_name(player.faction.faction)
+            .and_then(|reputation| content.event_grants.faction_currency(reputation))
+            .is_some_and(|tokens| tokens.eq_ignore_ascii_case(&reward.id));
+        let kind = match mastery.kind {
+            MasteryKind::Reputation => GainKind::FactionReputation,
+            _ if tokens => GainKind::FactionTokens,
+            _ => GainKind::Progression,
+        };
+        if reward.points > 0 {
+            let points = f64::from(reward.points);
+            self.gain_categorical(number, objective, &reward.id, kind, points, ONE_FIRING);
         }
     }
 
@@ -803,6 +844,130 @@ mod tests {
         world.grant_event_progression(PLAYER, EVENT, NOW);
         assert_eq!(experience(&world, REPUTATION), 250);
         assert_eq!(experience(&world, TOKENS), 100);
+    }
+
+    /// Retail `98_c_01_theapostate` (932.816 s) and `98_c_01b_fenredemption`: the rank quest's
+    /// end gave `Covenant` rank 1 with its 3,000 points kept, the reputation then rose to the
+    /// 11,000 of rank 1 and no further, and the next rank quest ran without an accept.
+    #[test]
+    fn a_rank_quest_s_end_raises_the_faction_rank_and_starts_its_next_objective() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        const COVENANT: &str = "Covenant";
+        const RANK_QUEST: &str = "9804_C_0001_RankUp";
+        const NEXT_QUEST: &str = "98_C_0102_RankUp";
+        const MISSION_EVENT: &str = "Test_Covenant_Mission";
+        const MISSION_POINTS: f64 = 2_000.0;
+        const FIRST_CAP: u64 = 3_000;
+        const SECOND_CAP: u64 = 11_000;
+        const TOP_RANK: i64 = 5;
+        let task = |id: &str, kind: &str, children: &[&str]| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            sub_tasks: children.iter().map(|child| (*child).to_owned()).collect(),
+            ..TaskRow::default()
+        };
+        let reach = |id: &str, points: u64| TaskRow {
+            item_name: Some(COVENANT.to_owned()),
+            target_qty: i64::try_from(points).ok(),
+            should_check_points: true,
+            ..task(id, "TaskHaveLevel", &[])
+        };
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::default()
+                .with_progressions([ProgressionSource {
+                    id: COVENANT.to_owned(),
+                    max_level: 4,
+                    auto_rank_up: false,
+                    ranks: vec![
+                        (0, 3_000),
+                        (1, 11_000),
+                        (2, 26_000),
+                        (3, 49_000),
+                        (4, 85_000),
+                        (5, 85_000),
+                    ],
+                }])
+                .with_reputations([(COVENANT.to_owned(), TOP_RANK)]),
+            event_grants: EventGrants::build([(
+                MISSION_EVENT.to_owned(),
+                EventGrant {
+                    progression: Some((COVENANT.to_owned(), MISSION_POINTS)),
+                    ..EventGrant::default()
+                },
+            )]),
+            quests: QuestBook::build(
+                [
+                    ObjectiveRow {
+                        id: RANK_QUEST.to_owned(),
+                        root: "t_first".to_owned(),
+                        progression_reward: Some(format!("{COVENANT} 1")),
+                        next_objective: Some(NEXT_QUEST.to_owned()),
+                        ..ObjectiveRow::default()
+                    },
+                    ObjectiveRow {
+                        id: NEXT_QUEST.to_owned(),
+                        root: "t_second".to_owned(),
+                        progression_reward: Some(format!("{COVENANT} 2")),
+                        ..ObjectiveRow::default()
+                    },
+                ],
+                TaskBook::new(vec![
+                    task("t_first", "ConsecutiveTaskContainer", &["t_first_rank"]),
+                    reach("t_first_rank", FIRST_CAP),
+                    task("t_second", "ConsecutiveTaskContainer", &["t_second_rank"]),
+                    reach("t_second_rank", SECOND_CAP),
+                ]),
+            ),
+            ..PlayerContent::default()
+        });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let standing = |world: &SimWorld| {
+            let covenant = world
+                .content
+                .progression
+                .categorical(COVENANT)
+                .expect("reputation");
+            let player = world.world.get::<Player>(entity).expect("player");
+            covenant.rank_of(player.masteries.experience(covenant))
+        };
+        let running = |world: &SimWorld| -> Vec<String> {
+            world
+                .quests_of_player(PLAYER)
+                .iter()
+                .map(|quest| quest.def.id.clone())
+                .collect()
+        };
+        world.start_quest(PLAYER, RANK_QUEST, NOW).expect("start");
+        let mut now = NOW;
+        let mut play = |world: &mut SimWorld, missions: u32| {
+            for _ in 0..missions {
+                world.grant_event_progression(PLAYER, MISSION_EVENT, now);
+            }
+            now += 50;
+            world.tick(now, SERVER_TIME + now).expect("tick");
+        };
+        play(&mut world, 1);
+        assert_eq!(standing(&world), (0, 2_000));
+        assert_eq!(running(&world), [RANK_QUEST]);
+        play(&mut world, 1);
+        assert_eq!(
+            standing(&world),
+            (1, FIRST_CAP),
+            "the gain stopped at the cap of rank 0, and the quest's end gave rank 1"
+        );
+        assert_eq!(running(&world), [NEXT_QUEST], "the next rank quest runs");
+        play(&mut world, 5);
+        assert_eq!(
+            standing(&world),
+            (2, SECOND_CAP),
+            "the gain stopped at the cap of rank 1, and the second quest's end gave rank 2"
+        );
+        assert!(running(&world).is_empty());
     }
 
     #[test]

@@ -34,9 +34,9 @@ use nw_bus::{ConnectionRef, ItemState};
 use nw_common::time::unix_ms;
 use nw_content::progression::Mastery;
 use nw_db::{
-    CharacterOrders, Completed, DbError, Delivery, DeliveryNotice, NewOrder, Order, OrderKind,
-    OrderPage, OrderRefusal, OrderSearch, OrderStatus, PgPool, SavedItemRolls, TakenDelivery,
-    TradeSide,
+    CharacterOrders, CharacterSave, Completed, DbError, Delivery, DeliveryNotice, NewOrder, Order,
+    OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus, PgPool, SavedItemRolls,
+    TakenDelivery, TradeSide,
 };
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::contracts::{
@@ -66,8 +66,9 @@ use nw_messages::{
 use uuid::Uuid;
 
 use super::anti_cheat::Suspect;
-use super::gear::{BagEntry, Gear, ItemRefusal, MAX_CONTAINER_SLOTS, MovedStack};
+use super::gear::{BagEntry, Gear, ItemReason, ItemRefusal, MAX_CONTAINER_SLOTS, MovedStack};
 use super::quest_objects::with_coins;
+use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::server::{saved_rolls, stored_values};
 use crate::shop::ShopOffer;
@@ -190,6 +191,8 @@ pub enum EconomyJob {
         order: Box<NewOrder>,
         /// What the sim took for it.
         refund: Refund,
+        /// The creator's whole state after the take, stored with the order.
+        creator_save: Option<Box<CharacterSave>>,
     },
     /// The first step of a completion: the order as it is.
     Inspect {
@@ -212,6 +215,8 @@ pub enum EconomyJob {
         tax_rate: f64,
         /// What the sim took for it.
         refund: Refund,
+        /// The completer's whole state after it paid or gave, stored with the completion.
+        completer_save: Option<Box<CharacterSave>>,
     },
     /// A cancel of the caller's own order.
     Cancel {
@@ -230,12 +235,14 @@ pub enum EconomyJob {
         /// The deliveries.
         deliveries: Vec<Delivery>,
     },
-    /// Audit one player trade.
+    /// Store one player trade: both characters after it and its audit, in one transaction.
     RecordTrade {
         /// One side.
         first: TradeSide,
         /// The other.
         second: TradeSide,
+        /// The whole state of both characters after the swap.
+        saves: Vec<CharacterSave>,
     },
     /// Claim a shop purchase whose offer has a cooldown.
     ClaimShop {
@@ -283,7 +290,7 @@ impl EconomyJob {
                 vec![caller.character]
             }
             Self::Take { characters } => characters.clone(),
-            Self::RecordTrade { first, second } => vec![first.character, second.character],
+            Self::RecordTrade { first, second, .. } => vec![first.character, second.character],
             Self::ClaimShop { claim } | Self::ReleaseShop { claim, .. } => vec![claim.character],
             Self::Search { .. }
             | Self::Lookup { .. }
@@ -421,8 +428,9 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
             caller,
             order,
             refund,
+            creator_save,
         } => EconomyResult::Posted {
-            posted: nw_db::post_order(world, &order).await,
+            posted: nw_db::post_order(world, &order, creator_save.as_deref()).await,
             caller,
             refund,
         },
@@ -443,6 +451,7 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
             units,
             tax_rate,
             refund,
+            completer_save,
         } => EconomyResult::Completed {
             completed: nw_db::complete_order(
                 world,
@@ -451,7 +460,7 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
                 units,
                 tax_rate,
                 Uuid::from_bytes(caller.request),
-                &refund.rolls(),
+                (&refund.rolls(), completer_save.as_deref()),
                 unix_ms(),
             )
             .await,
@@ -473,8 +482,12 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
             }
             return None;
         }
-        EconomyJob::RecordTrade { first, second } => {
-            if let Err(error) = nw_db::record_trade(world, &first, &second).await {
+        EconomyJob::RecordTrade {
+            first,
+            second,
+            saves,
+        } => {
+            if let Err(error) = nw_db::record_trade(world, (&first, &second), &saves).await {
                 metrics::counter!(METRIC_FAILED_JOBS).increment(1);
                 tracing::error!(%error, "player trade not audited");
             }
@@ -1077,6 +1090,7 @@ impl SimWorld {
             }),
             caller,
             refund,
+            creator_save: self.character_save(entity).map(Box::new),
         });
     }
 
@@ -1111,15 +1125,20 @@ impl SimWorld {
                     .gear
                     .as_mut()
                     .ok_or(failure::INSUFFICIENT_ITEMS)?
-                    .take_offered(&item.item_id, named, count, Some(SYNC_TRADING_POST_TAKEN))
+                    .take_offered(
+                        &item.item_id,
+                        named,
+                        count,
+                        (Some(SYNC_TRADING_POST_TAKEN), ItemReason::TradingPost),
+                    )
                     .map_err(|_| failure::INSUFFICIENT_ITEMS)?;
                 (Some((item.item_id.clone(), count)), moved.values)
             }
             OrderKind::Buy => (None, None),
         };
         if coins > 0 {
-            player.coins -= coins;
-            player.coins_changed = true;
+            let left = player.coins - coins;
+            player.set_coins(left, CoinReason::TradingPost);
         }
         Ok(Refund {
             coins,
@@ -1180,8 +1199,10 @@ impl SimWorld {
         };
         if delivery.coins > 0 {
             let before = player.coins;
-            player.coins = with_coins(before, delivery.coins, wallet_cap);
-            player.coins_changed = true;
+            player.set_coins(
+                with_coins(before, delivery.coins, wallet_cap),
+                CoinReason::TradingPost,
+            );
             leftover.coins = delivery.coins - (player.coins - before).min(delivery.coins);
         }
         if let Some((item, quantity)) = delivery.item {
@@ -1203,21 +1224,31 @@ impl SimWorld {
                             kit,
                             quantity,
                             values,
-                            reason,
+                            (reason, ItemReason::TradingPost),
                         ),
-                        None => gear.store_new(storage, kit, quantity, reason),
+                        None => gear.store_new(
+                            storage,
+                            kit,
+                            quantity,
+                            (reason, ItemReason::TradingPost),
+                        ),
                     };
                     u32::from(stored) * quantity
                 }
                 (Some(kit), Some(gear), None) => match &values {
                     Some(values) => {
-                        let put =
-                            gear.add_with_values(&content.kits, kit, quantity, values, reason);
+                        let put = gear.add_with_values(
+                            &content.kits,
+                            kit,
+                            quantity,
+                            values,
+                            (reason, ItemReason::TradingPost),
+                        );
                         u32::from(put) * quantity
                     }
                     None => {
                         let before = gear.bag_count(&item);
-                        gear.add_as(kit, quantity, reason);
+                        gear.add_as(kit, (quantity, reason), ItemReason::TradingPost);
                         gear.bag_count(&item).saturating_sub(before).min(quantity)
                     }
                 },
@@ -1434,16 +1465,21 @@ impl SimWorld {
                     .as_mut()
                     .ok_or(failure::INSUFFICIENT_ITEMS)
                     .and_then(|gear| {
-                        gear.take_offered(item, None, *units, Some(SYNC_TRADING_POST_TAKEN))
-                            .map_err(|_| failure::INSUFFICIENT_ITEMS)
+                        gear.take_offered(
+                            item,
+                            None,
+                            *units,
+                            (Some(SYNC_TRADING_POST_TAKEN), ItemReason::TradingPost),
+                        )
+                        .map_err(|_| failure::INSUFFICIENT_ITEMS)
                     })
                     .map(|moved| moved.values)
             } else {
                 Ok(None)
             };
             if paid.is_ok() && coins > 0 {
-                player.coins -= coins;
-                player.coins_changed = true;
+                let left = player.coins - coins;
+                player.set_coins(left, CoinReason::TradingPost);
             }
             paid
         };
@@ -1463,6 +1499,7 @@ impl SimWorld {
                 items,
                 values,
             },
+            completer_save: self.character_save(entity).map(Box::new),
         });
     }
 
@@ -1749,7 +1786,7 @@ impl SimWorld {
                     .ok_or(ShopRefusal::InvalidCount)?;
                 let left = player
                     .masteries
-                    .experience(mastery)
+                    .balance(mastery)
                     .checked_sub(total)
                     .ok_or(ShopRefusal::NotEnoughPoints)?;
                 Ok((mastery.clone(), left))
@@ -1761,7 +1798,7 @@ impl SimWorld {
                 let total = quantity
                     .checked_mul(count)
                     .ok_or(ShopRefusal::InvalidCount)?;
-                if !gear.take(item, total) {
+                if !gear.take(item, total, ItemReason::Shop) {
                     return Err(ShopRefusal::NotEnoughItems);
                 }
             }
@@ -1774,7 +1811,7 @@ impl SimWorld {
                 let total = quantity
                     .checked_mul(count)
                     .ok_or(ShopRefusal::InvalidCount)?;
-                if !gear.add(kit, total) {
+                if !gear.add(kit, total, ItemReason::Shop) {
                     return Err(ShopRefusal::BagFull);
                 }
             }
@@ -1796,15 +1833,12 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        if player.coins != priced.coins {
-            player.coins = priced.coins;
-            player.coins_changed = true;
-        }
+        player.set_coins(priced.coins, CoinReason::Shop);
         if let Some(gear) = priced.gear {
             player.gear = Some(gear);
         }
         for (mastery, left) in &priced.points {
-            player.masteries.set(mastery, *left);
+            player.masteries.set_balance(mastery, *left);
         }
         if let Some(achievement) = &priced.achievement {
             player.flow.set_achievement(rules, achievement);
@@ -2096,6 +2130,13 @@ impl SimWorld {
         trade_failure::NONE
     }
 
+    /// The whole state of player `entity` now, for an economy change that stores it in its own
+    /// transaction ([`CharacterSave`]); `None` in the tutorial.
+    fn character_save(&self, entity: Entity) -> Option<CharacterSave> {
+        let departure = self.departure(entity)?;
+        crate::server::character_save(&departure, unix_ms())
+    }
+
     /// Swaps the locked offers of trade `id`: each side's coins and stacks go to the other at
     /// once, or nothing moves and the trade ends with the reason.
     fn execute_trade(&mut self, id: u64) {
@@ -2109,9 +2150,15 @@ impl SimWorld {
             Err(failure_value) => *failure_value,
         };
         if let Ok((first, second)) = outcome {
-            self.economy
-                .jobs
-                .push(EconomyJob::RecordTrade { first, second });
+            let saves = [a.entity, b.entity]
+                .into_iter()
+                .filter_map(|entity| self.character_save(entity))
+                .collect();
+            self.economy.jobs.push(EconomyJob::RecordTrade {
+                first,
+                second,
+                saves,
+            });
         }
         self.end_trade(a.number, reason_value);
     }
@@ -2160,8 +2207,8 @@ impl SimWorld {
         }
         for (side, gains) in [(a, b.coin), (b, a.coin)] {
             if let Some(mut player) = self.world.get_mut::<Player>(side.entity) {
-                player.coins = (player.coins - side.coin).saturating_add(gains);
-                player.coins_changed = true;
+                let coins = (player.coins - side.coin).saturating_add(gains);
+                player.set_coins(coins, CoinReason::Trade);
             }
         }
         let audit = |side: &TradeSideState, moved: &[MovedStack]| TradeSide {
@@ -2169,7 +2216,14 @@ impl SimWorld {
             coins: side.coin,
             items: moved
                 .iter()
-                .map(|stack| (stack.item_id.clone(), stack.quantity))
+                .map(|stack| {
+                    let rolls = stack
+                        .values
+                        .as_ref()
+                        .map(crate::server::saved_rolls)
+                        .unwrap_or_default();
+                    (stack.item_id.clone(), stack.quantity, rolls)
+                })
                 .collect(),
         };
         let sides = (audit(a, &a_moved), audit(b, &b_moved));
@@ -2192,7 +2246,12 @@ impl SimWorld {
                 .get_mut::<Player>(side.entity)
                 .and_then(|mut player| {
                     let gear = player.gear.as_mut()?;
-                    Some(gear.take_offered(item, Some(*instance), *quantity, None))
+                    Some(gear.take_offered(
+                        item,
+                        Some(*instance),
+                        *quantity,
+                        (None, ItemReason::Trade),
+                    ))
                 })
                 .unwrap_or(Err(ItemRefusal::NoSuchItem));
             match taken {
@@ -2245,7 +2304,7 @@ impl SimWorld {
                     item,
                     stack.quantity,
                     stack.values.as_ref(),
-                    SYNC_MOVED,
+                    (SYNC_MOVED, ItemReason::Trade),
                 )
             });
             if !put {
@@ -2382,7 +2441,8 @@ mod tests {
         assert_eq!(
             EconomyJob::RecordTrade {
                 first: side(buyer),
-                second: side(seller)
+                second: side(seller),
+                saves: Vec::new(),
             }
             .movers(),
             [buyer, seller]
@@ -2872,8 +2932,8 @@ mod tests {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
             let held = gear.bag_count(gear::tests::FLINT);
-            assert!(gear.take(gear::tests::FLINT, held));
-            assert!(quantity == 0 || gear.add(&flint, quantity));
+            assert!(gear.take(gear::tests::FLINT, held, ItemReason::GmGive));
+            assert!(quantity == 0 || gear.add(&flint, quantity, ItemReason::GmGive));
         }
         let _ = std::mem::take(&mut world.combat_messages);
         (world, entities[0], entities[1])
@@ -2892,7 +2952,13 @@ mod tests {
         };
         let mut player = world.world.get_mut::<Player>(seller).expect("seller");
         let gear = player.gear.as_mut().expect("gear");
-        assert!(gear.add_with_values(&content.kits, sword, 1, &values, SYNC_MOVED));
+        assert!(gear.add_with_values(
+            &content.kits,
+            sword,
+            1,
+            &values,
+            (SYNC_MOVED, ItemReason::GmGive)
+        ));
         gear.bag_stacks()
             .into_iter()
             .rev()
@@ -2955,6 +3021,47 @@ mod tests {
         assert!(
             !bag_values(&world, seller, gear::tests::SWORD)
                 .contains(&(OWN_GEAR_SCORE, OWN_DURABILITY))
+        );
+        // Anti-cheat notes 2026-11-28: the trade stores both characters after the swap with its
+        // audit, in one transaction; the audit row of the sword keeps its own values.
+        let (sides, saves) = world
+            .take_economy_jobs()
+            .into_iter()
+            .find_map(|job| match job {
+                EconomyJob::RecordTrade {
+                    first,
+                    second,
+                    saves,
+                } => Some(([first, second], saves)),
+                _ => None,
+            })
+            .expect("the trade is stored");
+        let character = |entity| world.world.get::<Player>(entity).expect("player").character;
+        let swords = |save: &CharacterSave| {
+            save.items
+                .iter()
+                .filter(|item| {
+                    item.item_id == gear::tests::SWORD
+                        && item.rolls.gear_score == Some(OWN_GEAR_SCORE)
+                })
+                .count()
+        };
+        let saved: Vec<(Uuid, usize)> = saves
+            .iter()
+            .map(|save| (save.character, swords(save)))
+            .collect();
+        assert_eq!(
+            saved,
+            [(character(seller), 0), (character(buyer), 1)],
+            "both characters after the swap"
+        );
+        assert!(
+            sides
+                .iter()
+                .flat_map(|side| &side.items)
+                .any(|(item, _, rolls)| item == gear::tests::SWORD
+                    && rolls.gear_score == Some(OWN_GEAR_SCORE)),
+            "the audit keeps the sword's gear score"
         );
     }
 
@@ -3112,7 +3219,7 @@ mod tests {
                     staff,
                     1,
                     &ItemState::default(),
-                    SYNC_MOVED
+                    (SYNC_MOVED, ItemReason::GmGive)
                 ));
             }
         }
@@ -3312,10 +3419,27 @@ mod tests {
             },
         );
         let jobs = world.take_economy_jobs();
-        let Some(EconomyJob::Post { order, refund, .. }) = jobs.first() else {
+        let Some(EconomyJob::Post {
+            order,
+            refund,
+            creator_save,
+            ..
+        }) = jobs.first()
+        else {
             panic!("a post job: {jobs:?}");
         };
         assert_eq!(refund.items, Some((gear::tests::FLINT.to_owned(), LISTED)));
+        // The seller's bag after the take is stored with the order (anti-cheat notes
+        // 2026-11-28).
+        let listed: u32 = creator_save
+            .as_ref()
+            .expect("the seller's state")
+            .items
+            .iter()
+            .filter(|item| item.item_id == gear::tests::FLINT)
+            .map(|item| item.quantity)
+            .sum();
+        assert_eq!(listed, STACK - LISTED, "the bag after the take");
         assert_eq!(
             order.tax_rate, STANDING_TAX,
             "the order keeps its settlement's tax"
@@ -3366,6 +3490,13 @@ mod tests {
         assert!(matches!(
             jobs.as_slice(),
             [EconomyJob::Complete { tax_rate, units: 1, .. }] if *tax_rate == STANDING_TAX
+        ));
+        // The buyer's state after its payment is stored with the completion (anti-cheat
+        // notes 2026-11-28).
+        assert!(matches!(
+            jobs.as_slice(),
+            [EconomyJob::Complete { completer_save: Some(save), .. }]
+                if save.progression.coins == COINS_HELD - paid
         ));
         let bought = Delivery {
             character: caller.character,

@@ -29,7 +29,8 @@ use nw_content::item_repair::{
 use nw_messages::ItemRepairMsg;
 use nw_messages::item_calls::ItemRef;
 
-use super::gear::RepairPick;
+use super::gear::{ItemReason, RepairPick};
+use super::wallet::CoinReason;
 use super::{Player, SimWorld};
 
 impl SimWorld {
@@ -88,7 +89,7 @@ impl SimWorld {
             let Some(tier) = rolls.item(&damaged[0].item_id).map(|row| row.tier) else {
                 return;
             };
-            if !gear.take(&repair_kit(tier), 1) {
+            if !gear.take(&repair_kit(tier), 1, ItemReason::Use) {
                 tracing::debug!(tier, "repair refused: no repair kit of the tier");
                 return;
             }
@@ -116,8 +117,8 @@ impl SimWorld {
             return;
         }
         if cost.coins > 0 {
-            player.coins -= cost.coins;
-            player.coins_changed = true;
+            let coins = player.coins - cost.coins;
+            player.set_coins(coins, CoinReason::Repair);
         }
         if let Some(parts) = parts_progression.filter(|_| cost.parts > 0) {
             player.masteries.set(parts, parts_held - cost.parts);
@@ -301,7 +302,7 @@ mod tests {
         join(&mut world, 1, 0.0);
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(FLINT).expect("flint"), 1));
+        assert!(gear.add(kits.item(FLINT).expect("flint"), 1, ItemReason::GmGive));
         let entity = world.by_connection[&connection(1)];
         let content = Arc::clone(&world.content);
         let mastery = content

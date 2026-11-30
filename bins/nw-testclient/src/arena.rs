@@ -40,6 +40,8 @@ use crate::activity::{
 use crate::play::{PlayReport, Verdict};
 use crate::view::{GameModeView, WorldView};
 
+/// Nanoseconds per second: a queue bar comes in Unix ns.
+const NS_PER_S: u64 = 1_000_000_000;
 /// The arena's script states (Observed, arena flow study section 3.2): the pregame, between
 /// rounds, the end, a round and its overtime.
 pub const PREGAME_STATE: u8 = 0;
@@ -230,6 +232,14 @@ impl ArenaSeat {
                 view.and_then(|view| view.script_state)
                     .map_or_else(|| "none".to_owned(), |state| state.to_string()),
             );
+            // A leaver of a running match may not queue for a while (retail): the report says so.
+            if let Some(until) = matchmaking.barred_until(mode) {
+                let _ = write!(
+                    facts.last_seen,
+                    ", queue barred until Unix {} s (a leave of a running match)",
+                    until / NS_PER_S
+                );
+            }
             let finished = |record: &MatchRecord| record.entered && record.returned;
             if active {
                 if facts.matches.last().is_none_or(finished) {
@@ -767,20 +777,31 @@ fn match_section(markdown: &mut String, bots: &[BotRun], key: Option<&String>, d
     }
     let _ = writeln!(markdown, "\nReturn:\n");
     for (number, bot, record) in &records {
-        if record.returned {
-            let _ = writeln!(
-                markdown,
-                "- PASS: bot {number} ({}) out of the mode, back in the open world",
-                bot.account
-            );
-        } else {
-            let _ = writeln!(
-                markdown,
-                "- FAIL: bot {number} ({}) still in the mode (last step {}; last seen: {})",
-                bot.account,
-                bot.facts.step.as_deref().unwrap_or("none"),
-                bot.facts.last_seen
-            );
+        let step = bot.facts.step.as_deref().unwrap_or("none");
+        match (record.returned, &bot.play) {
+            (true, _) => {
+                let _ = writeln!(
+                    markdown,
+                    "- PASS: bot {number} ({}) out of the mode, back in the open world",
+                    bot.account
+                );
+            }
+            // Its connection ended in the mode: what it saw last is from before the end (run 13
+            // 2026-11-30: two bots the gateway dropped in the match were reported still in it).
+            (false, Err(error)) => {
+                let _ = writeln!(
+                    markdown,
+                    "- FAIL: bot {number} ({}) lost its connection in the mode: {error} (last step {step}; last seen before: {})",
+                    bot.account, bot.facts.last_seen
+                );
+            }
+            (false, Ok(_)) => {
+                let _ = writeln!(
+                    markdown,
+                    "- FAIL: bot {number} ({}) still in the mode (last step {step}; last seen: {})",
+                    bot.account, bot.facts.last_seen
+                );
+            }
         }
     }
     passed
@@ -905,6 +926,10 @@ mod tests {
                     verdict: Verdict::Completed,
                     actions: vec!["join the Arena3v3 queue alone (6254)".to_owned()],
                 }],
+                findings: Vec::new(),
+                gm_lines: crate::gm_help::GmLines::default(),
+                game_master: true,
+                retail: crate::retail_compare::Compare::default(),
             }),
         }
     }
@@ -977,6 +1002,31 @@ mod tests {
         );
         assert!(!passed);
         assert!(none.contains("- FAIL: no bot came into a match"));
+    }
+
+    /// A bot whose connection ended in the match is no bot still in it: the report says the
+    /// connection ended, and why.
+    #[test]
+    fn a_bot_whose_connection_ended_in_the_match_is_reported_so() {
+        const ENDED: &str = "the server sent nothing for 10 s";
+        let record = MatchRecord {
+            match_id: Some(MATCH.to_owned()),
+            team: Some(0),
+            entered: true,
+            game_mode: Some(GameModeView::default()),
+            ..MatchRecord::default()
+        };
+        let mut dropped = bot("qaarenaa", FIRST, record);
+        dropped.play = Err(ENDED.to_owned());
+        let (markdown, passed) = run_markdown("Arena run", &[dropped], false);
+        assert!(!passed);
+        assert!(
+            markdown.contains(&format!(
+                "- FAIL: bot 0 (qaarenaa) lost its connection in the mode: {ENDED}"
+            )),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("still in the mode"), "{markdown}");
     }
 
     #[test]

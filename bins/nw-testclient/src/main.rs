@@ -31,8 +31,10 @@ use nw_content::gathering::{GatherRules, Gatherables};
 use nw_content::instances::InstanceCatalog;
 use nw_content::invasion_forts::InvasionForts;
 use nw_content::layout::{ContentLayout, content_dir};
+use nw_content::level_doors::LevelDoors;
 use nw_content::poi_tags::PoiTags;
 use nw_content::quick_courses::QuickCourseRules;
+use nw_content::town_props::TownProps;
 use nw_content::town_stations::TownStations;
 use nw_content::war_forts::WarForts;
 use nw_dtls::DtlsClientConfig;
@@ -55,9 +57,10 @@ use nw_testclient::group::{
 };
 use nw_testclient::hunt::run_hunt;
 use nw_testclient::pair::{Check, LATE_STATE_GAP, PairReport, PairSettings, RecordWalk, run_pair};
-use nw_testclient::play::{PlayData, PlayReport, PlaySettings, Verdict, run_play};
-use nw_testclient::record_walk::InputDevice;
+use nw_testclient::play::{PlayData, PlayReport, PlaySettings, Verdict, Walking, run_play};
+use nw_testclient::record_walk::{InputDevice, LevelGrounds, WalkGround};
 use nw_testclient::rep::{LedgerSlot, RepClient};
+use nw_testclient::retail_compare::RetailCards;
 use nw_testclient::swarm::run_swarm;
 use nw_testclient::systems::{SystemsBoard, SystemsCheck, SystemsData, seat_activities};
 use nw_testclient::udp::{Hold, run_rep};
@@ -67,6 +70,7 @@ use nw_world::WorldFile;
 use nw_world::collision::LevelCollision;
 use nw_world::collision_index::CollisionIndex;
 use nw_world::quick_courses::QuickCoursePaths;
+use sim::world::door_frames::DoorFrames;
 
 /// The allocator of the process: it gives freed memory back to the system (a bot holds the
 /// content tables it reads at its start; 1.2 GB a bot process with the system's allocator,
@@ -126,9 +130,9 @@ enum Command {
     /// position. The second password comes from `NW_SECRET_TESTCLIENT_PASSWORD_B`.
     Pair {
         /// Walk with this device's input records, as the game client does, over the `[swarm]`
-        /// level's ground, instead of with the route's points.
-        #[arg(long, value_enum)]
-        input: Option<InputDevice>,
+        /// level's ground.
+        #[arg(long, value_enum, default_value = "keys")]
+        input: InputDevice,
     },
     /// Many bots across a sim border (`[swarm]`). The bot password comes from
     /// `NW_SECRET_TESTCLIENT_SWARM_PASSWORD`.
@@ -187,13 +191,19 @@ enum Command {
         #[arg(long)]
         backstory: Option<String>,
         /// Quests a game master line starts at the setup, past their requirements, comma-
-        /// separated: the start of a test after a chain a player already played live.
+        /// separated: the start of a test after a chain a player already played live. An entry
+        /// that starts with `!` is a game master line sent as it is (`!schedule Admiral2 2`).
         #[arg(long, value_delimiter = ',')]
         gm_start: Vec<String>,
         /// The character of the foe bot of the PvP quest steps (a bot that plays the
         /// `pvp-foe` activity at the same time): the bot kills it for their player kills.
         #[arg(long)]
         pvp_foe: Option<String>,
+        /// Play with game master help after the setup (god mode, heals, teleports, items,
+        /// spawned mobs): the old mode. Without it the bots play as players after their setup
+        /// (`nw_testclient::gm_help`).
+        #[arg(long)]
+        game_master: bool,
     },
     /// Bots of game master accounts form a group of at least the game mode's `MinGroupSize`,
     /// enter its expedition from afar, walk its start area, and write where the server put each
@@ -231,6 +241,11 @@ enum Command {
         /// expedition of this week's mutation; none for a normal run.
         #[arg(long)]
         mutation: Option<u8>,
+        /// Play with game master help after the setup (god mode, heals, teleports, items,
+        /// spawned mobs): the old mode. Without it the bots play as players after their setup
+        /// (`nw_testclient::gm_help`).
+        #[arg(long)]
+        game_master: bool,
     },
     /// Bots of game master accounts play PvP through the client's calls (`nw_testclient::arena`):
     /// each queues alone for the 3v3 arena, readies up, fights the other team's bots and leaves
@@ -251,6 +266,11 @@ enum Command {
         /// The first bot invites the second to a duel and both fight it, in place of the arena.
         #[arg(long)]
         duel: bool,
+        /// Play with game master help after the setup (god mode, heals, teleports, items,
+        /// spawned mobs): the old mode. Without it the bots play as players after their setup
+        /// (`nw_testclient::gm_help`).
+        #[arg(long)]
+        game_master: bool,
     },
     /// Game master bots check one of the server's systems through the client's calls
     /// (`nw_testclient::systems`): saves, the economy, the trading post, social, character
@@ -372,6 +392,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             backstory,
             gm_start,
             pvp_foe,
+            game_master,
         } => {
             let mut bot = own(&config)?;
             if let Some(account) = account {
@@ -390,6 +411,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 hold: Duration::from_secs(minutes * SECONDS_PER_MINUTE),
                 registration_timeout: Duration::from_secs(config.registration_timeout_seconds),
                 mutation: None,
+                game_master,
             };
             play(
                 &config,
@@ -411,6 +433,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             gm_start,
             all_play,
             mutation,
+            game_master,
         } => {
             let first = own(&config)?;
             let bots = accounts
@@ -436,6 +459,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                     hold: Duration::from_secs(minutes * SECONDS_PER_MINUTE),
                     registration_timeout: Duration::from_secs(config.registration_timeout_seconds),
                     mutation,
+                    game_master,
                 })
                 .collect::<Vec<_>>();
             expedition(
@@ -448,6 +472,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             report,
             minutes,
             duel,
+            game_master,
         } => {
             let first = own(&config)?;
             let bots = accounts
@@ -464,6 +489,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                     hold: Duration::from_secs(minutes * SECONDS_PER_MINUTE),
                     registration_timeout: Duration::from_secs(config.registration_timeout_seconds),
                     mutation: None,
+                    game_master,
                 })
                 .collect::<Vec<_>>();
             arena(&config, &http, &trusted, &bots, duel, &report, &ledger).await
@@ -495,6 +521,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                     hold: Duration::from_secs(minutes * SECONDS_PER_MINUTE),
                     registration_timeout: Duration::from_secs(config.registration_timeout_seconds),
                     mutation: None,
+                    game_master: true,
                 })
                 .collect::<Vec<_>>();
             systems(
@@ -523,7 +550,7 @@ async fn swarm(
     ledger: Arc<LedgerSlot>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let settings = Arc::new(config.swarm_settings(secret(SWARM_PASSWORD_ENV)?)?);
-    let (ground, new_client) = fleet_parts(config, trusted, ledger)?;
+    let (_, ground, new_client) = fleet_parts(config, trusted, ledger)?;
     let errors_before = receive_errors();
     let stop = stop_signal(settings.fleet.duration.is_none());
     let report = run_swarm(
@@ -552,7 +579,7 @@ async fn hunt(
     ledger: Arc<LedgerSlot>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let settings = Arc::new(config.hunt_settings(secret(SWARM_PASSWORD_ENV)?)?);
-    let (ground, new_client) = fleet_parts(config, trusted, ledger)?;
+    let (_, ground, new_client) = fleet_parts(config, trusted, ledger)?;
     let errors_before = receive_errors();
     let stop = stop_signal(settings.fleet.duration.is_none());
     let report = run_hunt(
@@ -580,8 +607,8 @@ async fn gather(
     trusted: DtlsClientConfig,
     ledger: Arc<LedgerSlot>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let (ground, new_client) = fleet_parts(config, trusted, ledger)?;
-    let (nodes, gatherables) = gather_nodes(config, &ground)?;
+    let (world, ground, new_client) = fleet_parts(config, trusted, ledger)?;
+    let (nodes, gatherables) = gather_nodes(config, &world)?;
     println!("gather nodes in the level: {}", nodes.len());
     let mut by_tradeskill = std::collections::BTreeMap::new();
     for node in nodes.iter() {
@@ -706,17 +733,17 @@ fn fleet_parts(
     config: &TestClientConfig,
     trusted: DtlsClientConfig,
     ledger: Arc<LedgerSlot>,
-) -> Result<(Arc<WorldFile>, NewClient), Box<dyn std::error::Error>> {
-    let ground = Arc::new(WorldFile::load(
-        &level_layout(config)?,
-        &config.swarm.level,
-    )?);
+) -> Result<(Arc<WorldFile>, WalkGround, NewClient), Box<dyn std::error::Error>> {
+    let layout = level_layout(config)?;
+    let world = Arc::new(WorldFile::load(&layout, &config.swarm.level)?);
+    let (ground, sea_level_m) = nw_sim_core::player_level_ground(&layout, &config.swarm.level)?;
+    let ground: Arc<dyn nw_sim_core::Ground + Send + Sync> = Arc::new(ground);
     let mtu = config.mtu;
     let trusted = Arc::new(trusted);
     let new_client: NewClient = Arc::new(move |token| {
         RepClient::new(&trusted, mtu, token, 0).map(|client| ledger.give(client))
     });
-    Ok((ground, new_client))
+    Ok((world, (ground, sea_level_m), new_client))
 }
 
 /// Prints the bot errors, the PC's UDP drops since `errors_before` and the checks; returns
@@ -780,19 +807,14 @@ async fn pair(
     trusted: &DtlsClientConfig,
     first: WalkSettings,
     ledger: &LedgerSlot,
-    input: Option<InputDevice>,
+    device: InputDevice,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let records = match input {
-        Some(device) => {
-            let (ground, sea_level_m) =
-                nw_sim_core::player_level_ground(&level_layout(config)?, &config.swarm.level)?;
-            Some(RecordWalk {
-                device,
-                ground: Arc::new(ground),
-                sea_level_m,
-            })
-        }
-        None => None,
+    let (ground, sea_level_m) =
+        nw_sim_core::player_level_ground(&level_layout(config)?, &config.swarm.level)?;
+    let records = RecordWalk {
+        device,
+        ground: Arc::new(ground),
+        sea_level_m,
     };
     let second = walk_settings(
         config,
@@ -811,7 +833,7 @@ async fn pair(
     let report = run_pair(
         http,
         &settings,
-        records.as_ref(),
+        &records,
         |token| RepClient::new(trusted, config.mtu, token, 0).map(|client| ledger.give(client)),
         |line| println!("{line}"),
     )
@@ -936,6 +958,7 @@ async fn play(
         tables: &content.tables,
         town_stations: &content.town_stations,
         war_forts: &content.war_forts,
+        door_frames: &content.door_frames,
     };
     let activities = kinds
         .iter()
@@ -1028,6 +1051,33 @@ struct PlayContent {
     trial_nodes: Arc<HashMap<String, Arc<[GatherNode]>>>,
     /// A game mode of each instance level, by the level's folder.
     trial_levels: Arc<HashMap<String, String>>,
+    /// The grounds the bots' bodies walk on, by level, and the level they log in on.
+    grounds: Arc<LevelGrounds>,
+    level: String,
+    /// The teleport doors of the `[swarm]` level and their frames (none when the level's door
+    /// file does not load).
+    door_frames: DoorFrames,
+    /// Retail's spawn group members of the slices of the retail tables (town props, encounter
+    /// roots and objects; a table that does not load adds none).
+    retail_cards: Arc<RetailCards>,
+}
+
+/// Retail's spawn group members of the slices of the content's retail tables of `layout`.
+fn retail_cards(layout: &ContentLayout) -> RetailCards {
+    let tables: Vec<TownProps> = [
+        nw_content::layout::TOWN_PROPS,
+        nw_content::layout::ENCOUNTER_ROOTS,
+        nw_content::layout::ENCOUNTER_OBJECTS,
+    ]
+    .into_iter()
+    .filter_map(|file| TownProps::load(layout, file).ok())
+    .collect();
+    RetailCards::of_rows(
+        tables
+            .iter()
+            .flat_map(TownProps::iter)
+            .map(|prop| (&prop.asset, prop.members.as_slice())),
+    )
 }
 
 impl PlayContent {
@@ -1036,8 +1086,8 @@ impl PlayContent {
         let tables = ContentBundle::load(&layout)?.tables;
         let trial_nodes = Arc::new(trial_nodes(&layout, &tables, &config.swarm.level));
         let trial_levels = Arc::new(trial_levels(&tables, &config.swarm.level));
+        let world = WorldFile::load(&layout, &config.swarm.level)?;
         Ok(Self {
-            world: WorldFile::load(&layout, &config.swarm.level)?,
             trial_nodes,
             trial_levels,
             courses: Arc::new(CourseRoutes {
@@ -1047,7 +1097,15 @@ impl PlayContent {
             tables,
             town_stations: TownStations::load(&layout)?,
             war_forts: WarForts::load(&layout).unwrap_or_default(),
+            grounds: Arc::new(LevelGrounds::new(layout.clone())),
+            level: config.swarm.level.clone(),
+            door_frames: DoorFrames::of_level(
+                &LevelDoors::load(&layout, &config.swarm.level).unwrap_or_default(),
+                &world.capitals,
+            ),
+            retail_cards: Arc::new(retail_cards(&layout)),
             layout,
+            world,
         })
     }
 
@@ -1087,6 +1145,12 @@ impl PlayContent {
             attribute_plan: nw_testclient::play::attribute_plan(
                 &nw_content::character_points::CharacterPoints::of_tables(&self.tables),
             ),
+            walking: Walking {
+                device: InputDevice::Keys,
+                grounds: Arc::clone(&self.grounds),
+                level: self.level.clone(),
+            },
+            retail_cards: Arc::clone(&self.retail_cards),
         }
     }
 }
@@ -1142,27 +1206,21 @@ async fn expedition(
     }
     let level = &mode.map.folder;
     let ground = CollisionIndex::new(LevelCollision::load(&content.layout, level)?);
-    let (walk_ground, sea_level_m) = nw_sim_core::player_level_ground(&content.layout, level)?;
-    let walk_ground: Arc<dyn nw_sim_core::Ground + Send + Sync> = Arc::new(walk_ground);
     let seats = GroupBoard::seats(bots.len());
     // With quests, the leader plays them once the group is formed; else every bot walks.
     let questing = bots.first().is_some_and(|leader| !leader.quests.is_empty());
     let runs = bots.iter().zip(&seats).map(|(settings, seat)| {
-        let records = RecordWalk {
-            device: seat_device(seat),
-            ground: Arc::clone(&walk_ground),
-            sea_level_m,
-        };
         let steps = if questing {
             quest_group_steps(seat, settings.hold, !settings.quests.is_empty())
         } else {
-            expedition_steps(seat, &mode.id, mode.crc, settings.mutation, &records)
+            expedition_steps(seat, &mode.id, mode.crc, settings.mutation)
         };
         let activity = Activity {
             kind: ActivityKind::Group,
             steps: Ok(steps),
         };
         let mut data = content.play_data(vec![activity], Some(seat.clone()));
+        data.walking.device = seat_device(seat);
         data.activities_first = questing;
         let bot = seat.number();
         let seat = seat.clone();
@@ -1223,6 +1281,7 @@ async fn arena(
         tables: &content.tables,
         town_stations: &content.town_stations,
         war_forts: &content.war_forts,
+        door_frames: &content.door_frames,
     };
     let (mode, title) = if duel {
         if bots.len() != DUELISTS {
@@ -1343,6 +1402,7 @@ async fn systems(
         tables: &content.tables,
         town_stations: &content.town_stations,
         war_forts: &content.war_forts,
+        door_frames: &content.door_frames,
     };
     let data = SystemsData {
         activity: &activity,
@@ -1457,6 +1517,12 @@ fn expedition_section(
     for line in floor_lines(&seat.places(), ground) {
         let _ = writeln!(markdown, "{line}");
     }
+    let _ = writeln!(
+        markdown,
+        "\nFindings:\n\n{}\nGame master lines:\n\n{}",
+        nw_testclient::findings::findings_table(&report.findings),
+        report.gm_lines.table()
+    );
     passed
 }
 

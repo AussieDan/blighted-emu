@@ -39,6 +39,7 @@ mod own_replay;
 pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;
+pub mod quest_volumes;
 pub mod quick_courses;
 pub mod realm_pack;
 pub mod roads;

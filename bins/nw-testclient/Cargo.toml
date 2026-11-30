@@ -33,6 +33,11 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "r
 [dev-dependencies]
 nw-messages = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
+nw-content = { workspace = true, features = ["test-util"] }
+
+[features]
+# Tests that walk the real levels of local-data/content (NW_CONTENT_DIR).
+local-data = []
 
 [lints]
 workspace = true

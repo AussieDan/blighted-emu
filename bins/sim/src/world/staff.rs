@@ -22,6 +22,8 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use super::admin::NO_BAG;
+use super::gear::ItemReason;
+use super::wallet::CoinReason;
 use super::{Body, Placement, Player, SimWorld};
 
 /// East of the jail point, metres (Inferred: see the module text).
@@ -107,14 +109,14 @@ impl SimWorld {
         }
         let held = player.coins;
         let change = i64::try_from(coins).map_or(i64::MIN, |coins| -coins);
-        if player.change_coins(change).is_none() {
+        if player.change_coins(change, CoinReason::StaffTake).is_none() {
             return AdminReply::Failed {
                 reason: format!("the player holds {held} coin hundredths, fewer than {coins}"),
             };
         }
         if let Some(gear) = player.gear.as_mut() {
             for (item, quantity) in items {
-                gear.take(item, *quantity);
+                gear.take(item, *quantity, ItemReason::Staff);
             }
         }
         AdminReply::Done

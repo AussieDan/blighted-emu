@@ -158,8 +158,9 @@ mod infra_tests {
     const CASCADE: &str = "c";
     /// World tables that name a character and keep the row after the character is gone: the
     /// audit rows, and a company's town project (it names the member who started it).
-    const KEPT_CHARACTER_TABLES: [&str; 4] = [
+    const KEPT_CHARACTER_TABLES: [&str; 5] = [
         "economy_audit",
+        "economy_change",
         "company_treasury_log",
         "territory_project",
         "world_audit",

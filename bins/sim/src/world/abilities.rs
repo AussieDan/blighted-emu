@@ -22,6 +22,7 @@ use nw_bus::{ConnectionRef, PlayerAbilityCooldown};
 use nw_content::attribute_bonuses::AbilityStats;
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
+use nw_content::passive_abilities::Trigger;
 use nw_content::player_abilities::{
     AbilityList, FragmentRow, FragmentTransition, ListAction, SpellProjectile, SpellRow,
     TransitionTo,
@@ -2140,7 +2141,9 @@ impl SimWorld {
         let server_ms = self.server_ms;
         let mut casts: Vec<(Entity, String, Box<SpellRow>, CastKind)> = Vec::new();
         let mut strikes: Vec<(Entity, Box<BasicAttack>)> = Vec::new();
-        let mut performed: Vec<Entity> = Vec::new();
+        // The abilities used and ended this tick, by player (CRC-32 of the lowercase id).
+        let mut performed: Vec<(Entity, u32)> = Vec::new();
+        let mut ended: Vec<(Entity, u32)> = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player)>();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
@@ -2184,7 +2187,7 @@ impl SimWorld {
                         kind,
                     } => casts.push((entity, action, spell, kind)),
                     AbilityEvent::Started { ability, frame } => {
-                        performed.push(entity);
+                        performed.push((entity, ability));
                         if let Some(play) = data.player_sequences().ability(ability) {
                             player.slayer.ability_started(
                                 ability,
@@ -2198,7 +2201,10 @@ impl SimWorld {
                             player.slayer.ability_cast(ability, play);
                         }
                     }
-                    AbilityEvent::Ended { ability } => player.slayer.ability_ended(ability),
+                    AbilityEvent::Ended { ability } => {
+                        player.slayer.ability_ended(ability);
+                        ended.push((entity, ability));
+                    }
                     AbilityEvent::Strike(attack) => strikes.push((entity, attack)),
                 }
             }
@@ -2206,9 +2212,14 @@ impl SimWorld {
         for (entity, attack) in strikes {
             self.start_ability_strike(entity, *attack, now_ms);
         }
-        // The `OnPerform` abilities of the curse effects ([`super::afflictions`]).
-        for entity in performed {
+        // The `OnPerform` abilities of the curse effects ([`super::afflictions`]) and the
+        // held passives' `AbilityTrigger` rows ([`super::passives`]).
+        for (entity, ability) in performed {
             self.ability_performed(entity);
+            self.performed_passives(entity, (Trigger::Performed, ability), now_ms);
+        }
+        for (entity, ability) in ended {
+            self.performed_passives(entity, (Trigger::AfterPerformed, ability), now_ms);
         }
         let mut results = Vec::new();
         for (entity, action, spell, kind) in casts {

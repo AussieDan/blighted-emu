@@ -77,6 +77,7 @@ use super::crafting::{
     CARD_COMPONENT, NO_FACTION, NO_GUILD_ID, NO_RAID, RUIN_COMPLETED, RUIN_DELAY, Station,
     TERRITORY_REFS_SET, committed,
 };
+use super::gear::ItemReason;
 use super::travel::BIND_CAMP_EVENT;
 use super::{Player, SimWorld, gather_answer, send_now};
 
@@ -846,10 +847,13 @@ impl SimWorld {
         let Some(item) = build.next_item().map(str::to_owned) else {
             return;
         };
-        let taken = player
-            .gear
-            .as_mut()
-            .is_some_and(|gear| gear.take_as(&item, ONE_UNIT, nw_messages::items::SYNC_CRAFT_USED));
+        let taken = player.gear.as_mut().is_some_and(|gear| {
+            gear.take_as(
+                &item,
+                (ONE_UNIT, nw_messages::items::SYNC_CRAFT_USED),
+                ItemReason::Housing,
+            )
+        });
         let first = build.committed.is_empty();
         let change = taken.then(|| {
             build.commit(&item);

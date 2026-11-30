@@ -209,6 +209,8 @@ pub(super) struct StatusEffects {
     /// The maps of the newest state were not empty: an emptied map is sent once more, empty.
     local_shown: bool,
     lightweight_shown: bool,
+    /// The effects applied since the last [`Self::take_applied`], by CRC-32, one per application.
+    applied: Vec<u32>,
 }
 
 impl StatusEffects {
@@ -381,7 +383,15 @@ impl StatusEffects {
             }),
         }
         self.changed = true;
+        self.applied.push(crc);
         true
+    }
+
+    /// The effects applied since the last call, one per application, oldest first: the
+    /// `OnStatusEffectApplied` events of the holder's passives
+    /// ([`SimWorld::run_applied_passives`]).
+    pub(super) fn take_applied(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.applied)
     }
 
     /// When the held effect `crc` ends (server ms); `None` when it is not held or has no end.
@@ -1576,6 +1586,7 @@ impl SimWorld {
                 self.player_vitals_tick(entity, number, tick, now_ms);
             }
         }
+        self.run_applied_passives(now_ms);
         self.tick_mob_effects(now_ms);
     }
 
@@ -1610,6 +1621,7 @@ impl SimWorld {
                 let before = vitals.health.current();
                 let healed = vitals.health.heal(amount).saturating_sub(before);
                 self.outpost_rush_healed(tick.source, number, healed);
+                self.healed_passives((tick.source, number), healed, now_ms);
                 return;
             }
             (amount < vitals.health.current()).then(|| {
@@ -1650,6 +1662,8 @@ impl SimWorld {
         });
         let mut due: Vec<(u64, VitalsTick)> = Vec::new();
         for (mob, effects) in &mut self.mob_effects {
+            // Mobs run no passives of the player tables (the AI tables are not built).
+            effects.take_applied();
             let max_health = self
                 .mobs
                 .get(*mob)

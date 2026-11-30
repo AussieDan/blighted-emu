@@ -50,13 +50,14 @@ use nw_sim_core::Position;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
-use super::gear::{Gear, unix_ns};
+use super::gear::{Gear, ItemReason, unix_ns};
 use super::land_claims::station_fee;
 use super::loot_bag::LimitsSent;
 use super::rolled_loot::rolled_values;
 use super::slots::Slot;
 use super::statics::interactor_target;
 use super::tradeskill::EventScale;
+use super::wallet::CoinReason;
 use super::{Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
 
@@ -912,16 +913,31 @@ impl SimWorld {
             return Err(CraftRefusal::Ingredient);
         }
         for (item, quantity, _) in taken {
-            gear.take_as(item, *quantity, SYNC_CRAFT_USED);
+            gear.take_as(item, (*quantity, SYNC_CRAFT_USED), ItemReason::Craft);
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
         let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
         player.item_changes.absorb(&used, &carried, &stored);
         if fee > 0 {
-            player.coins -= u64::from(fee);
-            player.coins_changed = true;
+            let coins = player.coins - u64::from(fee);
+            player.set_coins(coins, CoinReason::Craft);
         }
         Ok(())
+    }
+
+    /// The station fee of one craft of `recipe` when the wallet of player `entity` holds less:
+    /// the coins the player needs first. A new character has no coins, and a craft without its
+    /// fee is refused ([`CraftRefusal::Fee`]): trade bot run of 2026-11-30, every refining
+    /// recipe of a 1-coin fee (`CharcoalT1`, `IngotT2`, `BlockT2`, `ClothT2`) made nothing,
+    /// while `EtherealDust_Wood`, of no fee, was made.
+    pub(super) fn unpaid_fee(&self, entity: Entity, recipe: &Recipe) -> Option<u32> {
+        let details = self.content.recipes.details(lowercase_crc32(&recipe.id));
+        let fee = station_fee(&details, ONE_CRAFT);
+        let coins = self
+            .world
+            .get::<super::Player>(entity)
+            .map_or(0, |player| player.coins);
+        (coins < u64::from(fee)).then_some(fee)
     }
 
     /// The crafts whose time came at `now_ms` end: their stacks and fee are taken, the output
@@ -957,11 +973,21 @@ impl SimWorld {
                             ((craft.item.clone(), 1), Some(rolled_values(rolled)))
                         })
                         .collect();
-                    self.give_drops(craft.number, rolled, SYNC_CRAFTED, now_ms);
+                    self.give_drops(
+                        craft.number,
+                        rolled,
+                        (SYNC_CRAFTED, ItemReason::Craft),
+                        now_ms,
+                    );
                 }
                 None => {
                     let made = vec![(craft.item.clone(), craft.quantity)];
-                    self.give_loot_as(craft.number, made, SYNC_CRAFTED, now_ms);
+                    self.give_loot_as(
+                        craft.number,
+                        made,
+                        (SYNC_CRAFTED, ItemReason::Craft),
+                        now_ms,
+                    );
                 }
             }
             // Retail sends the item change (7048) and the bundle of the made items before these
@@ -1379,7 +1405,13 @@ mod tests {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             player.station = Some(SMELTER.to_owned());
             player.coins = coins;
-            assert!(player.gear.as_mut().expect("gear").add(&ore_item, ore));
+            assert!(
+                player
+                    .gear
+                    .as_mut()
+                    .expect("gear")
+                    .add(&ore_item, ore, ItemReason::GmGive)
+            );
         }
         (world, entity)
     }
@@ -1568,7 +1600,11 @@ mod tests {
         assert_eq!(world.crafts.len(), 1);
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            player.gear.as_mut().expect("gear").take(ORE, 1);
+            player
+                .gear
+                .as_mut()
+                .expect("gear")
+                .take(ORE, 1, ItemReason::GmGive);
         }
         world.take_messages();
         world.crafts_due(NOW + CRAFT_MS);
@@ -1744,7 +1780,7 @@ mod tests {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
             // The ingot made joins this stack, as retail's outputs joined theirs.
-            assert!(gear.add(&ingot, 1));
+            assert!(gear.add(&ingot, 1, ItemReason::GmGive));
             let slots = u32::try_from(nw_messages::STARTER_BAG_SLOTS).expect("slots");
             (0..slots)
                 .find(|slot| gear.bag_item(*slot).is_some_and(|(id, _)| id == ORE))
@@ -1958,6 +1994,24 @@ mod tests {
         world.craft(entity, NUMBER, crc, 1, FEE_PER_CRAFT, &[], &too_high, NOW);
         world.crafts_due(NOW + CRAFT_MS);
         assert_eq!(ingot_gear_scores(&world, entity), [RANGE_LOW]);
+    }
+
+    #[test]
+    fn a_wallet_below_the_station_fee_has_the_fee_unpaid() {
+        let (broke, broke_entity) = at_the_smelter(ORE_PER_CRAFT, 0);
+        let (rich, rich_entity) = at_the_smelter(ORE_PER_CRAFT, COINS);
+        let ingot = broke
+            .content
+            .recipes
+            .get(lowercase_crc32(INGOT))
+            .expect("ingot recipe")
+            .clone();
+        assert_eq!(
+            broke.unpaid_fee(broke_entity, &ingot),
+            Some(FEE_PER_CRAFT),
+            "a new character's empty wallet"
+        );
+        assert_eq!(rich.unpaid_fee(rich_entity, &ingot), None);
     }
 
     #[test]

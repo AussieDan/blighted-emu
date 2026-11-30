@@ -265,6 +265,13 @@ const KEY_CHAT: &str = "chat";
 const KEY_FRIEND: &str = "friend";
 const KEY_GUILD: &str = "guild";
 const KEY_COMPANY_INVITED: &str = "company invited";
+const KEY_MEMBER_COMPANY: &str = "member company";
+/// The company keys of the social check.
+const SOCIAL_COMPANY: CompanyKeys = CompanyKeys {
+    guild: KEY_GUILD,
+    invited: KEY_COMPANY_INVITED,
+    member: KEY_MEMBER_COMPANY,
+};
 const KEY_GROUP_LEFT: &str = "group left";
 const KEY_DEAD: &str = "dead";
 const KEY_REVIVED: &str = "revived";
@@ -1204,17 +1211,63 @@ fn social_push(messages: &[Received], wanted: impl Fn(&SocialPush) -> bool) -> b
 
 /// The company id of a 5429 among `messages` that names one.
 fn company_of(messages: &[Received]) -> Option<[u8; RAW_ID_LEN]> {
+    company_answer(messages).filter(|guild| *guild != NO_COMPANY)
+}
+
+/// The company of the first company data answer (5429) in `messages`, [`NO_COMPANY`] for none.
+fn company_answer(messages: &[Received]) -> Option<[u8; RAW_ID_LEN]> {
     messages.iter().find_map(|received| {
         let index = received.envelope.type_index()?;
         match SocialPush::decode(index, &received.envelope.body)?.ok()? {
-            (_, SocialPush::Guild(GuildPush::DataUpdated { guild }))
-                if guild != [0; RAW_ID_LEN] =>
-            {
-                Some(guild)
-            }
+            (_, SocialPush::Guild(GuildPush::DataUpdated { guild })) => Some(guild),
             _ => None,
         }
     })
+}
+
+/// The company id of a player in no company.
+const NO_COMPANY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
+/// The board word of a bot in no company.
+const IN_NO_COMPANY: &str = "none";
+
+/// The step that asks for the bot's own company (5492) and notes it under `key`: its id, or
+/// [`IN_NO_COMPANY`] when `note_none` (else nothing for no company). A bot of an earlier run is
+/// still in the company it made or joined then (runs9 2026-11-30: each war and invasion check
+/// of the same accounts stopped at its new company, which a player in a company does not make),
+/// and a player who left one may not join another for a while: the bots keep their company.
+fn own_company_step(board: &Arc<SystemsBoard>, key: &'static str, note_none: bool) -> Step {
+    let board = Arc::clone(board);
+    step(
+        "ask for its own company (5492)",
+        vec![call(|own| {
+            let call = GuildCall::Refresh;
+            Ok((
+                call.type_index(),
+                call.encode(SocialFacet::Guilds.header(own))?,
+            ))
+        })],
+        Proof::Check(
+            Box::new(move |sight| {
+                let guild = company_answer(sight.messages)?;
+                if guild != NO_COMPANY {
+                    board.post(key, HEXLOWER.encode(&guild));
+                } else if note_none {
+                    board.post(key, IN_NO_COMPANY.to_owned());
+                }
+                Some(Ok(()))
+            }),
+            "the own company's id (5429)".to_owned(),
+        ),
+        STEP_WAIT,
+    )
+}
+
+/// Whether the member's own company (under `member_key`) is the leader's (under `guild_key`).
+fn member_in_company(board: &SystemsBoard, member_key: &str, guild_key: &str) -> bool {
+    board
+        .get(member_key)
+        .zip(board.get(guild_key))
+        .is_some_and(|(member, guild)| member == guild)
 }
 
 fn social(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, String> {
@@ -1271,12 +1324,12 @@ fn social(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, String>
             OTHER_BOT_WAIT,
         ));
         steps.push(wait_for(board, KEY_GROUP_LEFT, "leave of the group"));
-        steps.push(company_create_step(board, KEY_GUILD, company));
-        steps.push(company_invite_step(
+        steps.extend(company_create_steps(board, KEY_GUILD, company));
+        steps.extend(company_invite_steps(
             seat,
             other_seat(seat),
             board,
-            KEY_COMPANY_INVITED,
+            SOCIAL_COMPANY,
         ));
     } else {
         let heard = mark.clone();
@@ -1330,73 +1383,116 @@ fn social(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, String>
             ),
             STEP_WAIT,
         ));
-        steps.extend(company_join_steps(board, KEY_COMPANY_INVITED, KEY_GUILD));
+        steps.extend(company_join_steps(board, SOCIAL_COMPANY));
     }
     Ok(steps)
 }
 
-/// The step that makes the company `name` (3611) and notes its id under `guild_key`.
-fn company_create_step(board: &Arc<SystemsBoard>, guild_key: &'static str, name: String) -> Step {
+/// The steps that make the company `name` (3611) and note its id under `guild_key`; a bot that
+/// leads a company of an earlier run keeps it ([`own_company_step`]).
+fn company_create_steps(
+    board: &Arc<SystemsBoard>,
+    guild_key: &'static str,
+    name: String,
+) -> Vec<Step> {
+    let kept = Arc::clone(board);
     let posted = Arc::clone(board);
-    step(
-        format!("make the company {name}"),
-        vec![call(move |own| {
-            let call = GuildCall::Create {
-                name: name.clone(),
-                crest: GuildCrest::NONE,
-            };
-            Ok((
-                call.type_index(),
-                call.encode(SocialFacet::Guilds.header(own))?,
-            ))
-        })],
-        Proof::Check(
-            Box::new(move |sight| {
-                let guild = company_of(sight.messages)?;
-                posted.post(guild_key, HEXLOWER.encode(&guild));
-                Some(Ok(()))
-            }),
-            "the new company's id (5429)".to_owned(),
+    vec![
+        own_company_step(board, guild_key, false),
+        step(
+            format!("make the company {name} (or keep its own)"),
+            vec![Act::Dynamic(Box::new(move |sight| {
+                if kept.get(guild_key).is_some() {
+                    return Some(Ok(Vec::new()));
+                }
+                let call = GuildCall::Create {
+                    name: name.clone(),
+                    crest: GuildCrest::NONE,
+                };
+                Some(
+                    call.encode(SocialFacet::Guilds.header(sight.own))
+                        .map(|body| vec![(call.type_index(), body)]),
+                )
+            }))],
+            Proof::Check(
+                Box::new(move |sight| {
+                    if posted.get(guild_key).is_none() {
+                        let guild = company_of(sight.messages)?;
+                        posted.post(guild_key, HEXLOWER.encode(&guild));
+                    }
+                    Some(Ok(()))
+                }),
+                "the new company's id (5429)".to_owned(),
+            ),
+            STEP_WAIT,
         ),
-        STEP_WAIT,
-    )
+    ]
 }
 
 /// The step that invites the bot of seat `member` into the bot's company (3612) and notes it
 /// under `invited_key`.
-fn company_invite_step(
+fn company_invite_steps(
     seat: &GroupSeat,
     member: usize,
     board: &Arc<SystemsBoard>,
-    invited_key: &'static str,
-) -> Step {
-    step(
-        format!("invite the bot of seat {member} into the company"),
-        vec![
-            social_call(seat, member, SocialFacet::Guilds, |character| {
-                SocialCallBody::Guild(GuildCall::Invite { character })
-            }),
-            tell(board, invited_key, |_| String::new()),
-        ],
-        Proof::Sent,
-        Duration::ZERO,
-    )
+    keys: CompanyKeys,
+) -> Vec<Step> {
+    let invite = social_call(seat, member, SocialFacet::Guilds, |character| {
+        SocialCallBody::Guild(GuildCall::Invite { character })
+    });
+    let member_of = Arc::clone(board);
+    vec![
+        wait_for(board, keys.member, "own company"),
+        step(
+            format!("invite the bot of seat {member} into the company"),
+            vec![
+                Act::Dynamic(Box::new(move |sight| {
+                    // A member of the company since an earlier run needs no invite.
+                    if member_in_company(&member_of, keys.member, keys.guild) {
+                        return Some(Ok(Vec::new()));
+                    }
+                    let Act::Dynamic(make) = &invite else {
+                        return None;
+                    };
+                    make(sight)
+                })),
+                tell(board, keys.invited, |_| String::new()),
+            ],
+            Proof::Sent,
+            Duration::ZERO,
+        ),
+    ]
+}
+
+/// The board keys of one company of a check: its id, the invite of the member, and the
+/// member's own company before the check ([`own_company_step`]).
+#[derive(Debug, Clone, Copy)]
+struct CompanyKeys {
+    guild: &'static str,
+    invited: &'static str,
+    member: &'static str,
 }
 
 /// The steps that wait for the invite under `invited_key` and join the company whose id is
 /// under `guild_key` (118), proved by 3247 accepted and the company's 5429.
-fn company_join_steps(
-    board: &Arc<SystemsBoard>,
-    invited_key: &'static str,
-    guild_key: &'static str,
-) -> Vec<Step> {
+fn company_join_steps(board: &Arc<SystemsBoard>, keys: CompanyKeys) -> Vec<Step> {
+    let CompanyKeys {
+        guild: guild_key,
+        invited: invited_key,
+        member: member_key,
+    } = keys;
     let guild = Arc::clone(board);
     let joined = Arc::clone(board);
     vec![
+        own_company_step(board, member_key, true),
         wait_for(board, invited_key, "company invite"),
         step(
             "accept the company invite".to_owned(),
             vec![Act::Dynamic(Box::new(move |sight| {
+                // A member of the company since an earlier run has no invite to answer.
+                if member_in_company(&guild, member_key, guild_key) {
+                    return Some(Ok(Vec::new()));
+                }
                 let id = HEXLOWER.decode(guild.get(guild_key)?.as_bytes()).ok()?;
                 let guild: [u8; RAW_ID_LEN] = id.try_into().ok()?;
                 let call = GuildCall::RespondToInvite {
@@ -1410,6 +1506,9 @@ fn company_join_steps(
             }))],
             Proof::Check(
                 Box::new(move |sight| {
+                    if member_in_company(&joined, member_key, guild_key) {
+                        return Some(Ok(()));
+                    }
                     let wanted = joined.get(guild_key)?;
                     let accepted = social_push(sight.messages, |push| {
                         matches!(
@@ -1449,6 +1548,8 @@ const KEY_SIEGE_GUILD: &str = "siege guild";
 const KEY_FORT_INVITED: &str = "fort invited";
 const KEY_SIEGE_INVITED: &str = "siege invited";
 const KEY_FORT_JOINED: &str = "fort joined";
+const KEY_FORT_MEMBER_COMPANY: &str = "fort member company";
+const KEY_SIEGE_MEMBER_COMPANY: &str = "siege member company";
 const KEY_SIEGE_JOINED: &str = "siege joined";
 const KEY_OWNED: &str = "owned";
 const KEY_DECLARED: &str = "declared";
@@ -1462,8 +1563,7 @@ struct WarSide {
     member: usize,
     faction: &'static str,
     company_end: &'static str,
-    guild: &'static str,
-    invited: &'static str,
+    company: CompanyKeys,
     joined: &'static str,
     signed: &'static str,
 }
@@ -1475,8 +1575,11 @@ const FORT_SIDE: WarSide = WarSide {
     member: DEFENDER_MEMBER,
     faction: BOT_FACTION,
     company_end: FORT_COMPANY_END,
-    guild: KEY_FORT_GUILD,
-    invited: KEY_FORT_INVITED,
+    company: CompanyKeys {
+        guild: KEY_FORT_GUILD,
+        invited: KEY_FORT_INVITED,
+        member: KEY_FORT_MEMBER_COMPANY,
+    },
     joined: KEY_FORT_JOINED,
     signed: KEY_FORT_SIGNED,
 };
@@ -1486,8 +1589,11 @@ const SIEGE_SIDE: WarSide = WarSide {
     member: ATTACKER_MEMBER,
     faction: ENEMY_FACTION,
     company_end: SIEGE_COMPANY_END,
-    guild: KEY_SIEGE_GUILD,
-    invited: KEY_SIEGE_INVITED,
+    company: CompanyKeys {
+        guild: KEY_SIEGE_GUILD,
+        invited: KEY_SIEGE_INVITED,
+        member: KEY_SIEGE_MEMBER_COMPANY,
+    },
     joined: KEY_SIEGE_JOINED,
     signed: KEY_SIEGE_SIGNED,
 };
@@ -1498,15 +1604,15 @@ fn side_company_steps(seat: &GroupSeat, side: &WarSide, data: &SystemsData<'_>) 
     let board = &data.board;
     let mut steps = vec![faction_step(side.faction)];
     if seat.number() == side.leader {
-        steps.push(company_create_step(
+        steps.extend(company_create_steps(
             board,
-            side.guild,
+            side.company.guild,
             company_name(side, data),
         ));
-        steps.push(company_invite_step(seat, side.member, board, side.invited));
+        steps.extend(company_invite_steps(seat, side.member, board, side.company));
         steps.push(wait_for(board, side.joined, "join of the company"));
     } else {
-        steps.extend(company_join_steps(board, side.invited, side.guild));
+        steps.extend(company_join_steps(board, side.company));
         steps.push(step(
             "tell the leader",
             vec![tell(board, side.joined, |_| String::new())],
@@ -1854,6 +1960,19 @@ mod tests {
     use nw_messages::social::players::FriendRequest;
 
     use super::*;
+
+    /// A member whose own company is the leader's (an earlier run of the same accounts) is in
+    /// it; one in no company or another company is not.
+    #[test]
+    fn a_member_of_the_leaders_company_since_an_earlier_run_is_in_it() {
+        let board = SystemsBoard::default();
+        assert!(!member_in_company(&board, KEY_MEMBER_COMPANY, KEY_GUILD));
+        board.post(KEY_GUILD, "0a0b".to_owned());
+        board.post(KEY_MEMBER_COMPANY, IN_NO_COMPANY.to_owned());
+        assert!(!member_in_company(&board, KEY_MEMBER_COMPANY, KEY_GUILD));
+        board.post(KEY_MEMBER_COMPANY, "0a0b".to_owned());
+        assert!(member_in_company(&board, KEY_MEMBER_COMPANY, KEY_GUILD));
+    }
 
     #[test]
     fn the_friend_values_are_the_clients() {

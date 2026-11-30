@@ -899,6 +899,7 @@ mod tests {
             coins,
             item: Some(ORE.to_owned()),
             quantity,
+            rolls: nw_db::SavedItemRolls::default(),
         }
     }
 

@@ -296,8 +296,8 @@ impl TestClientConfig {
         if hunt.bots > hunt.starts_m.len() * MAX_BOTS_PER_START {
             return invalid("bots", "at most 30 bots per start: more see only bots");
         }
-        if !(positive(hunt.reach_m) && positive(self.swarm.speed_mps)) {
-            return invalid("reach_m", "reach and speed must be finite numbers above 0");
+        if !positive(hunt.reach_m) {
+            return invalid("reach_m", "the reach must be a finite number above 0");
         }
         if hunt.attack_interval_ms == 0 || hunt.respawn_wait_ms == 0 {
             return invalid(
@@ -308,7 +308,6 @@ impl TestClientConfig {
         Ok(HuntSettings {
             fleet,
             starts: hunt.starts_m.clone(),
-            speed_mps: self.swarm.speed_mps,
             reach_m: hunt.reach_m,
             attack_interval: Duration::from_millis(hunt.attack_interval_ms),
             respawn_wait: Duration::from_millis(hunt.respawn_wait_ms),
@@ -366,7 +365,6 @@ impl TestClientConfig {
             fleet,
             nodes,
             search_m: gather.search_m,
-            speed_mps: self.swarm.speed_mps,
             reach_m: gather.reach_m,
             answer_wait: Duration::from_millis(gather.answer_wait_ms),
             gather_wait: Duration::from_millis(gather.gather_wait_ms),

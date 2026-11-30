@@ -23,11 +23,11 @@ use crate::player_content::requirement_met;
 
 /// The separator of the `POITag`s of one `TaskGoToPOITag` cell.
 const POI_TAG_SEPARATOR: char = ',';
-/// How near a player must come to a trigger area's `OverrideLocation` when [`TRIGGER_VOLUMES`]
-/// holds no volume of its `TP_TargetTag` (Unknown: the open-world quest volumes, such as the
-/// beach's `TriggerVol_12_Spawn_A`, were not found in the region capitals, the beach region's
-/// `region.slicedata` or the 2,321 trigger, volume, quest and tutorial slices of the paks; the
-/// open-world start trigger fired with the player 17.2 m from it at its spawn).
+/// How near a player must come to a trigger area's `OverrideLocation` when neither
+/// [`TRIGGER_VOLUMES`] nor the level's quest volume file ([`TaskBook::with_volume_tags`]) holds a
+/// volume of its `TP_TargetTag` (Inferred: the open-world start trigger fired with the player
+/// 17.2 m from it at its spawn; the tags with no volume in the level data are those of entities
+/// with no detection shape and those of other levels).
 const TRIGGER_RADIUS_M: f32 = 18.0;
 /// Half of a box side.
 const HALF: f32 = 0.5;
@@ -377,16 +377,16 @@ const OPEN_WORLD_AREAS: [(&str, Position); 3] = [
 /// Where a trigger area task waits for the player.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TriggerArea {
-    /// The level's volume of its tag.
+    /// The tutorial level's volume of its tag.
     Volume(TriggerVolume),
     /// [`TRIGGER_RADIUS_M`] around its `OverrideLocation`, for a tag without a known volume.
     Around(Position),
 }
 
 impl TriggerArea {
-    /// The area of a task of tag `tag` and `OverrideLocation` `location`: the tag's volume, else
-    /// around the location, else around the tag's retail place ([`OPEN_WORLD_AREAS`]); `None`
-    /// without any.
+    /// The area of a task of tag `tag` and `OverrideLocation` `location`, when the level's quest
+    /// volume file has no volume of the tag: the tag's tutorial volume, else around the location,
+    /// else around the tag's retail place ([`OPEN_WORLD_AREAS`]); `None` without any.
     fn of(tag: Option<&str>, location: Option<Position>) -> Option<Self> {
         tag.and_then(|tag| {
             TRIGGER_VOLUMES
@@ -492,14 +492,14 @@ pub(crate) enum TaskKind {
     /// Done when the player comes into the area, or goes out of it when it waits for a
     /// `leave`; without an area, never.
     TriggerArea {
-        /// The area.
+        /// The area of a tag with no volume in the level's quest volume file ([`TriggerArea::of`]).
         area: Option<TriggerArea>,
         /// It waits for the player to leave the volume (`TriggerAreaType` Leave).
         leave: bool,
-        /// The `POITag` of an area whose row has no `OverrideLocation` and whose volume is not
-        /// known: the area is also done while the player is in that point of interest. Live
-        /// 2026-10-01: `TriggerVol_12_Whisper6` (POI `watchtower`, the campsite of Aelstrom and
-        /// Urda) was entered by another path than retail's, away from its retail place.
+        /// A place the player is in while in the area: the `TP_TargetTag` when the level's quest
+        /// volume file holds a volume of it (the player's body is in such a volume); else, for
+        /// a row with no `OverrideLocation` and no tutorial volume, its `POITag`, else its tag
+        /// (a trigger area of a dungeon script by that name).
         place: Option<String>,
     },
     /// Done after `count` kills of mobs of the type; with a `place` (a `POITag`), only kills
@@ -688,6 +688,14 @@ pub(crate) enum TaskKind {
     ChooseFaction,
     /// Done after the player dies `count` times (`TaskDie`).
     Die { count: u32 },
+    /// Done after the player's faction took `count` faction control points of territory
+    /// `territory` (any territory without one) with the player in the capture
+    /// (`TaskControlPoint`; client: "Task that tracks the state of a faction's territory
+    /// possession"; its mission text is "Capture a Faction Control Point in {TerritoryID} for
+    /// the Marauders", and `TerritoryIDOverride` of the mission row names the territory).
+    /// Inferred: the step counts a take, and only for the players that took the point; no
+    /// retail capture holds this step.
+    ControlPoint { territory: Option<u32>, count: u32 },
     /// A task whose row names nothing to wait for (an empty cell its type needs: the item of
     /// `01_SoleSurvivor_GiveItem1`, the place of ten `TaskGoToPOITag` rows): done at once, as
     /// retail runs `01_SoleSurvivor_GiveItem1` (the real tutorial run test below).
@@ -696,7 +704,7 @@ pub(crate) enum TaskKind {
     /// as `PuzzleMSQGong`): done when the sim solves that puzzle for the player
     /// ([`Event::PuzzleSolved`], `crate::world::puzzles`).
     SlayerScript(String),
-    /// A task type this server does not run yet (emotes, PvP control points): never done, so
+    /// A task type this server does not run yet (emotes): never done, so
     /// its quest waits and pays no reward; its start logs it.
     NotRun(String),
 }
@@ -941,9 +949,26 @@ pub struct TaskRow {
 pub struct TaskBook {
     rows: Vec<TaskRow>,
     by_id: HashMap<String, usize>,
+    /// The lowercase tags of the level's quest volumes ([`Self::with_volume_tags`]).
+    volume_tags: HashSet<String>,
 }
 
+/// The lowercase `Type` of a task that starts and tracks another objective (`TaskObjective`).
+const OBJECTIVE_TASK_KIND: &str = "taskobjective";
+
 impl TaskBook {
+    /// Whether a `TaskObjective` row names objective `objective` (any case): such a task
+    /// starts it.
+    pub(crate) fn tracks_objective(&self, objective: &str) -> bool {
+        self.rows.iter().any(|row| {
+            row.kind.eq_ignore_ascii_case(OBJECTIVE_TASK_KIND)
+                && row
+                    .item_name
+                    .as_deref()
+                    .is_some_and(|tracked| tracked.eq_ignore_ascii_case(objective))
+        })
+    }
+
     /// The book of `rows`.
     pub fn new(rows: Vec<TaskRow>) -> Self {
         let by_id = rows
@@ -951,7 +976,20 @@ impl TaskBook {
             .enumerate()
             .map(|(index, row)| (row.task_id.to_lowercase(), index))
             .collect();
-        Self { rows, by_id }
+        Self {
+            rows,
+            by_id,
+            volume_tags: HashSet::new(),
+        }
+    }
+
+    /// The same book for a level whose quest volume file holds volumes of the tags
+    /// `volume_tags` (lowercase): a `TaskTriggerArea` of such a tag waits for the player in the
+    /// tag's volumes, not around its `OverrideLocation` ([`TaskKind::TriggerArea`]).
+    #[must_use]
+    pub fn with_volume_tags(mut self, volume_tags: HashSet<String>) -> Self {
+        self.volume_tags = volume_tags;
+        self
     }
 
     /// The tree under task `root`, as [`ObjectiveTree::build`].
@@ -993,6 +1031,7 @@ impl TaskBook {
                 }
             },
             root,
+            &self.volume_tags,
         )
     }
 }
@@ -1045,7 +1084,7 @@ pub fn task_rows(tables: &Tables) -> Vec<TaskRow> {
 /// The game events (lowercase ids) that a `TaskGameEvent` of `rows` counts.
 pub fn counted_game_events(rows: &[TaskRow]) -> HashSet<String> {
     rows.iter()
-        .filter_map(|row| match kind_of(row) {
+        .filter_map(|row| match kind_of(row, &HashSet::new()) {
             TaskKind::GameEvent { event, .. } => Some(event.to_lowercase()),
             _ => None,
         })
@@ -1056,7 +1095,7 @@ pub fn counted_game_events(rows: &[TaskRow]) -> HashSet<String> {
 /// gatherables of their quest objects among them ([`ObjectiveRun::gather_drops`]).
 pub fn quest_drop_sources(rows: &[TaskRow]) -> HashSet<String> {
     rows.iter()
-        .filter_map(|row| match kind_of(row) {
+        .filter_map(|row| match kind_of(row, &HashSet::new()) {
             TaskKind::GatherItems {
                 drop: Some(drop), ..
             }
@@ -1134,7 +1173,9 @@ fn have_family(tree: &ObjectiveTree, index: usize) -> Option<String> {
 
 /// The kind of `row`. The type cell's case varies (Observed: `TASKUNLOCKACHIEVEMENT` and
 /// `TasklockAchievement` in the objective task sheets), so it is matched without case.
-fn kind_of(row: &TaskRow) -> TaskKind {
+/// The kind of the task of `row` in a level whose quest volume file holds volumes of the
+/// lowercase tags `volume_tags`.
+fn kind_of(row: &TaskRow, volume_tags: &HashSet<String>) -> TaskKind {
     let item = || row.item_name.clone().unwrap_or_default();
     let crc = || lowercase_crc32(&item());
     let count = row
@@ -1173,12 +1214,20 @@ fn kind_of(row: &TaskRow) -> TaskKind {
                 place: place(),
             })
     };
-    let gather = |returned| TaskKind::GatherItems {
-        item: item(),
-        count,
-        drop: drop(),
-        chest: chest(),
-        returned,
+    // A gather row that names no item waits for nothing (`Quest_28004_Task_4` and
+    // `Quest_28005_Task_3`: no `ItemName`, `TargetQty` 0). Observed, retail `quest_28004` and
+    // `quest_28005`: the client completed both quests (1,160.958 s and 1,036.608 s), so the row
+    // did not hold them. Inferred: it is done at once, as the other rows with nothing to wait
+    // for.
+    let gather = |returned| match filled(&row.item_name) {
+        Some(item) => TaskKind::GatherItems {
+            item,
+            count,
+            drop: drop(),
+            chest: chest(),
+            returned,
+        },
+        None => TaskKind::Empty,
     };
     let fishing = |step| TaskKind::Fishing { step, count };
     let catch = |rule| TaskKind::CatchFish { rule, count };
@@ -1212,22 +1261,34 @@ fn kind_of(row: &TaskRow) -> TaskKind {
         "taskcutscenecomplete" => TaskKind::CutsceneComplete(crc()),
         "tasktriggerarea" => {
             let location = row.override_location.as_deref().and_then(location_of);
-            let area = TriggerArea::of(row.target_tag.as_deref(), location);
+            let tag = filled(&row.target_tag);
+            let area = TriggerArea::of(tag.as_deref(), location);
             let leave = row
                 .trigger_area_type
                 .as_deref()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case(LEAVE_AREA_TYPE));
-            let known_volume = matches!(area, Some(TriggerArea::Volume(_)));
-            // Without a location or a tutorial volume, the area is its POI, else the level's
-            // quest volume of its tag ([`nw_world::collision::QuestVolume`]: the sim counts the
-            // player in that tag while inside).
+            let tutorial_volume = matches!(area, Some(TriggerArea::Volume(_)));
+            // The level's own volume of the tag is the area, whatever the row's location (the
+            // map marker) and POI: the sim counts the player in a tag while its body is in a
+            // volume of it ([`nw_world::collision::QuestVolume::holds_body`]).
+            let level_volume = !tutorial_volume
+                && tag
+                    .as_ref()
+                    .is_some_and(|tag| volume_tags.contains(&tag.to_lowercase()));
+            // Without a location or a volume, the area is its POI, else its tag as a place (a
+            // trigger area of a dungeon script by that name).
             let poi = (!leave).then(|| filled(&row.poi_tag)).flatten();
+            let place = if level_volume {
+                tag
+            } else if location.is_none() && !tutorial_volume {
+                poi.or(tag)
+            } else {
+                None
+            };
             TaskKind::TriggerArea {
-                area,
+                area: area.filter(|_| !level_volume),
                 leave,
-                place: (location.is_none() && !known_volume)
-                    .then(|| poi.or_else(|| filled(&row.target_tag)))
-                    .flatten(),
+                place,
             }
         }
         "taskkillcontribution" => TaskKind::KillContribution {
@@ -1331,7 +1392,7 @@ fn kind_of(row: &TaskRow) -> TaskKind {
         },
         "taskuseitems" => filled(&row.item_name)
             .map_or(TaskKind::Empty, |item| TaskKind::UseItems { item, count }),
-        "taskobjective" => filled(&row.item_name).map_or(TaskKind::Empty, TaskKind::Objective),
+        OBJECTIVE_TASK_KIND => filled(&row.item_name).map_or(TaskKind::Empty, TaskKind::Objective),
         "taskrequiregatheritems" => TaskKind::RequireGather {
             item: item(),
             count,
@@ -1462,6 +1523,10 @@ fn kind_of(row: &TaskRow) -> TaskKind {
         },
         "taskhousescore" => TaskKind::OwnHouses(count),
         "taskdie" => TaskKind::Die { count },
+        "taskcontrolpoint" => TaskKind::ControlPoint {
+            territory: row.territory_id,
+            count,
+        },
         "taskcompletedungeon" => {
             filled(&row.game_mode_id).map_or(TaskKind::Empty, TaskKind::CompleteGameMode)
         }
@@ -1545,17 +1610,26 @@ impl ObjectiveTree {
             .iter()
             .map(|row| (row.task_id.to_lowercase(), row))
             .collect();
-        Self::build_with(&|id| by_id.get(&id.to_lowercase()).copied(), root)
+        Self::build_with(
+            &|id| by_id.get(&id.to_lowercase()).copied(),
+            root,
+            &HashSet::new(),
+        )
     }
 
-    /// The tree under task `root`, with `find` giving the row of a task id.
-    fn build_with<'r>(find: &dyn Fn(&str) -> Option<&'r TaskRow>, root: &str) -> Option<Self> {
+    /// The tree under task `root`, with `find` giving the row of a task id, in a level whose
+    /// quest volume file holds volumes of the lowercase tags `volume_tags`.
+    fn build_with<'r>(
+        find: &dyn Fn(&str) -> Option<&'r TaskRow>,
+        root: &str,
+        volume_tags: &HashSet<String>,
+    ) -> Option<Self> {
         let mut tree = Self {
             tasks: Vec::new(),
             wire_index: Vec::new(),
         };
         let mut path = Vec::new();
-        tree.add(find, root, None, &mut path)?;
+        tree.add(find, root, None, &mut path, volume_tags)?;
         tree.wire_index = vec![0; tree.tasks.len()];
         let mut next = 0;
         tree.number_children_first(0, &mut next);
@@ -1578,6 +1652,7 @@ impl ObjectiveTree {
         id: &str,
         parent: Option<usize>,
         path: &mut Vec<String>,
+        volume_tags: &HashSet<String>,
     ) -> Option<usize> {
         let key = id.to_lowercase();
         if path.contains(&key) {
@@ -1587,7 +1662,7 @@ impl ObjectiveTree {
         let index = self.tasks.len();
         self.tasks.push(Task {
             id: row.task_id.clone(),
-            kind: kind_of(row),
+            kind: kind_of(row, volume_tags),
             interact_tag: row.interact_tag.clone().filter(|tag| !tag.is_empty()),
             game_mode: row.game_mode_id.clone().filter(|mode| !mode.is_empty()),
             stay_active: row.stay_active,
@@ -1598,7 +1673,7 @@ impl ObjectiveTree {
         let children: Vec<usize> = row
             .sub_tasks
             .iter()
-            .filter_map(|child| self.add(find, child, Some(index), path))
+            .filter_map(|child| self.add(find, child, Some(index), path, volume_tags))
             .collect();
         path.pop();
         self.tasks[index].children = children;
@@ -1658,6 +1733,12 @@ impl ObjectiveTree {
 pub enum Event<'a> {
     /// The player died.
     Died,
+    /// The player's faction took a faction control point, and the player was one of the
+    /// capturers.
+    ControlPointTaken {
+        /// The territory of the point.
+        territory: u32,
+    },
     /// A cinematic video started (CRC-32 of its lowercase id).
     CinematicStarted(u32),
     /// A cinematic video ended.
@@ -2354,7 +2435,8 @@ impl ObjectiveRun {
                         | TaskKind::CyclicState { count, .. }
                         | TaskKind::CraftAnyRecipe { count, .. }
                         | TaskKind::UseItems { count, .. }
-                        | TaskKind::Die { count },
+                        | TaskKind::Die { count }
+                        | TaskKind::ControlPoint { count, .. },
                         TaskState::Done,
                     ) => *count,
                     (TaskKind::QuickCourse(_), TaskState::Done) => self
@@ -2891,6 +2973,10 @@ impl ObjectiveRun {
                 ) => (wanted.eq_ignore_ascii_case(item), quantity, *count),
                 (TaskKind::HaveItem(None), Event::ContainerLooted { .. }) => (true, 1, 1),
                 (TaskKind::Die { count }, Event::Died) => (true, 1, *count),
+                (
+                    TaskKind::ControlPoint { territory, count },
+                    Event::ControlPointTaken { territory: taken },
+                ) => (territory.is_none_or(|wanted| wanted == taken), 1, *count),
                 (TaskKind::HasAchievement(wanted), Event::AchievementSet(set)) => {
                     (wanted.eq_ignore_ascii_case(set), 1, 1)
                 }
@@ -4559,11 +4645,17 @@ pub(crate) mod tests {
     fn a_task_type_is_read_in_any_case() {
         // Retail sheets: `TASKUNLOCKACHIEVEMENT` and `TasklockAchievement`.
         assert_eq!(
-            kind_of(&with_item("Up", "TASKUNLOCKACHIEVEMENT", "Pushed")),
+            kind_of(
+                &with_item("Up", "TASKUNLOCKACHIEVEMENT", "Pushed"),
+                &HashSet::new()
+            ),
             TaskKind::UnlockAchievement("Pushed".to_owned())
         );
         assert_eq!(
-            kind_of(&with_item("Down", "TasklockAchievement", "Pushed")),
+            kind_of(
+                &with_item("Down", "TasklockAchievement", "Pushed"),
+                &HashSet::new()
+            ),
             TaskKind::LockAchievement("Pushed".to_owned())
         );
     }
@@ -4599,13 +4691,80 @@ pub(crate) mod tests {
             row("Emote", "TaskPerformEmote"),
         ];
         assert_eq!(
-            kind_of(&rows[1]),
+            kind_of(&rows[1], &HashSet::new()),
             TaskKind::NotRun("TaskPerformEmote".to_owned())
         );
         let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, NOW);
         run.event(Event::Died, NOW);
         assert!(!run.finished(), "no fake success: the quest waits");
+    }
+
+    /// Content bundle 25810808: `Quest_28004_Task_4` is a `TASKGATHERANDRETURNITEMS` row with no
+    /// item; retail ended that quest.
+    #[test]
+    fn a_gather_step_that_names_no_item_is_done_at_once() {
+        let rows = vec![
+            container("Root", "ConsecutiveTaskContainer", &["Nothing", "Wood"]),
+            TaskRow {
+                target_qty: Some(0),
+                ..row("Nothing", "TASKGATHERANDRETURNITEMS")
+            },
+            TaskRow {
+                item_name: Some("WoodT1".to_owned()),
+                target_qty: Some(2),
+                ..row("Wood", "TaskGatherItems")
+            },
+        ];
+        assert_eq!(kind_of(&rows[1], &HashSet::new()), TaskKind::Empty);
+        assert!(matches!(
+            kind_of(&rows[2], &HashSet::new()),
+            TaskKind::GatherItems { .. }
+        ));
+        let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
+        let (run, _) = ObjectiveRun::start(tree, NOW);
+        assert!(run.is_done("Nothing"));
+        assert!(!run.is_done("Wood"));
+    }
+
+    /// Content bundle 25810808: `FM_task_PVP_control_point_C` of mission
+    /// `FM_02_PVP_Control_Point_Covenant_quest` (`TerritoryIDOverride` 2) sits beside the reset
+    /// task `M_task_die_reset`.
+    #[test]
+    fn a_control_point_step_counts_a_take_in_its_territory_only() {
+        const TERRITORY: u32 = 2;
+        const OTHER_TERRITORY: u32 = 4;
+        let point = |id: &str, territory: Option<u32>| TaskRow {
+            territory_id: territory,
+            target_qty: Some(1),
+            ..row(id, "TaskControlPoint")
+        };
+        let rows = vec![
+            container("Root", "ConsecutiveTaskContainer", &["Here", "Anywhere"]),
+            point("Here", Some(TERRITORY)),
+            point("Anywhere", None),
+        ];
+        assert_eq!(
+            kind_of(&rows[1], &HashSet::new()),
+            TaskKind::ControlPoint {
+                territory: Some(TERRITORY),
+                count: 1,
+            }
+        );
+        let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(tree, NOW);
+        let taken = |territory| Event::ControlPointTaken { territory };
+        run.event(Event::Died, NOW);
+        run.event(taken(OTHER_TERRITORY), NOW);
+        assert!(!run.is_done("Here"), "a point of another territory");
+        run.event(taken(TERRITORY), NOW);
+        assert!(run.is_done("Here"));
+        assert!(!run.finished(), "the second step waits for its own take");
+        run.event(taken(OTHER_TERRITORY), NOW);
+        assert!(
+            run.finished(),
+            "a step without a territory counts any point"
+        );
     }
 
     /// `99F_MSQ_ER_MeetWiseman_Puzzle` (`TaskSlayerScript`, `ItemName` `PuzzleMSQGong`) waits
@@ -4617,7 +4776,7 @@ pub(crate) mod tests {
             with_item("Puzzle", "TaskSlayerScript", "PuzzleMSQGong"),
         ];
         assert_eq!(
-            kind_of(&rows[1]),
+            kind_of(&rows[1], &HashSet::new()),
             TaskKind::SlayerScript("PuzzleMSQGong".to_owned())
         );
         let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
@@ -5465,6 +5624,93 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_crown_chamber_steps_end_inside_as_on_retail() {
+        use nw_sim_core::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE, QuestVolume};
+        // The two volumes as the level's quest volume file holds them (build 25810808).
+        let volume = |tag: &str, at: [f32; 3], shape: Geometry| {
+            let mut place = IDENTITY_AFFINE;
+            for (axis, value) in at.iter().enumerate() {
+                place[axis][3] = *value;
+            }
+            QuestVolume {
+                tag: tag.to_owned(),
+                shape,
+                place,
+            }
+        };
+        let hall = volume(
+            "12A_EnterSanctum",
+            [7915.416, 2749.801, 92.514],
+            Geometry::Box {
+                half_extents: [4.0, 5.0, 2.5],
+            },
+        );
+        let scene = volume(
+            "12A_GawainScene_Trigger",
+            [7896.346, 2750.77, 93.0],
+            Geometry::Sphere { radius: 7.0 },
+        );
+        let holds = |volume: &QuestVolume, x: f32, y: f32, z: f32| {
+            volume.holds_body([x, y, z], PLAYER_RADIUS_M, PLAYER_CAPSULE_LINE_M)
+        };
+        // The task's `OverrideLocation` is at the door, outside; the tag's volume decides.
+        let rows = vec![
+            container("Root", "ConsecutiveTaskContainer", &["Door"]),
+            TaskRow {
+                target_tag: Some("12A_EnterSanctum".to_owned()),
+                override_location: Some("7928.856 2750.029 92.555".to_owned()),
+                ..row("Door", "TaskTriggerArea")
+            },
+        ];
+        let book = TaskBook::new(rows).with_volume_tags(HashSet::from([hall.tag.to_lowercase()]));
+        let tree = Arc::new(book.tree("Root").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(tree, NOW);
+        let door = Position {
+            x: 7928.856,
+            y: 2750.029,
+            z: 92.555,
+        };
+        assert!(run.event(Event::Moved(door), NOW).is_empty());
+        assert!(!run.is_done("Door"), "at its location, outside the volume");
+        let facts = |places| Facts {
+            held: &[],
+            places: Some(places),
+            achieved: None,
+            level: None,
+            territories: None,
+            of_family: None,
+            houses: None,
+        };
+        run.sync(&facts(&[]), NOW);
+        assert!(!run.is_done("Door"), "in no volume");
+        run.sync(&facts(&["12A_EnterSanctum"]), NOW);
+        assert!(run.is_done("Door"), "in the volume of its tag");
+        assert!(!holds(&hall, door.x, door.y, door.z));
+        // Retail: the player stood here and the task did not end.
+        assert!(!holds(&hall, 7928.93, 2749.46, 92.56), "outside");
+        assert!(!holds(&hall, 7924.44, 2749.46, 92.56), "landing");
+        assert!(!holds(&hall, 7923.71, 2749.56, 92.57), "landing");
+        assert!(!holds(&hall, 7920.48, 2749.02, 92.57), "run 2, before");
+        // Retail: the player's place when the ended task's state came.
+        assert!(holds(&hall, 7918.54, 2749.54, 92.56), "run 1");
+        assert!(holds(&hall, 7918.68, 2748.05, 92.57), "run 2");
+        // Outside the south and the north side door (live 2026-11-29: both steps ended there
+        // with the 18 m circle).
+        let (south, north) = ([7898.5, 2735.9, 92.5], [7898.5, 2764.1, 92.5]);
+        for side in [south, north] {
+            assert!(!holds(&hall, side[0], side[1], side[2]));
+            assert!(!holds(&scene, side[0], side[1], side[2]));
+        }
+        assert!(holds(&scene, 7895.755, 2749.737, 92.513), "its location");
+        assert!(!holds(&scene, 7904.05, 2749.56, 92.56), "run 1, before");
+        assert!(holds(&scene, 7902.40, 2749.64, 92.56), "run 1");
+        assert!(!holds(&scene, 7905.40, 2749.44, 92.57), "run 2, before");
+        assert!(holds(&scene, 7901.39, 2749.49, 92.57), "run 2");
+        assert!(holds(&scene, 7900.76, 2749.72, 92.56), "scene end");
+    }
+
+    #[test]
     fn kill_types_name_categories_and_id_starts() {
         let categories = categories_of("Corrupted_Sailor_1H_Club_FTUE, Hostile,Corrupted");
         assert!(kills_count(
@@ -5674,7 +5920,7 @@ pub(crate) mod tests {
         let mut unsupported: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for row in task_rows(&bundle.tables) {
-            if let TaskKind::NotRun(_) = kind_of(&row) {
+            if let TaskKind::NotRun(_) = kind_of(&row, &HashSet::new()) {
                 unsupported
                     .entry(row.kind.to_lowercase())
                     .or_default()
@@ -5689,11 +5935,7 @@ pub(crate) mod tests {
             })
             .collect();
         let kinds: Vec<&str> = counts.iter().map(|(kind, _, _)| kind.as_str()).collect();
-        assert_eq!(
-            kinds,
-            ["patroltask", "taskcontrolpoint", "taskperformemote"],
-            "{counts:#?}"
-        );
+        assert_eq!(kinds, ["patroltask", "taskperformemote"], "{counts:#?}");
     }
 
     #[test]
@@ -6591,10 +6833,14 @@ pub(crate) mod tests {
     #[test]
     fn a_place_or_event_task_without_its_cell_is_empty() {
         for kind in ["TaskGoToPOITag", "TaskExitPOITag", "TaskTriggerGameEvent"] {
-            assert_eq!(kind_of(&row("Empty", kind)), TaskKind::Empty, "{kind}");
+            assert_eq!(
+                kind_of(&row("Empty", kind), &HashSet::new()),
+                TaskKind::Empty,
+                "{kind}"
+            );
         }
         assert_eq!(
-            kind_of(&row("Pin", "TaskGameEvent")),
+            kind_of(&row("Pin", "TaskGameEvent"), &HashSet::new()),
             TaskKind::Never,
             "a map pin beside the real step of a partial container never ends"
         );
@@ -6609,5 +6855,113 @@ pub(crate) mod tests {
         assert_eq!(location_of("755.87 342.49 20.90"), Some(AREA));
         assert_eq!(location_of("1 2"), None);
         assert_eq!(location_of("1 2 3 4"), None);
+    }
+}
+
+#[cfg(all(test, feature = "local-data"))]
+mod retail_volume_tests {
+    use nw_content::ContentBundle;
+    use nw_content::layout::repo_layout;
+    use nw_sim_core::character::{PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M};
+    use nw_world::collision::{Geometry, QuestVolume};
+    use nw_world::dungeon_scripts::OPEN_WORLD_LEVEL;
+    use nw_world::quest_volumes::LevelQuestVolumes;
+
+    use super::*;
+
+    /// How near a volume of the file is to its place in the level data, m.
+    const PLACE_TOLERANCE_M: f32 = 0.01;
+
+    /// The one volume of `tag` in `file`.
+    fn volume_of<'a>(file: &'a LevelQuestVolumes, tag: &str) -> &'a QuestVolume {
+        let found: Vec<&QuestVolume> = file
+            .volumes
+            .iter()
+            .filter(|volume| volume.tag == tag)
+            .collect();
+        let [volume] = found.as_slice() else {
+            panic!("one volume of {tag}: {}", found.len());
+        };
+        volume
+    }
+
+    fn at(volume: &QuestVolume, expected: [f32; 3]) {
+        let centre = volume.centre();
+        for (found, expected) in centre.iter().zip(expected) {
+            assert!((found - expected).abs() < PLACE_TOLERANCE_M, "{centre:?}");
+        }
+    }
+
+    /// The two crown chamber volumes of Broken Oath come out of the level's quest volume file
+    /// with the sizes of the level data, and hold the retail players where retail ended the
+    /// steps (`12a_msq_20_collectcrown`, `Playthrough_Part_01`).
+    #[test]
+    fn the_crown_chamber_volumes_are_those_of_the_level_data() {
+        let file = LevelQuestVolumes::load(&repo_layout(), OPEN_WORLD_LEVEL).expect("the file");
+        let hall = volume_of(&file, "12A_EnterSanctum");
+        assert_eq!(
+            hall.shape,
+            Geometry::Box {
+                half_extents: [4.0, 5.0, 2.5]
+            }
+        );
+        at(hall, [7915.416, 2749.801, 92.514]);
+        let scene = volume_of(&file, "12A_GawainScene_Trigger");
+        assert_eq!(scene.shape, Geometry::Sphere { radius: 7.0 });
+        at(scene, [7896.346, 2750.77, 93.0]);
+        let holds = |volume: &QuestVolume, x: f32, y: f32, z: f32| {
+            volume.holds_body([x, y, z], PLAYER_RADIUS_M, PLAYER_CAPSULE_LINE_M)
+        };
+        assert!(!holds(hall, 7928.856, 2750.029, 92.555), "its location");
+        assert!(!holds(hall, 7923.71, 2749.56, 92.57), "the door's landing");
+        assert!(holds(hall, 7918.54, 2749.54, 92.56), "run 1");
+        assert!(holds(hall, 7918.68, 2748.05, 92.57), "run 2");
+        assert!(!holds(scene, 7904.05, 2749.56, 92.56), "run 1, before");
+        assert!(holds(scene, 7902.40, 2749.64, 92.56), "run 1");
+        assert!(holds(scene, 7901.39, 2749.49, 92.57), "run 2");
+    }
+
+    /// Every `TaskTriggerArea` of the real task rows whose tag has a volume in the open world's
+    /// file waits in that volume, and the others keep their area.
+    #[test]
+    fn the_area_tasks_of_the_real_rows_wait_in_the_volumes_of_the_file() {
+        let layout = repo_layout();
+        let file = LevelQuestVolumes::load(&layout, OPEN_WORLD_LEVEL).expect("the file");
+        let tags = file.tags();
+        let rows = task_rows(&ContentBundle::load(&layout).expect("bundle").tables);
+        let (mut in_volume, mut around) = (0, 0);
+        for row in rows
+            .iter()
+            .filter(|row| row.kind.eq_ignore_ascii_case("TaskTriggerArea"))
+        {
+            let tagged = row
+                .target_tag
+                .as_ref()
+                .is_some_and(|tag| tags.contains(&tag.to_lowercase()));
+            match kind_of(row, &tags) {
+                TaskKind::TriggerArea { area, place, .. } if tagged => {
+                    assert_eq!(area, None, "{}", row.task_id);
+                    assert_eq!(place.as_ref(), row.target_tag.as_ref(), "{}", row.task_id);
+                    in_volume += 1;
+                }
+                TaskKind::TriggerArea {
+                    area: Some(TriggerArea::Around(_)),
+                    ..
+                } => around += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            in_volume > around,
+            "{in_volume} in a volume, {around} around"
+        );
+        let door = rows
+            .iter()
+            .find(|row| row.task_id == "12A_MSQ_20_CollectCrown_UnlockDoor")
+            .expect("the door task");
+        assert!(matches!(
+            kind_of(door, &tags),
+            TaskKind::TriggerArea { area: None, place: Some(tag), .. } if tag == "12A_EnterSanctum"
+        ));
     }
 }

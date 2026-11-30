@@ -161,8 +161,9 @@ pub struct GoodsChange {
     pub take_items: Vec<(String, u32)>,
     /// Coins to give back, hundredths.
     pub give_coins: u64,
-    /// Items to give back: id and count.
-    pub give_items: Vec<(String, u32)>,
+    /// Stacks to give back: id, count and the stack's own values (gear score, perks, look), as
+    /// the rows hold them (world migration 0053).
+    pub give_items: Vec<(String, u32, SavedItemRolls)>,
 }
 
 impl GoodsChange {
@@ -192,7 +193,10 @@ impl GoodsChange {
             .chain(
                 self.give_items
                     .iter()
-                    .map(|(item, quantity)| delivery(0, Some((item.clone(), *quantity)))),
+                    .map(|(item, quantity, rolls)| Delivery {
+                        rolls: rolls.clone(),
+                        ..delivery(0, Some((item.clone(), *quantity)))
+                    }),
             )
             .collect()
     }
@@ -212,7 +216,9 @@ pub enum RollbackError {
 /// The change that rolls back `rows` for `character`. A row of the character itself is undone
 /// (what it got is taken, what it lost is given back). A player trade row of the giving side
 /// with the character as the other side is what the character got in that trade: it is taken.
-/// The changes of an item add up over the rows; the sign of the sum says take or give.
+/// The changes of a stack (an item with its own values) add up over the rows; the sign of the
+/// sum says take or give. A stack given back keeps its values (a weapon its gear score and
+/// perks); the takes add up by item.
 ///
 /// # Errors
 ///
@@ -220,7 +226,7 @@ pub enum RollbackError {
 /// sums out of range.
 pub fn rollback_change(rows: &[EconomyRow], character: Uuid) -> Result<GoodsChange, RollbackError> {
     let mut coins: i64 = 0;
-    let mut items: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut items: BTreeMap<(&str, &SavedItemRolls), i64> = BTreeMap::new();
     for row in rows {
         let sign: i64 = if row.character == character {
             -1
@@ -235,7 +241,7 @@ pub fn rollback_change(rows: &[EconomyRow], character: Uuid) -> Result<GoodsChan
             .and_then(|change| coins.checked_add(change))
             .ok_or(RollbackError::TooLarge)?;
         if let Some(item) = row.item.as_deref().filter(|_| row.quantity != 0) {
-            let sum = items.entry(item).or_default();
+            let sum = items.entry((item, &row.rolls)).or_default();
             *sum = sum
                 .checked_add(sign * i64::from(row.quantity))
                 .ok_or(RollbackError::TooLarge)?;
@@ -248,13 +254,25 @@ pub fn rollback_change(rows: &[EconomyRow], character: Uuid) -> Result<GoodsChan
     } else {
         change.give_coins = coins.unsigned_abs();
     }
-    for (item, sum) in items {
+    let mut takes: BTreeMap<&str, u32> = BTreeMap::new();
+    for ((item, rolls), sum) in items {
         match sum.signum() {
-            -1 => change.take_items.push((item.to_owned(), count(sum)?)),
-            1 => change.give_items.push((item.to_owned(), count(sum)?)),
+            -1 => {
+                let taken = takes.entry(item).or_default();
+                *taken = taken
+                    .checked_add(count(sum)?)
+                    .ok_or(RollbackError::TooLarge)?;
+            }
+            1 => change
+                .give_items
+                .push((item.to_owned(), count(sum)?, rolls.clone())),
             _ => {}
         }
     }
+    change.take_items = takes
+        .into_iter()
+        .map(|(item, count)| (item.to_owned(), count))
+        .collect();
     Ok(change)
 }
 
@@ -792,6 +810,7 @@ mod tests {
             coins: 0,
             item: None,
             quantity: 0,
+            rolls: SavedItemRolls::default(),
         }
     }
 
@@ -836,13 +855,48 @@ mod tests {
                 take_coins: 1_200,
                 take_items: vec![(ORE.to_owned(), 5)],
                 give_coins: 0,
-                give_items: vec![(HIDE.to_owned(), 5)],
+                give_items: vec![(HIDE.to_owned(), 5, SavedItemRolls::default())],
             },
             "300 + 1000 - 100 coins taken, 5 ore taken, 7 - 2 hides given back"
         );
         let deliveries = change.deliveries(CHARACTER);
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].item, Some((HIDE.to_owned(), 5)));
+    }
+
+    /// Anti-cheat check "a rolled-back item comes back as a base item": the rows hold the
+    /// stack's own values (world migration 0053), and the give-back keeps them.
+    #[test]
+    fn a_rolled_back_weapon_comes_back_with_its_gear_score_and_perks() {
+        const SWORD: &str = "1hSwordT5";
+        const GEAR_SCORE: u32 = 600;
+        let rolled = SavedItemRolls {
+            gear_score: Some(GEAR_SCORE),
+            perks: Some(vec!["PerkID_Weapon_Test".to_owned()]),
+            ..SavedItemRolls::default()
+        };
+        let plain = EconomyRow {
+            item: Some(SWORD.to_owned()),
+            quantity: -1,
+            ..row(20, nw_db::ECONOMY_KIND_PLAYER_TRADE, OTHER, Some(CHARACTER))
+        };
+        let rows = [
+            EconomyRow {
+                item: Some(SWORD.to_owned()),
+                quantity: -1,
+                rolls: rolled.clone(),
+                ..row(21, nw_db::ECONOMY_KIND_PLAYER_TRADE, CHARACTER, Some(OTHER))
+            },
+            plain,
+        ];
+        let change = rollback_change(&rows, CHARACTER).expect("change");
+        assert_eq!(change.give_items, [(SWORD.to_owned(), 1, rolled.clone())]);
+        assert_eq!(
+            change.take_items,
+            [(SWORD.to_owned(), 1)],
+            "the plain sword it got"
+        );
+        assert_eq!(change.deliveries(CHARACTER)[0].rolls, rolled);
     }
 
     #[test]
@@ -871,7 +925,10 @@ mod tests {
     fn a_give_back_owes_the_coins_and_each_item() {
         let change = GoodsChange {
             give_coins: 50,
-            give_items: vec![(ORE.to_owned(), 2), (HIDE.to_owned(), 1)],
+            give_items: vec![
+                (ORE.to_owned(), 2, SavedItemRolls::default()),
+                (HIDE.to_owned(), 1, SavedItemRolls::default()),
+            ],
             ..GoodsChange::default()
         };
         let deliveries = change.deliveries(CHARACTER);

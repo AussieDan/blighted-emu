@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The daily economy check (world migration 0052): the world's total coins and item units, one
-//! row a day, and a world audit row of the kind `economy` when a day's totals jump.
+//! row a day, and a world audit row of the kind `economy` when a day's totals jump. Since world
+//! migration 0054 the sims write the reasons of their players' coin and item changes
+//! ([`insert_economy_changes`]), and the check sums each day by reason: a reason whose gains
+//! jump from its last day writes its own audit row.
 
 use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
@@ -11,6 +15,10 @@ use crate::world_audit::WorldAuditKind;
 
 /// The command of a jump's audit row.
 const DAILY_CHECK: &str = "daily_check";
+/// The command of the audit row of a reason's jump.
+const DAILY_REASON_CHECK: &str = "daily_reason_check";
+/// How long the changes stay, seconds: a month of proof for staff (Inferred: no retail rule).
+const CHANGE_RETENTION_SECONDS: i64 = 31 * SECONDS_PER_DAY;
 /// The result of a jump's audit row.
 const JUMPED: &str = "jumped";
 /// The sim of a jump's audit row: the director writes it.
@@ -41,7 +49,7 @@ pub struct JumpRule {
 }
 
 /// What the check of one day found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EconomyDay {
     /// The totals now.
     pub totals: EconomyTotals,
@@ -49,6 +57,173 @@ pub struct EconomyDay {
     pub previous: Option<EconomyTotals>,
     /// Whether the rise from it is a jump (an audit row was written).
     pub jumped: bool,
+    /// The reasons whose gains of the day before jumped (an audit row each).
+    pub reason_jumps: Vec<ReasonJump>,
+}
+
+/// Coins or items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// Coins, hundredths of a coin.
+    Coins,
+    /// Item units.
+    Items,
+}
+
+impl ChangeKind {
+    /// Its column value.
+    pub const fn column(self) -> &'static str {
+        match self {
+            Self::Coins => "coins",
+            Self::Items => "items",
+        }
+    }
+}
+
+/// What one player gained and lost for one reason (of one item) over a short time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EconomyChange {
+    /// When the sim wrote it, Unix ms.
+    pub at_unix_ms: u64,
+    /// The character.
+    pub character: Uuid,
+    /// Coins or items.
+    pub kind: ChangeKind,
+    /// The reason's name.
+    pub reason: String,
+    /// The item, for items.
+    pub item_id: Option<String>,
+    /// What it gained.
+    pub gained: u64,
+    /// What it lost.
+    pub lost: u64,
+}
+
+/// A reason whose gains of one day jumped from its last day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasonJump {
+    /// Coins or items.
+    pub kind: String,
+    /// The reason's name.
+    pub reason: String,
+    /// The gains of its newest day before.
+    pub before: u64,
+    /// The gains of the day.
+    pub gained: u64,
+}
+
+/// Adds `changes` of sim `sim` in one transaction.
+///
+/// # Errors
+///
+/// Returns [`DbError::OutOfRange`] for a value its column cannot hold, and
+/// [`DbError::Database`] when a query fails; then no row is stored.
+pub async fn insert_economy_changes(
+    world: &PgPool,
+    sim: &str,
+    changes: &[EconomyChange],
+) -> Result<(), DbError> {
+    let mut transaction = world.begin().await?;
+    for change in changes {
+        sqlx::query(
+            "INSERT INTO economy_change \
+             (at, sim, character_id, kind, reason, item_id, gained, lost) \
+             VALUES (to_timestamp($1::double precision / $2), $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(to_column(change.at_unix_ms, "economy change time")?)
+        .bind(MS_PER_SECOND)
+        .bind(sim)
+        .bind(change.character)
+        .bind(change.kind.column())
+        .bind(&change.reason)
+        .bind(change.item_id.as_deref())
+        .bind(to_column(change.gained, "economy change gained")?)
+        .bind(to_column(change.lost, "economy change lost")?)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Sums the changes of the day before the day that starts at `day_seconds` by kind and reason
+/// (once), drops the changes past [`CHANGE_RETENTION_SECONDS`], and gives the reasons whose
+/// gains jumped from their newest day before under `rule` (an audit row each, in
+/// `transaction`).
+async fn reason_jumps(
+    transaction: &mut Transaction<'_, Postgres>,
+    day_seconds: i64,
+    rule: &JumpRule,
+) -> Result<Vec<ReasonJump>, DbError> {
+    let summed: Vec<(String, String, i64)> = sqlx::query_as(
+        "INSERT INTO economy_daily_reason (day, kind, reason, gained, lost) \
+         SELECT to_timestamp($1)::date - 1, kind, reason, CAST(SUM(gained) AS BIGINT), \
+         CAST(SUM(lost) AS BIGINT) FROM economy_change \
+         WHERE at >= to_timestamp($1 - $2) AND at < to_timestamp($1) GROUP BY kind, reason \
+         ON CONFLICT DO NOTHING RETURNING kind, reason, gained",
+    )
+    .bind(day_seconds)
+    .bind(SECONDS_PER_DAY)
+    .fetch_all(&mut **transaction)
+    .await?;
+    sqlx::query("DELETE FROM economy_change WHERE at < to_timestamp($1)")
+        .bind(day_seconds - CHANGE_RETENTION_SECONDS)
+        .execute(&mut **transaction)
+        .await?;
+    let mut jumped = Vec::new();
+    for (kind, reason, gained) in summed {
+        let before: Option<(i64,)> = sqlx::query_as(
+            "SELECT gained FROM economy_daily_reason WHERE kind = $1 AND reason = $2 \
+             AND day < to_timestamp($3)::date - 1 ORDER BY day DESC LIMIT 1",
+        )
+        .bind(&kind)
+        .bind(&reason)
+        .bind(day_seconds)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some((before,)) = before else {
+            continue;
+        };
+        let (before, gained): (u64, u64) = (
+            from_column(before, "economy reason gained")?,
+            from_column(gained, "economy reason gained")?,
+        );
+        let floor = if kind == ChangeKind::Coins.column() {
+            rule.min_coins
+        } else {
+            rule.min_items
+        };
+        if !jumps(before, gained, rule.share, floor) {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO world_audit (at, kind, sim, command, target, detail, result) \
+             VALUES (now(), $1, $2, $3, (to_timestamp($4)::date - 1)::text || ' ' || $5 || ' ' \
+             || $6, $7, $8)",
+        )
+        .bind(WorldAuditKind::Economy.name())
+        .bind(DIRECTOR)
+        .bind(DAILY_REASON_CHECK)
+        .bind(day_seconds)
+        .bind(&kind)
+        .bind(&reason)
+        .bind(serde_json::json!({
+            "kind": kind,
+            "reason": reason,
+            "gained_before": before,
+            "gained": gained,
+        }))
+        .bind(JUMPED)
+        .execute(&mut **transaction)
+        .await?;
+        jumped.push(ReasonJump {
+            kind,
+            reason,
+            before,
+            gained,
+        });
+    }
+    Ok(jumped)
 }
 
 /// The world's totals now, in `transaction`.
@@ -95,7 +270,8 @@ impl JumpRule {
 /// Stores the totals of the day of `now_unix_ms` (UTC) once: the first check of a day writes
 /// them, a later check of the same day changes nothing. A new day's totals that jumped from the
 /// newest day before under `rule` write a world audit row of the kind `economy`, in the same
-/// transaction. `None` when the day had its row already.
+/// transaction; so does each reason whose gains of the day before jumped ([`reason_jumps`]).
+/// `None` when the day had its row already.
 ///
 /// # Errors
 ///
@@ -161,11 +337,13 @@ pub async fn check_economy_day(
         .execute(&mut *transaction)
         .await?;
     }
+    let reason_jumps = reason_jumps(&mut transaction, day_seconds, rule).await?;
     transaction.commit().await?;
     Ok(Some(EconomyDay {
         totals,
         previous,
         jumped,
+        reason_jumps,
     }))
 }
 
@@ -269,6 +447,82 @@ mod infra_tests {
         assert_eq!(next.totals.coins, 60_000);
         assert!(next.jumped);
         assert_eq!(rows, [("economy".to_owned(), None, JUMPED.to_owned())]);
+    }
+
+    /// Migration 0054: the sims' changes are summed by reason for each day, and a reason whose
+    /// gains jump from its last day writes its own audit row; the others write none.
+    #[tokio::test]
+    async fn a_reason_whose_daily_gains_jump_writes_its_own_audit_row() {
+        const SIM: &str = "sim-test";
+        const STEADY: u64 = 50_000;
+        let change = |at_unix_ms, kind, reason: &str, gained| EconomyChange {
+            at_unix_ms,
+            character: Uuid::from_u128(7),
+            kind,
+            reason: reason.to_owned(),
+            item_id: (kind == ChangeKind::Items).then(|| "IronOreT1".to_owned()),
+            gained,
+            lost: 0,
+        };
+        let (first, second, sums, rows) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            insert_economy_changes(
+                pool,
+                SIM,
+                &[
+                    change(TODAY_MS - 2 * DAY_MS, ChangeKind::Coins, "loot", STEADY),
+                    change(TODAY_MS - 2 * DAY_MS, ChangeKind::Items, "gather", STEADY),
+                ],
+            )
+            .await
+            .expect("changes");
+            let first = check_economy_day(pool, TODAY_MS - DAY_MS, &RULE)
+                .await
+                .expect("first day");
+            insert_economy_changes(
+                pool,
+                SIM,
+                &[
+                    change(TODAY_MS - DAY_MS, ChangeKind::Coins, "loot", STEADY * 40),
+                    change(TODAY_MS - DAY_MS, ChangeKind::Items, "gather", STEADY),
+                ],
+            )
+            .await
+            .expect("changes");
+            let second = check_economy_day(pool, TODAY_MS, &RULE)
+                .await
+                .expect("second day");
+            let sums: i64 = sqlx::query_scalar("SELECT count(*) FROM economy_daily_reason")
+                .fetch_one(pool)
+                .await
+                .expect("sums");
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT command, target FROM world_audit WHERE command = $1 ORDER BY at",
+            )
+            .bind(DAILY_REASON_CHECK)
+            .fetch_all(pool)
+            .await
+            .expect("rows");
+            (first, second, sums, rows)
+        })
+        .await;
+        assert!(
+            first.expect("stored").reason_jumps.is_empty(),
+            "no day before"
+        );
+        let jumps = second.expect("stored").reason_jumps;
+        assert_eq!(
+            jumps,
+            [ReasonJump {
+                kind: "coins".to_owned(),
+                reason: "loot".to_owned(),
+                before: STEADY,
+                gained: STEADY * 40,
+            }]
+        );
+        assert_eq!(sums, 4, "two days of two reasons");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.ends_with("coins loot"), "{rows:?}");
     }
 
     #[tokio::test]

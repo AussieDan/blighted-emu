@@ -21,7 +21,7 @@ use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{GearExtras, GearItem, ItemLook, OpenContainer};
 use uuid::Uuid;
 
-use super::{Gear, MAX_STACK_QUANTITY, Stack, fits, instance_id, stack};
+use super::{Gear, ItemReason, MAX_STACK_QUANTITY, Stack, fits, instance_id, stack};
 
 /// Most slots of a container: the bag and a storage list a fixed array of 500 (paperdoll-
 /// inventory note, section 7; retail bags of 190 to 406 slots grew one slot per new stack).
@@ -606,8 +606,8 @@ impl Gear {
     pub(in crate::world) fn take_moved(
         &mut self,
         bag_slot: u32,
-        instance: [u8; RAW_ID_LEN],
-        quantity: u32,
+        (instance, quantity): ([u8; RAW_ID_LEN], u32),
+        why: ItemReason,
     ) -> Result<MovedStack, ItemRefusal> {
         let index = usize::try_from(bag_slot).map_err(|_| ItemRefusal::NoSuchItem)?;
         let stack = self
@@ -619,9 +619,10 @@ impl Gear {
         if stack.item.locked {
             return Err(ItemRefusal::Locked);
         }
-        let moved = take_out(&mut self.bag[index..=index], instance, quantity)?;
+        let moved = take_out(&mut self.bag[index..=index], instance, quantity)?.moved();
         self.touched();
-        Ok(moved.moved())
+        self.note_items(why, &moved.item_id, -i64::from(moved.quantity));
+        Ok(moved)
     }
 
     /// Takes `quantity` of `item_id` (any case) out of the bag to go to another player (a trade,
@@ -634,7 +635,7 @@ impl Gear {
         item_id: &str,
         instance: Option<[u8; RAW_ID_LEN]>,
         quantity: u32,
-        reason: Option<u8>,
+        (reason, why): (Option<u8>, ItemReason),
     ) -> Result<MovedStack, ItemRefusal> {
         let named = |stack: &Stack| {
             stack.item_id.eq_ignore_ascii_case(item_id)
@@ -689,6 +690,7 @@ impl Gear {
                 }
             }
             self.touched();
+            self.note_items(why, item_id, -i64::from(quantity));
             return Ok(MovedStack {
                 item_id: item_id.to_owned(),
                 quantity,
@@ -724,8 +726,8 @@ impl Gear {
         moved.quantity = quantity;
         let bag_slot = u32::try_from(index).map_err(|_| ItemRefusal::NoSuchItem)?;
         let taken = match reason {
-            Some(reason) => self.take_from_slot_as(bag_slot, quantity, reason),
-            None => self.take_from_slot(bag_slot, quantity),
+            Some(reason) => self.take_from_slot_as(bag_slot, (quantity, reason), why),
+            None => self.take_from_slot(bag_slot, quantity, why),
         };
         if !taken {
             return Err(ItemRefusal::NoSuchItem);
@@ -742,11 +744,11 @@ impl Gear {
         item: &KitItem,
         quantity: u32,
         values: Option<&ItemState>,
-        reason: u8,
+        (reason, why): (u8, ItemReason),
     ) -> bool {
         match values {
-            Some(values) => self.add_with_values(kits, item, quantity, values, reason),
-            None => self.add_as(item, quantity, reason),
+            Some(values) => self.add_with_values(kits, item, quantity, values, (reason, why)),
+            None => self.add_as(item, (quantity, reason), why),
         }
     }
 
@@ -755,9 +757,9 @@ impl Gear {
     /// stays, emptied, in its place, as for a removed item.
     pub(in crate::world) fn drop_worn(
         &mut self,
-        slot_id: u32,
-        quantity: u32,
+        (slot_id, quantity): (u32, u32),
         time_ns: u64,
+        why: ItemReason,
     ) -> Result<MovedStack, ItemRefusal> {
         let index = self
             .worn
@@ -774,12 +776,14 @@ impl Gear {
             stack.item.quantity -= quantity;
             dropped.quantity = quantity;
             self.touched();
+            self.note_items(why, &dropped.item_id, -i64::from(quantity));
             return Ok(dropped);
         }
         if let Some(sheathed) = self.empty_worn(index) {
             self.stamp(sheathed, time_ns);
         }
         self.touched();
+        self.note_items(why, &dropped.item_id, -i64::from(dropped.quantity));
         Ok(dropped)
     }
 
@@ -993,7 +997,7 @@ impl Gear {
         storage: [u8; RAW_ID_LEN],
         item: &KitItem,
         quantity: u32,
-        reason: u8,
+        (reason, why): (u8, ItemReason),
     ) -> bool {
         if quantity == 0 {
             return false;
@@ -1018,6 +1022,7 @@ impl Gear {
             left -= part;
         }
         self.touched();
+        self.note_items(why, &item.item_id, i64::from(quantity));
         true
     }
 
@@ -1031,16 +1036,18 @@ impl Gear {
         item: &KitItem,
         quantity: u32,
         values: &ItemState,
-        reason: u8,
+        (reason, why): (u8, ItemReason),
     ) -> bool {
         if quantity == 0 || !has_room(self.holdings.storages.entry(storage).or_default()) {
             return false;
         }
-        let restored = self.restored_stack(kits, item, quantity.min(MAX_STACK_QUANTITY), values);
+        let quantity = quantity.min(MAX_STACK_QUANTITY);
+        let restored = self.restored_stack(kits, item, quantity, values);
         let mut stack = self.own_instance(restored);
         stack.reason = reason;
         put_in(self.holdings.storages.entry(storage).or_default(), stack);
         self.touched();
+        self.note_items(why, &item.item_id, i64::from(quantity));
         true
     }
 
@@ -1121,10 +1128,11 @@ impl Gear {
         &mut self,
         kits: &StarterKits,
         taken: &[(&KitItem, u32, Option<ItemState>)],
+        why: ItemReason,
     ) -> bool {
         let mut all = true;
         for (item, quantity, values) in taken {
-            all &= self.put_moved(kits, item, *quantity, values.as_ref(), SYNC_MOVED);
+            all &= self.put_moved(kits, item, *quantity, values.as_ref(), (SYNC_MOVED, why));
         }
         if let Some(Opened::Dropped { items, .. }) = &mut self.holdings.opened {
             items.iter_mut().for_each(|entry| *entry = None);
@@ -1380,8 +1388,8 @@ mod tests {
     fn gear() -> Gear {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(STAFF).expect("staff"), 1));
-        assert!(gear.add(kits.item(FLINT).expect("flint"), FLINTS));
+        assert!(gear.add(kits.item(STAFF).expect("staff"), 1, ItemReason::GmGive));
+        assert!(gear.add(kits.item(FLINT).expect("flint"), FLINTS, ItemReason::GmGive));
         gear.first_states();
         gear
     }
@@ -1428,7 +1436,7 @@ mod tests {
             ),
             (Some(0), Some(1))
         );
-        assert!(gear.add(kits.item(NEW_CHEST).expect("chest"), 1));
+        assert!(gear.add(kits.item(NEW_CHEST).expect("chest"), 1, ItemReason::GmGive));
         let bag_slot = gear
             .bag
             .iter()
@@ -1594,7 +1602,7 @@ mod tests {
         let bag_slot = 1;
         assert_eq!(gear.set_locked(LOCATION_BAG, bag_slot, flint, true), Ok(()));
         assert_eq!(
-            gear.take_moved(bag_slot, flint, 1),
+            gear.take_moved(bag_slot, (flint, 1), ItemReason::Drop),
             Err(ItemRefusal::Locked)
         );
         assert_eq!(
@@ -1608,12 +1616,12 @@ mod tests {
         };
         // Flint is a plain resource: it leaves without values of its own and keeps stacking.
         assert_eq!(
-            gear.take_moved(bag_slot, flint, 5),
+            gear.take_moved(bag_slot, (flint, 5), ItemReason::Drop),
             Ok(dropped(FLINT, 5, None))
         );
         assert_eq!(gear.bag_count(FLINT), FLINTS - 5);
         assert_eq!(
-            gear.take_moved(bag_slot, flint, 0),
+            gear.take_moved(bag_slot, (flint, 0), ItemReason::Drop),
             Ok(dropped(FLINT, FLINTS - 5, None)),
             "0: the whole stack"
         );
@@ -1630,7 +1638,7 @@ mod tests {
                 .is_some_and(|values| values.durability.is_some())
         );
         let sword = gear
-            .drop_worn(slot::MAIN_HAND_OPTION_1, 0, 0)
+            .drop_worn((slot::MAIN_HAND_OPTION_1, 0), 0, ItemReason::Drop)
             .expect("sword");
         assert_eq!(sword, dropped(SWORD, 1, sword_values));
         assert_eq!(gear.worn_item(slot::MAIN_HAND_OPTION_1), None);
@@ -1640,7 +1648,7 @@ mod tests {
     fn an_offered_stack_leaves_unless_it_is_bound_or_locked() {
         let mut gear = gear();
         assert_eq!(
-            gear.take_offered(FLINT, None, 3, None),
+            gear.take_offered(FLINT, None, 3, (None, ItemReason::Trade)),
             Ok(MovedStack {
                 item_id: FLINT.to_owned(),
                 quantity: 3,
@@ -1650,14 +1658,14 @@ mod tests {
         );
         assert_eq!(gear.bag_count(FLINT), FLINTS - 3);
         assert_eq!(
-            gear.take_offered(STAFF, None, 1, None),
+            gear.take_offered(STAFF, None, 1, (None, ItemReason::Trade)),
             Err(ItemRefusal::Bound),
             "the kit binds its staff on pickup"
         );
         let flint = bag_instance(&gear, FLINT);
         assert_eq!(gear.set_locked(LOCATION_BAG, 1, flint, true), Ok(()));
         assert_eq!(
-            gear.take_offered(FLINT, Some(flint), 1, None),
+            gear.take_offered(FLINT, Some(flint), 1, (None, ItemReason::Trade)),
             Err(ItemRefusal::Locked)
         );
         assert_eq!(gear.bag_count(FLINT), FLINTS - 3, "a refusal takes nothing");
@@ -1713,7 +1721,7 @@ mod tests {
             assert!(gear.put_in_bag(filler));
         }
         let before = gear.bag.len();
-        assert!(gear.add(kits.item(NEW_CHEST).expect("chest"), 1));
+        assert!(gear.add(kits.item(NEW_CHEST).expect("chest"), 1, ItemReason::GmGive));
         assert_eq!(gear.bag.len(), before + 1);
         let ids: BTreeSet<[u8; RAW_ID_LEN]> =
             gear.stacks().map(|stack| stack.item.instance).collect();

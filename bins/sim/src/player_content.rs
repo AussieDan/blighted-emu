@@ -70,9 +70,11 @@ use std::sync::Arc;
 use nw_content::Tables;
 use nw_content::achievements::AchievementIndexes;
 use nw_content::ftue_entities::FtueLevel;
-use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs, PrefabKey, PrefabMember};
+use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs, PrefabKey, PrefabMember, PrefabPlace};
 use nw_content::starter::StarterKits;
-use nw_messages::{AlcState, AssetId, BundleMember, MemberState, VitalsState};
+use nw_messages::{
+    AlcState, AssetId, BundleMember, MemberState, PositionInTheWorldReplicatedState, VitalsState,
+};
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::charting::ChartRules;
@@ -94,10 +96,8 @@ pub const TUTORIAL_OBJECTIVE: &str = "01_SoleSurvivor2";
 /// takes it after the S1 scene): no player keeps it past the tutorial (retail newchar
 /// 2026-09-18: the class weapons from 448 s on, the sword gone).
 pub const TUTORIAL_SWORD: &str = "1hSwordT2_FTUE";
-/// The first open-world quest, which a player gets when it leaves the tutorial (retail: in the
-/// first open-world state, xp-potion-exit note, section 3.3).
-pub const OPEN_WORLD_OBJECTIVE: &str = "12_GetOffBeach";
-/// Its root task.
+/// The root task of the first open-world quest of the Monarch's Bluffs beach
+/// ([`nw_sim_core::StartBeach::objective`]; xp-potion-exit note, section 3.3).
 pub const OPEN_WORLD_QUEST_ROOT: &str = "12_getoffbeach_container";
 /// The root task of the tutorial quest `01_SoleSurvivor2` (live-tutorial note, appendix A).
 pub const TUTORIAL_QUEST_ROOT: &str = "01_SoleSurvivor2_Container";
@@ -131,7 +131,50 @@ pub struct QuestDef {
     pub wire_objective: String,
     /// A mission's CRC-32 of its lowercase `MissionID` (the record's `m_missionId`).
     pub mission: Option<u32>,
+    /// `ProgressionReward`: the rank and points of a categorical progression its end gives.
+    pub progression_reward: Option<ProgressionReward>,
+    /// `ObjectiveReward`: the objective its end starts.
+    pub next_objective: Option<String>,
+    /// `ScheduleId`: the schedule it is taken in (a season event's, `EventSummer`), or the
+    /// reset point of its cooldown (`Daily`).
+    pub schedule: Option<String>,
+    /// `ShouldResetInProgressQuestOnScheduleEnd`: it leaves the journal when its schedule
+    /// closes.
+    pub resets_at_schedule_end: bool,
 }
+
+/// An objective's `ProgressionReward` cell, `<CategoricalProgressionId> <rank> [<points>]`
+/// (content bundle 25810808: `Covenant 1` on `9804_C_0001_RankUp`, `CovenantTokens 1 1500` on
+/// `98_C_01_theapostate`). Observed, retail `98_c_01_theapostate`: the client completed the
+/// quest at 932.778 s, and at 932.816 s `Covenant` and `CovenantTokens` went from rank 0 to
+/// rank 1 and the token balance rose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressionReward {
+    /// `CategoricalProgressionId`.
+    pub id: String,
+    /// The rank the progression gets.
+    pub rank: u16,
+    /// The points the progression gains.
+    pub points: u32,
+}
+
+impl ProgressionReward {
+    /// The reward of cell `cell`; `None` for a cell without an id and a rank (the lone `1` of
+    /// `Vector_Kiln_PushQuest`).
+    pub fn parse(cell: &str) -> Option<Self> {
+        let mut words = cell.split_whitespace();
+        let id = words.next()?.to_owned();
+        let rank = words.next()?.parse().ok()?;
+        let points = match words.next() {
+            Some(points) => points.parse().ok()?,
+            None => 0,
+        };
+        Some(Self { id, rank, points })
+    }
+}
+
+/// `Type` of an objective that a town board or a faction board gives.
+const MISSION_TYPE: &str = "Mission";
 
 /// The `Objectives` cells a quest needs.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -158,6 +201,16 @@ pub struct ObjectiveRow {
     pub success_event: Option<String>,
     /// `Type`.
     pub kind: String,
+    /// `ProgressionReward`.
+    pub progression_reward: Option<String>,
+    /// `ObjectiveReward`.
+    pub next_objective: Option<String>,
+    /// `PushObjectiveOnReqMet`: the game gives it to a player who meets its requirement.
+    pub pushed: bool,
+    /// `ScheduleId`.
+    pub schedule: Option<String>,
+    /// `ShouldResetInProgressQuestOnScheduleEnd`.
+    pub resets_at_schedule_end: bool,
 }
 
 /// One `MissionData` row (finding "mission board"): an objective template (`ObjectiveID`)
@@ -260,6 +313,12 @@ impl MissionRow {
                 };
                 (goes != *original).then_some(goes)
             }
+            // A control point template names no territory: the mission's
+            // (`FM_02_PVP_Control_Point_Covenant_quest`, `TerritoryIDOverride` 2).
+            "taskcontrolpoint" => Some(TaskRow {
+                territory_id: Some(self.territory_override?),
+                ..row.clone()
+            }),
             "patroltask" => Some(TaskRow {
                 poi_tag: Some(self.patrol_place.clone()?),
                 duration: self
@@ -370,10 +429,25 @@ impl QuestBook {
                     turn_in: cell(row.npc_destination_id.as_ref()),
                     success_event: cell(row.success_game_event_id.as_ref()),
                     kind: row.r#type.clone(),
+                    progression_reward: cell(row.progression_reward.as_ref()),
+                    next_objective: cell(row.objective_reward.as_ref()),
+                    pushed: row.push_objective_on_req_met.unwrap_or_default(),
+                    schedule: cell(row.schedule_id.as_ref()),
+                    resets_at_schedule_end: row
+                        .should_reset_in_progress_quest_on_schedule_end
+                        .unwrap_or_default(),
                 }),
             TaskBook::new(rows),
         )
         .with_missions(mission_rows(tables))
+    }
+
+    /// The same book for a level with the quest volumes of the lowercase tags `volume_tags`
+    /// ([`TaskBook::with_volume_tags`]).
+    #[must_use]
+    pub fn with_volume_tags(mut self, volume_tags: HashSet<String>) -> Self {
+        self.tasks = self.tasks.with_volume_tags(volume_tags);
+        self
     }
 
     /// The same book with the missions `missions`; the first row of an id wins.
@@ -419,6 +493,36 @@ impl QuestBook {
             missions: HashMap::new(),
             mission_by_crc: HashMap::new(),
         }
+    }
+
+    /// Whether objective `id` (any case) is a board mission (`Type` `Mission`) that no data
+    /// starts ([`Self::started_by_data`]): a board gives a mission only by a `MissionData`
+    /// row, so no board gives this one (content bundle 25810808: `FM_0202_objective`, which
+    /// only its own `Objectives` row names).
+    pub(crate) fn mission_without_start(&self, id: &str) -> bool {
+        self.objectives
+            .get(&id.to_lowercase())
+            .is_some_and(|row| row.kind.eq_ignore_ascii_case(MISSION_TYPE))
+            && !self.started_by_data(id)
+    }
+
+    /// Whether the game data starts objective `id` (any case) without an NPC's offer: it is a
+    /// mission or a mission's template, the game pushes it, a quest's end starts it
+    /// (`ObjectiveReward`) or a `TaskObjective` step tracks it.
+    fn started_by_data(&self, id: &str) -> bool {
+        self.missions.contains_key(&id.to_lowercase())
+            || self
+                .missions
+                .values()
+                .any(|mission| mission.objective.eq_ignore_ascii_case(id))
+            || self.objectives.values().any(|row| {
+                (row.pushed && row.id.eq_ignore_ascii_case(id))
+                    || row
+                        .next_objective
+                        .as_deref()
+                        .is_some_and(|next| next.eq_ignore_ascii_case(id))
+            })
+            || self.tasks.tracks_objective(id)
     }
 
     /// Every objective's id and `Type`, then every mission's id and its template's `Type`,
@@ -511,6 +615,13 @@ impl QuestBook {
             limit_group: ObjectiveLimitGroup::of_type(&row.kind),
             wire_objective: row.id.clone(),
             mission: None,
+            progression_reward: row
+                .progression_reward
+                .as_deref()
+                .and_then(ProgressionReward::parse),
+            next_objective: row.next_objective.clone(),
+            schedule: row.schedule.clone(),
+            resets_at_schedule_end: row.resets_at_schedule_end,
         }
     }
 }
@@ -609,8 +720,9 @@ pub fn requirement_met(expression: &str, has: impl Fn(&str) -> bool) -> bool {
 pub struct MobLook {
     /// The creature slice asset of its spawn card.
     pub asset: AssetId,
-    /// The component of its `ALCReplicatedState`.
-    pub alc_component: u64,
+    /// Where its place goes: its `ALCReplicatedState`, or the position state of a mob that
+    /// stands (a totem).
+    pub place: PrefabPlace,
     /// The component of its vitals state.
     pub vitals_component: u64,
     /// Its retail first `ALCReplicatedState`, moved to each spawn point; `None` when the table
@@ -619,6 +731,8 @@ pub struct MobLook {
     /// Its retail first vitals state, with each mob's health written in; `None` when the table
     /// has none.
     pub vitals: Option<VitalsState>,
+    /// Its retail first position state (a mob that stands), with each mob's place written in.
+    pub position: Option<PositionInTheWorldReplicatedState>,
     /// Its other states when it comes into view.
     pub first: Vec<BundleMember>,
     /// Its other states when it dies.
@@ -626,6 +740,9 @@ pub struct MobLook {
     /// The paperdoll states that draw its weapon right after a fresh spawn (retail sailor 1:
     /// with its first states, 102 to 136 ms after its card).
     pub drawn: Vec<BundleMember>,
+    /// Whether retail showed it as an object, not a mob
+    /// ([`nw_content::mob_prefabs::MobPrefab::is_object`]).
+    pub object: bool,
 }
 
 /// The look of every mob prefab, by vitals id and slice asset.
@@ -665,11 +782,17 @@ impl MobLooks {
                 // them with its own place and health.
                 let mut alc = None;
                 let mut vitals = None;
+                let mut position = None;
                 let mut first = Vec::new();
                 for member in members(&prefab.first_members) {
                     match member.state {
                         MemberState::Alc(state) => alc = Some(state),
                         MemberState::Vitals(state) => vitals = Some(state),
+                        MemberState::Position(state)
+                            if prefab.place == PrefabPlace::Position(member.component) =>
+                        {
+                            position = Some(state);
+                        }
                         state => first.push(BundleMember {
                             component: member.component,
                             state,
@@ -681,13 +804,15 @@ impl MobLooks {
                         id: prefab.asset,
                         sub_id: prefab.sub_id,
                     },
-                    alc_component: prefab.alc_component,
+                    place: prefab.place,
                     vitals_component: prefab.vitals_component,
                     alc,
                     vitals,
+                    position,
                     first,
                     death: members(&prefab.death_members),
                     drawn: members(&prefab.drawn_members),
+                    object: prefab.is_object(),
                 };
                 (key, look)
             })
@@ -712,6 +837,16 @@ impl MobLooks {
             .or_else(|| self.by_key.get(self.spawned.get(&vitals_id)?))
     }
 
+    /// The look of the object with slice asset `asset` (a boss's attack object, a hazard:
+    /// [`MobLook::object`]); of two vitals ids with that asset, the lower one's.
+    pub fn object(&self, asset: [u8; ASSET_ID_LEN]) -> Option<&MobLook> {
+        self.by_key
+            .iter()
+            .filter(|((_, own), look)| *own == asset && look.object)
+            .min_by_key(|((vitals_id, _), _)| *vitals_id)
+            .map(|(_, look)| look)
+    }
+
     /// These looks with the creature slices `spawned` (vitals id, slice asset) that the level's
     /// spawners spawn ([`nw_content::creature_animations::CreatureAnimations::spawned`]): a
     /// vitals id without a prefab of its own shows a prefab of its slice (the one of the lowest
@@ -727,7 +862,12 @@ impl MobLooks {
         spawned: impl IntoIterator<Item = (u32, [u8; ASSET_ID_LEN])>,
     ) -> Self {
         let mut of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey> = HashMap::new();
-        for key in self.by_key.keys() {
+        for key in self
+            .by_key
+            .iter()
+            .filter(|(_, look)| !look.object)
+            .map(|(key, _)| key)
+        {
             of_asset
                 .entry(key.1)
                 .and_modify(|known| *known = (*known).min(*key))
@@ -952,6 +1092,9 @@ pub struct PlayerContent {
     pub lore_points: PlacedPoints,
     /// The time of day of the sim level's spawns, gatherable points and encounter slices.
     pub time_of_day: TimedPlaces,
+    /// When each schedule of the game data is open (the table and the remote config's
+    /// overrides): an open world encounter whose spawner names one runs only then.
+    pub schedules: nw_content::schedules::Schedules,
     /// The `LoreData` notes.
     pub lore_notes: LoreNotes,
     /// The crafting recipes.
@@ -971,7 +1114,7 @@ pub struct PlayerContent {
     /// The interact tags of the level's objects, for `TaskInteract`.
     pub interact_tags: InteractTags,
     /// The level's quest trigger volumes, for `TaskTriggerArea` (their `m_targetTag` is a place
-    /// the player is in while inside).
+    /// the player is in while its body is inside); set with [`Self::set_quest_volumes`].
     pub quest_volumes: Vec<QuestVolume>,
     /// The level's zone capital plots: each one's place and raw id, the provider a mission board
     /// in its zone names.
@@ -1027,6 +1170,9 @@ pub struct PlayerContent {
     /// The door capitals of the level ([`nw_content::level_doors`]); empty until the sim loads
     /// their file.
     pub level_doors: nw_content::level_doors::LevelDoors,
+    /// Where a pass of each level door lands ([`crate::world::door_frames`]); empty until the
+    /// sim loads the door capitals.
+    pub level_door_frames: crate::world::door_frames::DoorFrames,
     /// The war boards of the level's towns ([`sign_boards`]); empty until the sim loads the level.
     pub war_boards: Vec<SignBoard>,
     /// The town project boards of the level's towns ([`sign_boards`]); empty until the sim loads
@@ -1745,6 +1891,18 @@ impl QuestObjects {
 }
 
 impl PlayerContent {
+    /// Takes the level's quest volumes `volumes`: the sim counts a player in a volume's tag
+    /// while its body is inside, and each `TaskTriggerArea` of such a tag waits in the tag's
+    /// volumes ([`QuestBook::with_volume_tags`]).
+    pub fn set_quest_volumes(&mut self, volumes: Vec<QuestVolume>) {
+        let tags = volumes
+            .iter()
+            .map(|volume| volume.tag.to_lowercase())
+            .collect();
+        self.quests = std::mem::take(&mut self.quests).with_volume_tags(tags);
+        self.quest_volumes = volumes;
+    }
+
     /// The player content of `tables` (with the datasheet overrides of `gameplay` applied)
     /// with the mob looks `mob_looks`, the creature animations `creature_animations`, the
     /// tutorial level's entities `tutorial_level`, the gatherable points and capitals of the
@@ -1853,6 +2011,7 @@ impl PlayerContent {
             encounter_objects: nw_content::town_props::TownProps::default(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
+            level_door_frames: crate::world::door_frames::DoorFrames::default(),
             war_boards: Vec::new(),
             town_boards: Vec::new(),
             war_forts: nw_content::war_forts::WarForts::default(),
@@ -1902,6 +2061,10 @@ impl PlayerContent {
                 limits: LootLimits::from_tables(tables),
                 clock: resets,
             }),
+            schedules: nw_content::schedules::Schedules::build(
+                tables.schedule_data.iter().flat_map(|table| &table.rows),
+                &gameplay.schedule_overrides,
+            ),
             gameplay,
             progression: Progression::of_tables(tables),
             titles: TitleRules::from_tables(tables),
@@ -2048,6 +2211,130 @@ mod tests {
     use nw_world::instanced_loot::{InstancedGather, POI_LOOT};
 
     use super::*;
+
+    /// The content table gives the `0716_0101_malevolentofferings` totem its retail card: no
+    /// ALC state, its place in its position state (retail asset `dfca856d...`).
+    #[test]
+    fn the_totem_of_malevolent_offerings_has_a_look_that_stands() {
+        let prefabs = MobPrefabs::load(&nw_content::layout::repo_layout()).expect("table");
+        let (looks, _) = MobLooks::of(&prefabs);
+        let totem = looks
+            .look(
+                nw_formats::objectstream::lowercase_crc32("Lost_Totem_60"),
+                None,
+            )
+            .expect("the totem's look");
+        assert!(
+            matches!(totem.place, PrefabPlace::Position(_)),
+            "{:?}",
+            totem.place
+        );
+        assert!(totem.alc.is_none() && totem.position.is_some());
+        assert_eq!(
+            hex::encode(totem.asset.id),
+            "dfca856db79554028007299f865ece4c"
+        );
+    }
+
+    #[test]
+    fn a_progression_reward_cell_names_its_progression_rank_and_points() {
+        // Content bundle 25810808: `9804_C_0001_RankUp`, `98_C_01_theapostate` and
+        // `Vector_Kiln_PushQuest`.
+        assert_eq!(
+            ProgressionReward::parse("Covenant 1"),
+            Some(ProgressionReward {
+                id: "Covenant".to_owned(),
+                rank: 1,
+                points: 0,
+            })
+        );
+        assert_eq!(
+            ProgressionReward::parse("CovenantTokens 1 1500"),
+            Some(ProgressionReward {
+                id: "CovenantTokens".to_owned(),
+                rank: 1,
+                points: 1_500,
+            })
+        );
+        assert_eq!(ProgressionReward::parse("1"), None);
+        assert_eq!(ProgressionReward::parse("Covenant one"), None);
+    }
+
+    #[test]
+    fn the_data_starts_a_mission_a_template_a_pushed_a_next_and_a_tracked_objective() {
+        use crate::objectives::{TaskBook, TaskRow};
+        const TEMPLATE: &str = "FM_killx_location";
+        const MISSION: &str = "FM_Raid_0205";
+        const PUSHED: &str = "Quest_28007";
+        const FIRST: &str = "98_C_01_theapostate";
+        const NEXT: &str = "98_C_0102_RankUp";
+        const TRACKED: &str = "0402_0401_factionhandoff";
+        const LEGACY: &str = "FM_0202_objective";
+        let row = |id: &str| ObjectiveRow {
+            id: id.to_owned(),
+            root: "root".to_owned(),
+            ..ObjectiveRow::default()
+        };
+        let book = QuestBook::build(
+            [
+                ObjectiveRow {
+                    pushed: true,
+                    ..row(PUSHED)
+                },
+                ObjectiveRow {
+                    next_objective: Some(NEXT.to_owned()),
+                    progression_reward: Some("CovenantTokens 1 1500".to_owned()),
+                    ..row(FIRST)
+                },
+                row(NEXT),
+                row(TRACKED),
+                ObjectiveRow {
+                    kind: MISSION_TYPE.to_owned(),
+                    ..row(LEGACY)
+                },
+                ObjectiveRow {
+                    kind: MISSION_TYPE.to_owned(),
+                    ..row(TEMPLATE)
+                },
+            ],
+            TaskBook::new(vec![
+                TaskRow {
+                    task_id: "root".to_owned(),
+                    kind: "ConsecutiveTaskContainer".to_owned(),
+                    sub_tasks: vec!["push".to_owned()],
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    task_id: "push".to_owned(),
+                    kind: "TaskObjective".to_owned(),
+                    item_name: Some(TRACKED.to_owned()),
+                    ..TaskRow::default()
+                },
+            ]),
+        )
+        .with_missions([MissionRow {
+            id: MISSION.to_owned(),
+            objective: TEMPLATE.to_owned(),
+            ..MissionRow::default()
+        }]);
+        for started in [MISSION, TEMPLATE, PUSHED, NEXT, TRACKED] {
+            assert!(book.started_by_data(&started.to_uppercase()), "{started}");
+        }
+        assert!(!book.started_by_data(FIRST), "an NPC offers it");
+        assert!(!book.started_by_data(LEGACY), "nothing names it");
+        assert!(book.mission_without_start(LEGACY));
+        assert!(
+            !book.mission_without_start(TEMPLATE),
+            "a mission row's template"
+        );
+        assert!(!book.mission_without_start(FIRST), "no board mission");
+        let first = book.quest(FIRST).expect("quest");
+        assert_eq!(first.next_objective.as_deref(), Some(NEXT));
+        assert_eq!(
+            first.progression_reward.map(|reward| reward.points),
+            Some(1_500)
+        );
+    }
 
     #[test]
     fn the_levels_instanced_capitals_and_spawned_slices_have_instanced_gathers() {

@@ -10,7 +10,7 @@ use nw_bus::ItemState;
 use nw_content::starter::{KitItem, StarterKits};
 
 use super::holdings::MAX_CONTAINER_SLOTS;
-use super::{Gear, MAX_STACK_QUANTITY};
+use super::{Gear, ItemReason, MAX_STACK_QUANTITY};
 
 /// One entry to put into the bag: its item, quantity and whether it keeps values of its own (a
 /// stack of its own).
@@ -18,25 +18,27 @@ pub(in crate::world) type BagEntry<'a> = (&'a KitItem, u32, bool);
 
 impl Gear {
     /// Puts one new stack of `quantity` of `item` with its own `values` (its instance id unless
-    /// another stack holds it, gear score, durability, perks, bind state and look) into the bag;
-    /// whether it fit.
+    /// another stack holds it, gear score, durability, perks, bind state and look) into the bag
+    /// in a change of sync reason `reason`, for `why`; whether it fit.
     pub(in crate::world) fn add_with_values(
         &mut self,
         kits: &StarterKits,
         item: &KitItem,
         quantity: u32,
         values: &ItemState,
-        reason: u8,
+        (reason, why): (u8, ItemReason),
     ) -> bool {
         if quantity == 0 {
             return false;
         }
-        let restored = self.restored_stack(kits, item, quantity.min(MAX_STACK_QUANTITY), values);
+        let quantity = quantity.min(MAX_STACK_QUANTITY);
+        let restored = self.restored_stack(kits, item, quantity, values);
         let stack = self.own_instance(restored);
         let added = self.put_in_bag_as(stack, reason);
         if added {
             self.changed = true;
             self.unsaved = true;
+            self.note_items(why, &item.item_id, i64::from(quantity));
         }
         added
     }
@@ -111,9 +113,9 @@ mod tests {
             },
             ..ItemState::default()
         };
-        assert!(gear.add_with_values(&kits, &flint, 1, &values, SYNC_MOVED));
-        assert!(gear.add_with_values(&kits, &flint, 1, &values, SYNC_MOVED));
-        assert!(!gear.add_with_values(&kits, &flint, 0, &values, SYNC_MOVED));
+        assert!(gear.add_with_values(&kits, &flint, 1, &values, (SYNC_MOVED, ItemReason::GmGive)));
+        assert!(gear.add_with_values(&kits, &flint, 1, &values, (SYNC_MOVED, ItemReason::GmGive)));
+        assert!(!gear.add_with_values(&kits, &flint, 0, &values, (SYNC_MOVED, ItemReason::GmGive)));
         let stacks: Vec<_> = gear
             .bag
             .iter()
@@ -140,7 +142,13 @@ mod tests {
         let flint = kits.item(FLINT).expect("flint").clone();
         assert!(gear.has_room_for(&[(&flint, 1, false), (&flint, 1, true)]));
         while gear.bag.len() < MAX_CONTAINER_SLOTS || gear.bag.iter().any(Option::is_none) {
-            assert!(gear.add_with_values(&kits, &flint, 1, &ItemState::default(), SYNC_MOVED));
+            assert!(gear.add_with_values(
+                &kits,
+                &flint,
+                1,
+                &ItemState::default(),
+                (SYNC_MOVED, ItemReason::GmGive)
+            ));
         }
         assert!(!gear.has_room_for(&[(&flint, 1, true)]), "no slot is left");
         assert!(gear.has_room_for(&[]), "nothing always fits");

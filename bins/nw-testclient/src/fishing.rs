@@ -18,7 +18,10 @@
 
 use std::time::Duration;
 
+use nw_messages::FrameKey;
 use nw_messages::fishing::{FishingState, StateTransition};
+
+use crate::record_walk::Mover;
 
 /// How long the attack key charges a cast (retail held it 1.2 to 2.0 s; the cast bar fills in
 /// 2 s, then falls back).
@@ -244,9 +247,72 @@ impl Angler {
     }
 }
 
+/// The attack key of a hold or let-go act `act` on `mover`: a hold's press goes in one frame and
+/// the held key in every frame until the let-go, whose release goes in one frame; other acts
+/// leave the key as it is. A hold act comes each tick of a charge, faster than the frames: one
+/// queued frame for each sent the release seconds late (runs8 2026-11-29: the server measured
+/// holds of 6.6 to 6.9 s for the bot's 1.5 s casts, and each cast fell 7 m away, on land).
+pub fn attack_key(mover: &mut Mover, act: FishAct) {
+    match act {
+        FishAct::Hold { pressed } => {
+            if pressed {
+                mover.press(&[&[FrameKey::AttackPress]]);
+            }
+            mover.hold(&[FrameKey::AttackHeld]);
+        }
+        FishAct::LetGo => {
+            mover.hold(&[]);
+            mover.press(&[&[FrameKey::AttackRelease]]);
+        }
+        FishAct::FishingKey | FishAct::Turn(_) | FishAct::Acknowledge(_) => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cast charged over ticks ten times as many as its frames lets go in the frame after the
+    /// let-go: the held key in each frame between.
+    #[test]
+    fn a_charge_holds_the_key_and_lets_go_at_once() {
+        use crate::record_walk::{FRAME, InputDevice};
+        use nw_sim_core::Ground;
+        use nw_sim_core::test_support::FlatGround;
+        use std::sync::Arc;
+        const TICKS_PER_FRAME: u32 = 10;
+        const CHARGE_FRAMES: u32 = 45;
+        let ground: Arc<dyn Ground + Send + Sync> = Arc::new(FlatGround(0.0));
+        let mut mover = Mover::new(InputDevice::Keys, (ground, -1.0));
+        mover.server_place(nw_sim_core::Position {
+            x: 10.0,
+            y: 10.0,
+            z: 0.0,
+        });
+        attack_key(&mut mover, FishAct::Hold { pressed: true });
+        let mut records = Vec::new();
+        for frame in 0..CHARGE_FRAMES {
+            for _ in 0..TICKS_PER_FRAME {
+                attack_key(&mut mover, FishAct::Hold { pressed: false });
+            }
+            records.extend(
+                mover
+                    .frame(FRAME * frame)
+                    .map(|input| input.records[0].clone()),
+            );
+        }
+        attack_key(&mut mover, FishAct::LetGo);
+        records.extend(
+            mover
+                .frame(FRAME * CHARGE_FRAMES)
+                .map(|input| input.records[0].clone()),
+        );
+        let last = records.len() - 1;
+        assert!(records[0].attack_pressed());
+        assert!(records[..last].iter().all(|record| record.attack_held()));
+        assert!(records[last].attack_released() && !records[last].attack_held());
+        assert!(!mover.pressing());
+    }
 
     const fn at(ms: u64) -> Duration {
         Duration::from_millis(ms)

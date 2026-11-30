@@ -57,7 +57,9 @@ pub struct LevelCollision {
     pub bodies: Vec<Body>,
     /// The solids of the slices that spawners place later, each where its spawner places it.
     pub deferred: Vec<DeferredSlice>,
-    /// The quest trigger volumes of the level as it loads.
+    /// Always empty since 2026-11-29: the quest trigger volumes of a level are in its quest
+    /// volume file ([`crate::quest_volumes`]). The field stays so that the collision files of
+    /// this schema still read; it goes with the next change of the record types.
     pub volumes: Vec<QuestVolume>,
     /// The placed shapes that block the mobs' `AI` filter and not the `Player` filter.
     pub ai_bodies: Vec<Body>,
@@ -140,25 +142,128 @@ pub enum QueryFilter {
 
 /// A quest trigger volume (finding "trigger volumes"): an entity with an
 /// `ObjectiveDetectionVolumeComponent` (`m_targetTag`, the `TargetTag` a `TaskTriggerArea` names)
-/// and a `DetectionVolumeComponent` (its query shape, `m_shape`), placed in the world with its
-/// entity's scale, unlike a rigid body's query shape. Observed: retail ended
-/// `99F_MSQ_ER_StealBoat_GoToCausewayAlt` (capture `99f_msq_er_stealboat`, 150.248 s) with the
-/// player 5.27 m from the centre of its volume's 5 m half box, inside it only at its entity's
-/// scale of 5; `TriggerVol_12_Whisper6`'s 144 m sphere has the retail whisper point on its edge.
+/// and a `DetectionVolumeComponent` (its query shape, `m_shape`), as the level's quest volume
+/// file holds it ([`crate::quest_volumes`]).
+///
+/// The shape's sizes are world metres and `place` has no scale: the level data stores the query
+/// shape with the entity's scale already in it (Observed, build 25810808: each sphere's
+/// `m_radius` is its engine sphere's `Radius` times the entity's scale, each `m_aabb` is the half
+/// size of the world bounding box of the engine box at the entity's scale and turn).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuestVolume {
     /// Its `m_targetTag`.
     pub tag: String,
     /// Its shape in its own space: a box or a sphere.
     pub shape: Geometry,
-    /// World from the shape's space.
+    /// World from the shape's space: a turn and a move, no scale.
     pub place: Affine,
 }
+
+/// Steps of the search for the point of a body's middle line nearest to a volume: the distance
+/// to a convex shape has one low along a line, and each step keeps two thirds of the line, so
+/// 40 steps of a 0.8 m line end within a nanometre.
+const BODY_SEARCH_STEPS: usize = 40;
+/// The thirds of a search step.
+const SEARCH_THIRDS: f32 = 3.0;
 
 impl QuestVolume {
     /// Whether the world point `point` is inside the volume.
     pub fn contains(&self, point: Vec3) -> bool {
         shape_contains(&self.shape, &self.place, point)
+    }
+
+    /// The centre of the volume in the world.
+    pub fn centre(&self) -> Vec3 {
+        transform_point(&self.place, [0.0; ROWS])
+    }
+
+    /// Whether a standing body with its feet at the world point `feet` reaches into the volume:
+    /// a capsule of radius `radius` around a line `line` long that starts a radius above the
+    /// feet (a character's physics capsule).
+    ///
+    /// Observed (1,109 ends of `TaskTriggerArea` steps in 1,220 retail ledgers, the player's own
+    /// place at the step's end against the volume of the step's tag): many steps ended with the
+    /// place of the feet outside the volume, up to 0.5 m beside a box and up to 1.5 m under its
+    /// bottom (79 ends), so the body counts and not the place of the feet. With this capsule
+    /// (the player slice's: radius 0.41 m, line 0.8 m) the body is in the volume at 1,024 ends,
+    /// within 0.5 m of it at 50, and 0.5 to 1.9 m from it at 33 (2 more have a stale place).
+    /// Which body shape retail tests is Unknown; the capsule is Inferred.
+    pub fn holds_body(&self, feet: Vec3, radius: f32, line: f32) -> bool {
+        let centre = self.centre();
+        let reach = shape_reach(&self.shape) + line + radius + radius;
+        let apart = sub(feet, centre);
+        if dot(apart, apart) > reach * reach {
+            return false;
+        }
+        let Some(inverse) = invert(&self.place) else {
+            return false;
+        };
+        let mut low = transform_point(&inverse, [feet[0], feet[1], feet[2] + radius]);
+        let mut high = transform_point(&inverse, [feet[0], feet[1], feet[2] + radius + line]);
+        let along = |from: Vec3, to: Vec3, share: f32| -> Vec3 {
+            std::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * share)
+        };
+        for _ in 0..BODY_SEARCH_STEPS {
+            let lower = along(low, high, 1.0 / SEARCH_THIRDS);
+            let upper = along(low, high, 2.0 / SEARCH_THIRDS);
+            if shape_distance(&self.shape, lower) <= shape_distance(&self.shape, upper) {
+                high = upper;
+            } else {
+                low = lower;
+            }
+        }
+        shape_distance(&self.shape, low) <= radius
+    }
+}
+
+/// How far the farthest point of `shape` is from its origin; 0 for a mesh or a convex solid.
+fn shape_reach(shape: &Geometry) -> f32 {
+    let length = |vector: Vec3| dot(vector, vector).sqrt();
+    match shape {
+        Geometry::Box { half_extents } => length(*half_extents),
+        Geometry::Sphere { radius } => *radius,
+        Geometry::Cylinder { from, to, radius } | Geometry::Capsule { from, to, radius } => {
+            length(*from).max(length(*to)) + radius
+        }
+        Geometry::Mesh { .. } | Geometry::Convex { .. } => 0.0,
+    }
+}
+
+/// How far the point `local` of the shape's space is from `shape`: 0 inside a box, a sphere, a
+/// cylinder or a capsule; infinite for a mesh or a convex solid (no point is inside one,
+/// [`shape_contains`]).
+pub fn shape_distance(shape: &Geometry, local: Vec3) -> f32 {
+    match shape {
+        Geometry::Box { half_extents } => {
+            let outside: Vec3 =
+                std::array::from_fn(|axis| (local[axis].abs() - half_extents[axis]).max(0.0));
+            dot(outside, outside).sqrt()
+        }
+        Geometry::Sphere { radius } => (dot(local, local).sqrt() - radius).max(0.0),
+        Geometry::Cylinder { from, to, radius } => {
+            let (axis, offset) = (sub(*to, *from), sub(local, *from));
+            let length = dot(axis, axis).sqrt();
+            if length <= 0.0 {
+                return f32::INFINITY;
+            }
+            let along = dot(offset, axis) / length;
+            let beside = (dot(offset, offset) - along * along).max(0.0).sqrt();
+            let past_end = (-along).max(along - length).max(0.0);
+            let past_side = (beside - radius).max(0.0);
+            past_end.hypot(past_side)
+        }
+        Geometry::Capsule { from, to, radius } => {
+            let (axis, offset) = (sub(*to, *from), sub(local, *from));
+            let length_squared = dot(axis, axis);
+            let share = if length_squared > 0.0 {
+                (dot(offset, axis) / length_squared).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let nearest = sub(offset, axis.map(|value| value * share));
+            (dot(nearest, nearest).sqrt() - radius).max(0.0)
+        }
+        Geometry::Mesh { .. } | Geometry::Convex { .. } => f32::INFINITY,
     }
 }
 
@@ -691,6 +796,94 @@ mod tests {
             "past its turned x half size"
         );
         assert!(!volume.contains([100.0, 200.0, 31.0]), "above it");
+    }
+
+    /// A quest volume of `shape` at (100, 200, 30), not turned.
+    fn volume_of(shape: Geometry) -> QuestVolume {
+        QuestVolume {
+            tag: "Tag".to_owned(),
+            shape,
+            place: [
+                [1.0, 0.0, 0.0, 100.0],
+                [0.0, 1.0, 0.0, 200.0],
+                [0.0, 0.0, 1.0, 30.0],
+            ],
+        }
+    }
+
+    /// The player's capsule: its radius and the length of its middle line, m.
+    const BODY: (f32, f32) = (0.41, 0.8);
+
+    #[test]
+    fn a_box_volume_holds_a_body_that_reaches_into_it() {
+        let hall = volume_of(Geometry::Box {
+            half_extents: [4.0, 5.0, 0.5],
+        });
+        let holds = |x: f32, y: f32, z: f32| hall.holds_body([x, y, z], BODY.0, BODY.1);
+        assert_eq!(hall.centre(), [100.0, 200.0, 30.0]);
+        assert!(holds(100.0, 200.0, 30.0), "its centre");
+        assert!(holds(104.4, 200.0, 30.0), "0.4 m outside its side");
+        assert!(!holds(104.5, 200.0, 30.0), "0.5 m outside its side");
+        assert!(
+            !hall.contains([100.0, 200.0, 28.5]),
+            "the feet are under it"
+        );
+        assert!(holds(100.0, 200.0, 28.5), "the body reaches up into it");
+        assert!(holds(100.0, 200.0, 27.9), "the top of the head, 1.62 m up");
+        assert!(!holds(100.0, 200.0, 27.8), "under its reach");
+        assert!(holds(100.0, 200.0, 30.4), "the feet in its top");
+        assert!(!holds(100.0, 200.0, 30.6), "the feet above it");
+        assert!(!holds(104.3, 205.3, 30.0), "outside its corner");
+    }
+
+    #[test]
+    fn a_turned_box_volume_holds_a_body_along_its_turn() {
+        let turned = &sample().volumes[0];
+        let holds = |x: f32, y: f32| turned.holds_body([x, y, 30.0], BODY.0, BODY.1);
+        assert!(holds(104.3, 200.0), "4 m along world x is its y side");
+        assert!(!holds(104.5, 200.0));
+        assert!(holds(100.0, 203.3), "3 m along world y is its x side");
+        assert!(!holds(100.0, 203.5));
+    }
+
+    #[test]
+    fn a_sphere_volume_holds_a_body_within_its_radius() {
+        let scene = volume_of(Geometry::Sphere { radius: 7.0 });
+        let holds = |x: f32, z: f32| scene.holds_body([x, 200.0, z], BODY.0, BODY.1);
+        assert!(
+            holds(107.4, 29.0),
+            "0.4 m outside, the centre at body height"
+        );
+        assert!(!holds(107.5, 29.0));
+        assert!(holds(100.0, 21.4), "under it: the head reaches it");
+        assert!(!holds(100.0, 21.3));
+        assert!(!holds(1000.0, 30.0), "far away");
+    }
+
+    #[test]
+    fn the_distance_to_a_shape_is_zero_inside_it() {
+        let cylinder = Geometry::Cylinder {
+            from: [0.0, 0.0, 0.0],
+            to: [0.0, 0.0, 10.0],
+            radius: 2.0,
+        };
+        assert_eq!(shape_distance(&cylinder, [1.0, 0.0, 5.0]), 0.0);
+        assert!((shape_distance(&cylinder, [5.0, 0.0, 5.0]) - 3.0).abs() < 1e-5);
+        assert!((shape_distance(&cylinder, [0.0, 0.0, 12.0]) - 2.0).abs() < 1e-5);
+        assert!((shape_distance(&cylinder, [5.0, 0.0, 14.0]) - 5.0).abs() < 1e-5);
+        let capsule = Geometry::Capsule {
+            from: [0.0, 0.0, 0.0],
+            to: [0.0, 0.0, 10.0],
+            radius: 2.0,
+        };
+        assert_eq!(shape_distance(&capsule, [0.0, 0.0, 11.5]), 0.0);
+        assert!((shape_distance(&capsule, [0.0, 0.0, 13.0]) - 1.0).abs() < 1e-5);
+        let mesh = Geometry::Mesh {
+            points: Vec::new(),
+            triangles: Vec::new(),
+        };
+        assert!(shape_distance(&mesh, [0.0; 3]).is_infinite());
+        assert!(!volume_of(mesh).holds_body([100.0, 200.0, 30.0], BODY.0, BODY.1));
     }
 
     #[test]

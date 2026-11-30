@@ -9,10 +9,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nw_messages::FrameKey;
 use nw_messages::WorldPosition;
-use nw_messages::{BodyCodec, ClientInputMsg, InputPosition, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
-use nw_sim_core::Ground;
+use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 
 use crate::crossing_state::CrossingCheck;
@@ -20,7 +20,9 @@ use crate::fleet::{
     BOTS_CONNECTED, BOTS_REGISTERED, BUNDLES_STEADY, BundleClock, FleetBot, FleetRun,
     FleetSettings, NewBot, NewClient, error_kinds, p99, ratio, run_fleet,
 };
-use crate::pair::{Check, INPUT_CHANNEL, SEND_INTERVAL};
+use crate::hunt::send_input;
+use crate::pair::Check;
+use crate::record_walk::{InputDevice, Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
 use crate::route::{MAX_ROUTE_DURATION, Route, RouteError};
 use crate::sync::{SyncProbe, SyncTrack, quantile};
@@ -255,19 +257,19 @@ pub fn bot_route(
     Route::new(points, speed_mps)
 }
 
-/// Where a bot sends itself: the route offset from `start` after `walked`, on the ground where
-/// the level has a height, else at `fallback_z`.
+/// Where a bot walks to: the route offset from `start` after `walked`, on the ground where the
+/// level has a height, else at `fallback_z`.
 pub fn target(
     route: &Route,
     start: [f32; 2],
     fallback_z: f32,
     walked: Duration,
     ground: &(impl Ground + ?Sized),
-) -> Option<InputPosition> {
+) -> Position {
     let [east, north] = route.offset_at(walked);
     let (x, y) = (start[0] + east, start[1] + north);
     let z = ground.height_at(x, y).unwrap_or(fallback_z);
-    InputPosition::from_metres(x, y, z)
+    Position { x, y, z }
 }
 
 /// The start of `starts` nearest to `position`.
@@ -301,18 +303,29 @@ impl BotTrack {
         }
     }
 
-    /// New own positions that arrived `since` the registration.
+    /// New own positions that arrived `since` the registration: the bundles and the places.
     pub fn saw(&mut self, route: &Route, positions: &[WorldPosition], since: Duration) {
-        self.clock.saw(positions.len(), since);
+        self.saw_bundles(positions.len(), since);
         for position in positions {
-            let offset = [position.x - self.start[0], position.y - self.start[1]];
-            self.worst_off_route_m = self.worst_off_route_m.max(route.distance_to(offset));
-            let east = position.x > self.start[0];
-            if self.east_of_start.is_some_and(|before| before != east) {
-                self.crossings += 1;
-            }
-            self.east_of_start = Some(east);
+            self.stood_at(route, [position.x, position.y]);
         }
+    }
+
+    /// `count` own bundles arrived `since` the registration.
+    pub fn saw_bundles(&mut self, count: usize, since: Duration) {
+        self.clock.saw(count, since);
+    }
+
+    /// The bot stood at `at` (east, north): its distance off `route` and its crossings of the
+    /// start line.
+    pub fn stood_at(&mut self, route: &Route, at: [f32; 2]) {
+        let offset = [at[0] - self.start[0], at[1] - self.start[1]];
+        self.worst_off_route_m = self.worst_off_route_m.max(route.distance_to(offset));
+        let east = at[0] > self.start[0];
+        if self.east_of_start.is_some_and(|before| before != east) {
+            self.crossings += 1;
+        }
+        self.east_of_start = Some(east);
     }
 
     /// When the own bundles came.
@@ -326,9 +339,11 @@ struct Bot {
     settings: Arc<SwarmSettings>,
     n: usize,
     ground: Arc<dyn Ground + Send + Sync>,
+    /// Its own body: every input record ([`Mover`]). The server sends no own place for the
+    /// bot's own moves, so its crossings are its body's.
+    mover: Mover,
     view: SyncView,
     walk: Option<Walk>,
-    last_sent: Option<Duration>,
     /// The block changes of every bot of the run.
     probe: Arc<SyncProbe>,
     /// What it saw of the others' blocks.
@@ -446,14 +461,13 @@ impl FleetBot for Bot {
                 if self.walk.is_none() {
                     self.walk = self.first_walk(position, since)?;
                 }
-                // Each position in order: the state before a crossing is the one held before
-                // the message that crosses.
+                self.mover.server_place(Position {
+                    x: position.x,
+                    y: position.y,
+                    z: position.z(),
+                });
                 if let Some(walk) = &mut self.walk {
-                    let before = walk.track.crossings;
-                    walk.track.saw(&walk.route, &[position], since);
-                    if walk.track.crossings > before {
-                        self.state.crossed(walk.track.crossings, since);
-                    }
+                    walk.track.saw_bundles(1, since);
                 }
             }
             for state in &read.own_states {
@@ -461,29 +475,30 @@ impl FleetBot for Bot {
             }
         }
         self.state.tick(since);
+        if self.walk.is_none() {
+            return Ok(());
+        }
+        let blocking = self.block_at(since);
+        self.mover
+            .hold(if blocking { &[FrameKey::Block] } else { &[] });
         let Some(walk) = &mut self.walk else {
             return Ok(());
         };
-        if self
-            .last_sent
-            .is_some_and(|sent| since.saturating_sub(sent) < SEND_INTERVAL)
-        {
-            return Ok(());
-        }
-        self.last_sent = Some(since);
         let walked = walk.walked(&self.settings, self.n, since)?;
-        let Some(position) = target(&walk.route, walk.start, walk.height, walked, &*self.ground)
-        else {
+        let goal = target(&walk.route, walk.start, walk.height, walked, &*self.ground);
+        self.mover.go_to(goal, 0.0);
+        let Some(input) = self.mover.frame(since) else {
             return Ok(());
         };
-        let blocking = self.block_at(since);
-        let body = ClientInputMsg::position_with_block(position, blocking).encode()?;
-        client.send_message(
-            INPUT_CHANNEL,
-            false,
-            RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
-            body,
-        )
+        if let Some(body) = self.mover.place() {
+            // Each place in order: the state before a crossing is the one held before it.
+            let before = walk.track.crossings;
+            walk.track.stood_at(&walk.route, [body.x, body.y]);
+            if walk.track.crossings > before {
+                self.state.crossed(walk.track.crossings, since);
+            }
+        }
+        send_input(client, &input)
     }
 
     fn time_sync_due(&mut self) -> Option<u64> {
@@ -523,7 +538,7 @@ impl FleetBot for Bot {
 pub async fn run_swarm(
     http: &Client,
     settings: Arc<SwarmSettings>,
-    ground: Arc<dyn Ground + Send + Sync>,
+    ground: WalkGround,
     new_client: NewClient,
     stop: watch::Receiver<bool>,
     report: impl FnMut(String),
@@ -533,10 +548,10 @@ pub async fn run_swarm(
     let new_bot: NewBot<Bot> = Arc::new(move |n| Bot {
         settings: Arc::clone(&settings),
         n,
-        ground: Arc::clone(&ground),
+        ground: Arc::clone(&ground.0),
+        mover: Mover::new(InputDevice::Keys, (Arc::clone(&ground.0), ground.1)),
         view: SyncView::default(),
         walk: None,
-        last_sent: None,
         probe: Arc::clone(&probe),
         sync: SyncTrack::default(),
         blocking: false,
@@ -690,12 +705,11 @@ mod tests {
     fn a_route_follows_the_ground() {
         let route = single();
         let walked = Duration::from_secs(1);
-        let on_ground = target(&route, [ORIGIN, ORIGIN], ORIGIN, walked, &Flat).expect("finite");
-        assert!((on_ground.z() - GROUND_HEIGHT).abs() < 0.01);
+        let on_ground = target(&route, [ORIGIN, ORIGIN], ORIGIN, walked, &Flat);
+        assert!((on_ground.z - GROUND_HEIGHT).abs() < 0.01);
         assert!((on_ground.x - (ORIGIN - SPEED_MPS)).abs() < 0.01);
-        let no_ground =
-            target(&route, [ORIGIN, ORIGIN], ORIGIN, walked, &NoGround).expect("finite");
-        assert!((no_ground.z() - ORIGIN).abs() < 0.01);
+        let no_ground = target(&route, [ORIGIN, ORIGIN], ORIGIN, walked, &NoGround);
+        assert!((no_ground.z - ORIGIN).abs() < 0.01);
     }
 
     #[test]

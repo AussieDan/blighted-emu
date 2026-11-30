@@ -15,7 +15,7 @@
 
 use nw_bus::MobGhost;
 use nw_content::combat::MobGuard;
-use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
 use nw_messages::items::FullList;
 use nw_messages::list_delta::ReplicatedList;
 use nw_messages::temporary_affiliation::Affiliation;
@@ -25,11 +25,12 @@ use nw_messages::{
     DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
     LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
-    MessageError, MobStep, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates, RemoteEffect,
-    RemoteMoveFlags, ReplicatedStateBundle, SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS,
-    SPAWN_TELEPORT, STATUS_EFFECTS_TYPE_INDEX, ServerMessage, StatusEffectsState, StepPlace,
-    TeleportStep, VitalsData, VitalsSlot0, VitalsState, boss_phase_change, change_members,
-    offset_from, player_members, raw_id_of_entity, remote_player_members,
+    MessageError, MobStep, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
+    PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
+    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT, STATUS_EFFECTS_TYPE_INDEX,
+    ServerMessage, StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0,
+    VitalsState, WorldPosition, boss_phase_change, change_members, offset_from, player_members,
+    raw_id_of_entity, remote_player_members,
 };
 use nw_sim_core::Position;
 
@@ -178,11 +179,12 @@ enum CardStates {
     Remote,
 }
 
-/// The prefab and the `ALCReplicatedState` component of one kind of entity.
+/// The prefab and the place state of one kind of entity: its `ALCReplicatedState` component,
+/// or the `PositionInTheWorldReplicatedState` component of a mob that stands (a totem).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EntityKind {
     asset: AssetId,
-    alc_component: u64,
+    place: PrefabPlace,
     card_states: CardStates,
 }
 
@@ -190,14 +192,14 @@ impl EntityKind {
     /// The client's own player.
     pub(super) const OWN_PLAYER: Self = Self {
         asset: PLAYER_SLICE_ASSET,
-        alc_component: PLAYER_ALC_COMPONENT,
+        place: PrefabPlace::Alc(PLAYER_ALC_COMPONENT),
         card_states: CardStates::Own,
     };
 
     /// Another player.
     pub(super) const REMOTE_PLAYER: Self = Self {
         asset: PLAYER_SLICE_ASSET,
-        alc_component: PLAYER_ALC_COMPONENT,
+        place: PrefabPlace::Alc(PLAYER_ALC_COMPONENT),
         card_states: CardStates::Remote,
     };
 
@@ -205,7 +207,7 @@ impl EntityKind {
     pub(super) const fn of_look(look: &MobLook) -> Self {
         Self {
             asset: look.asset,
-            alc_component: look.alc_component,
+            place: look.place,
             card_states: CardStates::None,
         }
     }
@@ -219,7 +221,7 @@ impl EntityKind {
                 id: raw_id_of_entity(entity),
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             card_states: CardStates::None,
         }
     }
@@ -274,9 +276,18 @@ pub(super) fn entity_group(
             CardStates::Remote => members.extend(remote_player_members(states())),
         }
     }
-    members.push(BundleMember {
-        component: kind.alc_component,
-        state: MemberState::Alc(AlcState::at_position(pos)),
+    members.push(match kind.place {
+        PrefabPlace::Alc(component) => BundleMember {
+            component,
+            state: MemberState::Alc(AlcState::at_position(pos)),
+        },
+        PrefabPlace::Position(component) => BundleMember {
+            component,
+            state: MemberState::Position(PositionInTheWorldReplicatedState {
+                position: WorldPosition::from_metres(position.x, position.y, position.z),
+                ..PositionInTheWorldReplicatedState::default()
+            }),
+        },
     });
     Some(BundleGroup {
         interest: u64::from(interest),
@@ -331,7 +342,8 @@ pub(super) fn remote_group(
     let Some(mut group) = entity_group(interest, entity, kind, position, carded, None) else {
         return Ok(None);
     };
-    if carded {
+    // A mob that stands has its place in its position state: no ALC state to fill.
+    if carded && matches!(kind.place, PrefabPlace::Alc(_)) {
         full_first_position(&mut group, position, NO_CLOCK_STAMP, |place, stamp| {
             AlcState::remote_spawn(
                 place,
@@ -416,51 +428,70 @@ pub(super) fn mob_group(
     let Some(plain) = group.members.pop() else {
         return Ok(None);
     };
-    let position = match &card.alc {
-        None => Some(plain),
-        Some(frame) => {
-            let alc = if carded {
-                let pos =
-                    InputPosition::from_metres(card.position.x, card.position.y, card.position.z);
-                match (&look.alc, pos) {
-                    // A fresh spawn's card carries no state: its first state follows.
-                    (Some(first), Some(at)) if frame.fresh => first.mob_spawn_card(at),
-                    (Some(first), Some(at)) => first.mob_first(
-                        frame.stamp,
-                        CardPlace {
-                            anchor: frame.anchor,
-                            at,
-                        },
-                        frame.facing,
-                        frame.animation.as_ref(),
-                    )?,
-                    _ => None,
-                }
-                .map(|card_alc| match card.guard_segments {
-                    Some(segments) => card_alc.with_stamina_segments(segments),
-                    None => card_alc,
-                })
-            } else {
-                // A changed guard goes with the mob's next state (Observed: retail sent child 44
-                // in the states after each blocked hit and each regen step).
-                frame
-                    .step
-                    .map(|step| MobStep {
-                        stamina_segments: card
-                            .guard_segments
-                            .filter(|_| card.guard_segments_changed),
-                        ..step
+    let position = if let PrefabPlace::Position(component) = look.place {
+        // A mob that stands sends its place with its card only, with its retail rotation and
+        // scale (the totems of `0716_0101_malevolentofferings`).
+        carded.then(|| BundleMember {
+            component,
+            state: MemberState::Position(PositionInTheWorldReplicatedState {
+                position: WorldPosition::from_metres(
+                    card.position.x,
+                    card.position.y,
+                    card.position.z,
+                ),
+                ..look.position.unwrap_or_default()
+            }),
+        })
+    } else {
+        match &card.alc {
+            None => Some(plain),
+            Some(frame) => {
+                let alc = if carded {
+                    let pos = InputPosition::from_metres(
+                        card.position.x,
+                        card.position.y,
+                        card.position.z,
+                    );
+                    match (&look.alc, pos) {
+                        // A fresh spawn's card carries no state: its first state follows.
+                        (Some(first), Some(at)) if frame.fresh => first.mob_spawn_card(at),
+                        (Some(first), Some(at)) => first.mob_first(
+                            frame.stamp,
+                            CardPlace {
+                                anchor: frame.anchor,
+                                at,
+                            },
+                            frame.facing,
+                            frame.animation.as_ref(),
+                        )?,
+                        _ => None,
+                    }
+                    .map(|card_alc| match card.guard_segments {
+                        Some(segments) => card_alc.with_stamina_segments(segments),
+                        None => card_alc,
                     })
-                    .as_ref()
-                    .map(AlcState::mob_step)
-                    .transpose()?
-            };
-            match alc {
-                Some(alc) => Some(BundleMember {
-                    component: plain.component,
-                    state: MemberState::Alc(alc),
-                }),
-                None => carded.then_some(plain),
+                } else {
+                    // A changed guard goes with the mob's next state (Observed: retail sent child 44
+                    // in the states after each blocked hit and each regen step).
+                    frame
+                        .step
+                        .map(|step| MobStep {
+                            stamina_segments: card
+                                .guard_segments
+                                .filter(|_| card.guard_segments_changed),
+                            ..step
+                        })
+                        .as_ref()
+                        .map(AlcState::mob_step)
+                        .transpose()?
+                };
+                match alc {
+                    Some(alc) => Some(BundleMember {
+                        component: plain.component,
+                        state: MemberState::Alc(alc),
+                    }),
+                    None => carded.then_some(plain),
+                }
             }
         }
     };
@@ -1552,6 +1583,78 @@ mod tests {
         assert_eq!(group.members[1].component, MOB_ALC_COMPONENT);
     }
 
+    /// A mob that stands (retail `Lost_Totem_60`, position state in component 3, no ALC state)
+    /// sends its place in its position state with its card, and no place after it.
+    #[test]
+    fn a_standing_mob_sends_its_place_in_its_position_state_with_its_card_only() {
+        const POSITION_COMPONENT: u64 = 3;
+        const MOB: u64 = (1 << 34) + 0x7c02;
+        /// A scale of 1.5 as binary16.
+        const SCALE_BITS: u16 = 0x3e00;
+        let look = MobLook {
+            asset: AssetId {
+                id: [0xdf; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Position(POSITION_COMPONENT),
+            vitals_component: 1,
+            alc: None,
+            vitals: None,
+            position: Some(PositionInTheWorldReplicatedState {
+                scale: Some(nw_messages::Scale::Uniform(SCALE_BITS)),
+                ..PositionInTheWorldReplicatedState::default()
+            }),
+            first: Vec::new(),
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+        };
+        let state = MobGhost {
+            health: 100,
+            max_health: 100,
+            returning: false,
+            vitals_id: 1,
+            category_id: 2,
+            level: 60,
+        };
+        let card = card_of(MOB, at(), state, None);
+        let carded = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), true)
+            .expect("encode")
+            .expect("group");
+        assert!(
+            carded
+                .members
+                .iter()
+                .all(|member| !matches!(member.state, MemberState::Alc(_))),
+            "no ALC state"
+        );
+        let place = carded
+            .members
+            .iter()
+            .find(|member| member.component == POSITION_COMPONENT)
+            .and_then(|member| match &member.state {
+                MemberState::Position(place) => Some(*place),
+                _ => None,
+            })
+            .expect("its place");
+        let here = at();
+        assert_eq!(
+            place.position,
+            WorldPosition::from_metres(here.x, here.y, here.z)
+        );
+        assert_eq!(
+            place.scale,
+            Some(nw_messages::Scale::Uniform(SCALE_BITS)),
+            "retail scale"
+        );
+        let later = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false)
+            .expect("encode")
+            .into_iter()
+            .flat_map(|group| group.members)
+            .any(|member| member.component == POSITION_COMPONENT);
+        assert!(!later, "no place after the card");
+    }
+
     #[test]
     fn a_mob_card_has_the_retail_bytes_with_a_dynamic_id() {
         // Retail 2026-09-18, the first legionnaire's card (component 0, class 10): `01 03`, its
@@ -1571,13 +1674,15 @@ mod tests {
                 id: LEGIONNAIRE,
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 10,
             alc: None,
             vitals: None,
+            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let state = MobGhost {
             health: 370,
@@ -1631,13 +1736,15 @@ mod tests {
                 id: [0x3c; GDE_ID_LEN],
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             alc: None,
             vitals: None,
+            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let state = MobGhost {
             health: 245,
@@ -1676,16 +1783,18 @@ mod tests {
                 id: [0x3c; GDE_ID_LEN],
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             alc: None,
             vitals: None,
+            position: None,
             first: vec![BundleMember {
                 component: EFFECTS_COMPONENT,
                 state: MemberState::StatusEffects(StatusEffectsState::default()),
             }],
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let state = MobGhost {
             health: 100,
@@ -1729,13 +1838,15 @@ mod tests {
                 id: [0x3c; GDE_ID_LEN],
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             alc: None,
             vitals: None,
+            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let state = MobGhost {
             health: 100,
@@ -1799,13 +1910,15 @@ mod tests {
                 id: [0x3c; GDE_ID_LEN],
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             alc: None,
             vitals: None,
+            position: None,
             first: vec![card_phase.clone()],
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let state = MobGhost {
             health: 100,
@@ -1863,13 +1976,15 @@ mod tests {
                 id: [0xb7; GDE_ID_LEN],
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             alc: None,
             vitals: None,
+            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let looking = BundleMember {
             component: LOOK_TARGETING_COMPONENT,
@@ -1939,14 +2054,16 @@ mod tests {
                 id: SAILOR_ASSET,
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             // A recorded first position somewhere else: the group moves it to the mob.
             alc: InputPosition::from_metres(1.0, 2.0, 3.0).map(AlcState::at_position),
             vitals: None,
+            position: None,
             first: vec![gatherable.clone()],
             death: vec![death.clone()],
             drawn: Vec::new(),
+            object: false,
         };
         let state = |health| MobGhost {
             health,
@@ -2169,13 +2286,15 @@ mod tests {
                 id: [0xb7; GDE_ID_LEN],
                 sub_id: DYNAMIC_SLICE_SUB_ID,
             },
-            alc_component: MOB_ALC_COMPONENT,
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             alc: Some(recorded),
             vitals: None,
+            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
+            object: false,
         };
         let ghost = MobGhost {
             health: 100,

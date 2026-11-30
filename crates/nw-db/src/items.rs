@@ -56,7 +56,7 @@ const INSERT_STORAGE_ITEM: &str = concat!(
 );
 
 /// What an item keeps of its own (world migration 0017). A `None` keeps the item's data value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct SavedItemRolls {
     /// Its gear score; `None`: the item's data gear score.
     pub gear_score: Option<u32>,
@@ -399,21 +399,42 @@ pub async fn save_character_items(
     inventory: &SavedInventory,
     taken_at_ms: u64,
 ) -> Result<SaveOutcome, DbError> {
-    let taken_at_seconds = taken_at_ms as f64 / MILLIS_PER_SECOND;
     let mut transaction = world.begin().await?;
+    let outcome = save_items_in(
+        &mut transaction,
+        character_id,
+        items,
+        inventory,
+        taken_at_ms,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+/// As [`save_character_items`], in `transaction` (it does not commit): a trade or a trading
+/// post order saves the characters it changes with its own rows ([`crate::CharacterSave`]).
+pub(crate) async fn save_items_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    character_id: Uuid,
+    items: &[SavedItem],
+    inventory: &SavedInventory,
+    taken_at_ms: u64,
+) -> Result<SaveOutcome, DbError> {
+    let taken_at_seconds = taken_at_ms as f64 / MILLIS_PER_SECOND;
     let updated = sqlx::query(
         "UPDATE player_character SET items_saved_at = to_timestamp($2) WHERE character_id = $1 \
          AND (items_saved_at IS NULL OR items_saved_at < to_timestamp($2))",
     )
     .bind(character_id)
     .bind(taken_at_seconds)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await?;
     if updated.rows_affected() == 0 {
         let exists: Option<(i32,)> =
             sqlx::query_as("SELECT 1 FROM player_character WHERE character_id = $1")
                 .bind(character_id)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut **transaction)
                 .await?;
         return exists
             .map(|_| SaveOutcome::Older)
@@ -426,7 +447,7 @@ pub async fn save_character_items(
     ] {
         sqlx::query(table)
             .bind(character_id)
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
     }
     for item in items {
@@ -447,11 +468,10 @@ pub async fn save_character_items(
             .bind(dye_column(item.rolls.dye))
             .bind(i64::from(item.rolls.appearance))
             .bind(dye_column(item.rolls.skin_dye))
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?;
     }
-    save_inventory(&mut transaction, character_id, inventory).await?;
-    transaction.commit().await?;
+    save_inventory(transaction, character_id, inventory).await?;
     Ok(SaveOutcome::Saved)
 }
 

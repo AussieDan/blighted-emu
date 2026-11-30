@@ -200,6 +200,21 @@ pub const START_ON_INIT_NAME: u32 = 0x59e3_80bd;
 pub const DESTROY_GDE_TYPE: [u8; UUID_SIZE] = [
     0x28, 0xe4, 0xc1, 0xa4, 0xb9, 0xb4, 0x86, 0x75, 0x59, 0xe8, 0xa2, 0x15, 0x27, 0xd9, 0xda, 0x65,
 ];
+/// `{AAE3B29E-A5FC-4892-BC4F-6E3AADE9CCF2}` the schedule constraint of a spawner entity (class
+/// Inferred: `Javelin::Spawner::ScheduleConstraintComponent`, the one schedule class of the
+/// client's spawner classes). Observed in each of the 57 world boss spawn group masters
+/// (`coatgen/*/worldboss_spawngroup_master_*.dynamicslice`), inside a component of the entity of
+/// its encounter spawner (an element of that type, not a component of its own): `m_scheduleId` (its `Value` is the CRC of the lower case schedule id), the schedule
+/// id text ([`SCHEDULE_TEXT_NAME`]) and `m_invert` (false in all 57). Each master names the
+/// schedule of its boss: `WorldBoss_SpawnGroup_BRIGHTWOOD_Admiral2` `Admiral2`,
+/// `..._Crassus` `LegacyOfCrassus`, `..._Eggciting` `EggcitingDefense`, `..._Spriggan`
+/// `FuryOfTheSpriggan`.
+pub const SCHEDULE_CONSTRAINT_TYPE: [u8; UUID_SIZE] = [
+    0xaa, 0xe3, 0xb2, 0x9e, 0xa5, 0xfc, 0x48, 0x92, 0xbc, 0x4f, 0x6e, 0x3a, 0xad, 0xe9, 0xcc, 0xf2,
+];
+/// The schedule id text field of [`SCHEDULE_CONSTRAINT_TYPE`] (name Unknown, CRC `0dff3914`).
+/// Observed: `Admiral2` beside the `m_scheduleId` value `af6ea229`, the CRC of `admiral2`.
+pub const SCHEDULE_TEXT_NAME: u32 = 0x0dff_3914;
 /// `{1ADB6EF8-E043-FE2E-2351-E6E288346391}` `Javelin::PrefabSpawnRandomizer` (type name
 /// `FUN_143bf2190`, field list `FUN_143bf01e0`: `m_minSpawnCount`, `m_maxSpawnCount`,
 /// `m_normalSpawnTime`, `m_belowMinSpawnTime`, `m_spawnOnStartup`): it triggers some of the
@@ -687,6 +702,18 @@ pub struct ScriptEntity {
     pub timeline_layers: Vec<([u8; UUID_SIZE], u64)>,
     /// The replica index of its [`OBJECTIVES_TYPE`] component; `None` without one.
     pub objectives_component: Option<u32>,
+    /// The [`SCHEDULE_CONSTRAINT_TYPE`] element inside one of its components; `None` without
+    /// one.
+    pub schedule: Option<ScheduleConstraint>,
+}
+
+/// The schedule a spawner spawns in ([`SCHEDULE_CONSTRAINT_TYPE`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleConstraint {
+    /// The schedule id, as the `ScheduleId` column of the game data's `ScheduleData` names it.
+    pub schedule: String,
+    /// `m_invert`: it spawns while the schedule is closed.
+    pub invert: bool,
 }
 
 /// The counts of a [`PREFAB_SPAWN_RANDOMIZER_TYPE`] component.
@@ -966,6 +993,9 @@ struct Names {
     max_spawn_count: u32,
     spawn_on_startup: u32,
     gathering_start_event: u32,
+    schedule_id: u32,
+    value: u32,
+    invert: u32,
 }
 
 impl Names {
@@ -1037,6 +1067,9 @@ impl Names {
             max_spawn_count: lowercase_crc32("m_maxSpawnCount"),
             spawn_on_startup: lowercase_crc32("m_spawnOnStartup"),
             gathering_start_event: lowercase_crc32("m_gatheringStartEvent"),
+            schedule_id: lowercase_crc32("m_scheduleId"),
+            value: lowercase_crc32("Value"),
+            invert: lowercase_crc32("m_invert"),
         }
     }
 }
@@ -1147,6 +1180,43 @@ fn number(element: &Element, name_crc: u32) -> Result<u32, LevelScriptError> {
     find(element, name_crc, FIELD_DEPTH)
         .map_or(Ok(0), Element::as_u32)
         .map_err(LevelScriptError::from)
+}
+
+/// The first descendant of `element` (or `element` itself) of type `type_id`, depth first.
+fn typed_descendant(element: &Element, type_id: [u8; UUID_SIZE]) -> Option<&Element> {
+    if element.type_id == type_id {
+        return Some(element);
+    }
+    element
+        .children
+        .iter()
+        .find_map(|child| typed_descendant(child, type_id))
+}
+
+/// The schedule of a [`SCHEDULE_CONSTRAINT_TYPE`] element; `None` when it names none. Its id
+/// text must be the one whose CRC `m_scheduleId` holds.
+fn schedule_constraint(
+    component: &Element,
+    names: &Names,
+) -> Result<Option<ScheduleConstraint>, LevelScriptError> {
+    let schedule = text(component, SCHEDULE_TEXT_NAME, FIELD_DEPTH)?;
+    if schedule.is_empty() {
+        return Ok(None);
+    }
+    let crc = find(component, names.schedule_id, FIELD_DEPTH)
+        .and_then(|id| id.child(names.value))
+        .map(Element::as_u32)
+        .transpose()?;
+    if crc != Some(lowercase_crc32(&schedule)) {
+        return Err(LevelScriptError::Missing(
+            "schedule constraint",
+            "the m_scheduleId of its id text",
+        ));
+    }
+    Ok(Some(ScheduleConstraint {
+        schedule,
+        invert: flag(component, names.invert)?,
+    }))
 }
 
 fn text(element: &Element, name_crc: u32, depth: usize) -> Result<String, LevelScriptError> {
@@ -1559,6 +1629,11 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         }
         if read.rewards.is_none() {
             read.rewards = difficulty_rewards(component)?;
+        }
+        if read.schedule.is_none()
+            && let Some(constraint) = typed_descendant(component, SCHEDULE_CONSTRAINT_TYPE)
+        {
+            read.schedule = schedule_constraint(constraint, names)?;
         }
         read.replicated.extend(replicated(component, names)?);
         read.destroys_slice |= component.type_id == DESTROY_GDE_TYPE;
@@ -2188,6 +2263,60 @@ mod tests {
         assert_eq!(point.kind, SpawnerKind::Point);
         assert_eq!(point.respawn_s, [30.0, 60.0]);
         assert!(!point.spawn_on_enable);
+    }
+
+    /// The schedule constraint beside a world boss spawner names the boss's schedule by its id
+    /// text, which must match the CRC of `m_scheduleId` (the `BRIGHTWOOD_Admiral2` master).
+    #[test]
+    fn a_spawner_entity_keeps_the_schedule_of_its_constraint() {
+        const SCHEDULE: &str = "Admiral2";
+        let constraint = |id_crc: u32| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        named("m_scheduleId", vec![value("Value", &id_crc.to_be_bytes())]),
+                        Element::with_value(SCHEDULE_TEXT_NAME, SCHEDULE.as_bytes().to_vec()),
+                        value("m_invert", &[0]),
+                    ],
+                ),
+                SCHEDULE_CONSTRAINT_TYPE,
+            )
+        };
+        let slice = |component: Element| {
+            named(
+                "root",
+                vec![named(
+                    "Components",
+                    vec![named(
+                        "element",
+                        vec![named(
+                            "Entities",
+                            vec![entity(1, "WorldBoss_SpawnGroup_Test", vec![component])],
+                        )],
+                    )],
+                )],
+            )
+        };
+        // The constraint is an element inside one of the spawner entity's components.
+        let holder = |id_crc: u32| {
+            named(
+                "element",
+                vec![named("m_constraints", vec![constraint(id_crc)])],
+            )
+        };
+        let script = slice_script(&slice(holder(lowercase_crc32(SCHEDULE)))).expect("script");
+        assert_eq!(
+            script.entities[0].schedule,
+            Some(ScheduleConstraint {
+                schedule: SCHEDULE.to_owned(),
+                invert: false,
+            })
+        );
+        assert!(
+            slice_script(&slice(holder(lowercase_crc32("Mammoth")))).is_err(),
+            "an id text of another CRC is refused"
+        );
     }
 
     /// An area spawner component (`catacombs_extraction_sustainwave`) is a spawner: its alias,

@@ -2,7 +2,13 @@
 //! The passive abilities that combat events trigger: the `AbilityData` rows with `OnHit`,
 //! `OnCrit`, `OnKill`, `OnHitTaken`, `OnBlockedHit`, `OnBlockedHitTaken`, `OnBlockBreak`,
 //! `OnTargetBlockBreak`, `OnHeadShot` or `OnHitBehind` set (1,249 rows of the player tables of build 25810808: weapon mastery
-//! passives and upgrades, item, gem, artifact and set perks, attribute thresholds).
+//! passives and upgrades, item, gem, artifact and set perks, attribute thresholds), and since
+//! 2026-11-29 `OnHitTakenWhileInvulnerable` (32 rows: the dodge success perks),
+//! `OnCritTaken` (12), `OnUsedConsumable` (21: the earring potion perks) and `OnWeaponSwap`
+//! (5). Not read (Unknown or no event the server runs): `OnStatusEffectApplied`, `OnHealed`,
+//! `OnDismount`, `OnExecuted`, `OnTargetSet`, `OnHasDied`, `OnProjPassedThrough`,
+//! `OnHealthChanged`, `OnDeath`, `OnGatheringComplete`, the `AbilityTrigger` cell (`OnPerform`,
+//! `AfterPerform`) and the rows of 1 or 2.
 //!
 //! A row is a trigger, the conditions of the event it needs and the effects it has. The engine
 //! reads these columns (column names in the data, **Inferred** meaning from the names and the
@@ -63,6 +69,12 @@ const RANGED_CELL: &str = "1";
 const ACTIVE_WEAPON_SCOPE: &str = "ActiveWeapon";
 /// The `CDRImmediatelyOptions` that shortens every ability but the named one.
 const ALL_EXCEPT_SCOPE: &str = "AllExcept";
+/// The `RemoveStatusEffects` cell that removes the effects of `StatusEffectsList`.
+const ABILITY_SPECIFIC: &str = "AbilitySpecific";
+/// The `AbilityTrigger` cell of an ability's use.
+const ON_PERFORM: &str = "OnPerform";
+/// The `AbilityTrigger` cell of an ability's end.
+const AFTER_PERFORM: &str = "AfterPerform";
 
 /// The events that fire a node that names none: the holder's hits and the hits on it.
 pub const ALWAYS_ON_TRIGGERS: [Trigger; 2] = [Trigger::Hit, Trigger::HitTaken];
@@ -90,6 +102,33 @@ pub enum Trigger {
     HeadShot,
     /// The holder hit the target from behind (`OnHitBehind`).
     HitBehind,
+    /// A hit on the holder missed in its dodge's invulnerable time (`OnHitTakenWhileInvulnerable`;
+    /// Inferred from the rows: the dodge success perks `Global_Weapon_DodgeSuccess_*`).
+    HitTakenWhileInvulnerable,
+    /// A hit on the holder was a crit (`OnCritTaken`).
+    CritTaken,
+    /// The holder used a consumable (`OnUsedConsumable`; Inferred from the rows: the earring
+    /// perks `Global_Earring_HealthOnPotion` and the others name a potion).
+    UsedConsumable,
+    /// The holder swapped its weapon (`OnWeaponSwap`).
+    WeaponSwap,
+    /// A status effect was applied to the holder (`OnStatusEffectApplied`); the row's
+    /// `StatusEffectBeingApplied` names which ([`Condition::BeingApplied`]).
+    StatusEffectApplied,
+    /// The holder's heal landed on another player (`OnHealed`; Inferred from the rows, the life
+    /// staff and healer set perks with a target health condition).
+    Healed,
+    /// The holder used an ability (`AbilityTrigger` `OnPerform`); the row's `AbilityList`
+    /// names which ([`Condition::Performed`]).
+    Performed,
+    /// The holder's ability ended (`AbilityTrigger` `AfterPerform`).
+    AfterPerformed,
+    /// The holder's hit killed its target (`OnExecuted`). Observed (own status effect maps of
+    /// 1,220 retail ledgers, 2026-11-29): the effects of `Global_Weapon_OnKillHeal`,
+    /// `OnKillFortify` and `OnKillEmpower` came within 1 s of an own kill (a 2071 with
+    /// `DamageCausedDeath`) 7,983 of 9,253 times, a median 139 ms after it. Unknown: how it
+    /// differs from `OnKill`.
+    Executed,
 }
 
 impl Trigger {
@@ -104,6 +143,7 @@ impl Trigger {
                 | Self::TargetBlockBreak
                 | Self::HeadShot
                 | Self::HitBehind
+                | Self::Executed
         )
     }
 }
@@ -278,6 +318,11 @@ pub enum Condition {
     Reaction,
     /// The world runs none of these game modes (`ExcludeFromGameModes`).
     NotInGameModes(Vec<String>),
+    /// The status effect the event applied is one of these (`StatusEffectBeingApplied`), by
+    /// CRC-32 of the lowercase id.
+    BeingApplied(Vec<u32>),
+    /// The ability the event used is one of these (`AbilityList`), by CRC-32 of the lowercase id.
+    Performed(Vec<u32>),
 }
 
 /// Which cooldowns a cooldown effect changes (`CDRImmediatelyOptions`).
@@ -390,10 +435,21 @@ impl PassiveAbility {
             (row.on_target_block_break, Trigger::TargetBlockBreak),
             (row.on_head_shot, Trigger::HeadShot),
             (row.on_hit_behind, Trigger::HitBehind),
+            (
+                row.on_hit_taken_while_invulnerable,
+                Trigger::HitTakenWhileInvulnerable,
+            ),
+            (row.on_crit_taken, Trigger::CritTaken),
+            (row.on_used_consumable, Trigger::UsedConsumable),
+            (row.on_weapon_swap, Trigger::WeaponSwap),
+            (row.on_status_effect_applied, Trigger::StatusEffectApplied),
+            (row.on_healed, Trigger::Healed),
+            (row.on_executed, Trigger::Executed),
         ]
         .into_iter()
         .filter(|(set, _)| *set == Some(true))
         .map(|(_, trigger)| trigger)
+        .chain(perform_trigger(row.ability_trigger.as_deref()))
         .collect();
         let effects = effects_of(row);
         let triggers = if !triggers.is_empty() {
@@ -445,6 +501,21 @@ impl PassiveAbility {
     }
 }
 
+/// The `AbilityTrigger` cell of an ability used: `OnPerform` at the use, `AfterPerform` at its
+/// end; `None` for another cell.
+fn perform_trigger(cell: Option<&str>) -> Option<Trigger> {
+    match filled(cell)? {
+        ON_PERFORM => Some(Trigger::Performed),
+        AFTER_PERFORM => Some(Trigger::AfterPerformed),
+        _ => None,
+    }
+}
+
+/// The CRC-32 of each lowercase id of a list cell.
+fn crcs_of(cell: Option<&str>) -> Vec<u32> {
+    list_of(cell).iter().map(|id| lowercase_crc32(id)).collect()
+}
+
 /// A non-empty, trimmed cell.
 fn filled(cell: Option<&str>) -> Option<&str> {
     cell.map(str::trim).filter(|cell| !cell.is_empty())
@@ -480,12 +551,17 @@ fn conditions_of(row: &AbilityData) -> Vec<Condition> {
     if !ignored.is_empty() {
         conditions.push(Condition::NotAttackTypes(ignored));
     }
-    let rows: Vec<u32> = list_of(row.damage_table_row.as_deref())
-        .iter()
-        .map(|id| lowercase_crc32(id))
-        .collect();
+    let rows = crcs_of(row.damage_table_row.as_deref());
     if !rows.is_empty() {
         conditions.push(Condition::DamageRows(rows));
+    }
+    let applied = crcs_of(row.status_effect_being_applied.as_deref());
+    if !applied.is_empty() {
+        conditions.push(Condition::BeingApplied(applied));
+    }
+    let used = crcs_of(row.ability_list.as_deref());
+    if !used.is_empty() {
+        conditions.push(Condition::Performed(used));
     }
     if row.damage_is_melee == Some(true) {
         conditions.push(Condition::Melee);
@@ -632,7 +708,14 @@ fn effects_of(row: &AbilityData) -> Vec<Effect> {
             effects.push(Effect::Apply { side, ids });
         }
     }
-    let removed = list_of(row.remove_status_effects.as_deref());
+    // `AbilitySpecific` (141 of the 150 filled cells of build 25810808) removes the effects of
+    // `StatusEffectsList`; the other cells name the effect (Observed, `CATACOMBS3` 948.154 s:
+    // `AbilityID_Catacombs_ErosionLv0_v2`, whose list holds `Erosion_lv0_Indicator`, took that
+    // indicator off 283 ms after it added the next one).
+    let removed = match filled(row.remove_status_effects.as_deref()) {
+        Some(ABILITY_SPECIFIC) => list_of(row.status_effects_list.as_deref()),
+        cell => list_of(cell),
+    };
     if !removed.is_empty() {
         effects.push(Effect::RemoveOwn(removed));
     }
@@ -922,6 +1005,96 @@ mod tests {
                 "max_mana": 0.1
             }))),
             None
+        );
+    }
+
+    /// Build 25810808: 32 rows set `OnHitTakenWhileInvulnerable`, 12 `OnCritTaken`, 21
+    /// `OnUsedConsumable` and 5 `OnWeaponSwap` (probe `abilitycols`, 2026-11-29).
+    #[test]
+    fn the_dodge_crit_taken_consumable_and_swap_columns_fire_their_rows() {
+        for (column, trigger) in [
+            (
+                "on_hit_taken_while_invulnerable",
+                Trigger::HitTakenWhileInvulnerable,
+            ),
+            ("on_crit_taken", Trigger::CritTaken),
+            ("on_used_consumable", Trigger::UsedConsumable),
+            ("on_weapon_swap", Trigger::WeaponSwap),
+        ] {
+            let ability = PassiveAbility::of_row(&row(serde_json::json!({
+                "ability_id": "Test_Event",
+                column: true,
+                "stamina": 5
+            })))
+            .expect("passive");
+            assert_eq!(ability.triggers, [trigger], "{column}");
+            assert!(!trigger.by_holder(), "{column}: no hit of the holder");
+        }
+    }
+
+    /// Build 25810808: `Passive_Greatsword_Off_4` (`OnStatusEffectApplied`,
+    /// `StatusEffectBeingApplied`), `GlobalPerk_Ability_Rapier_Evade` (`AbilityTrigger`
+    /// `OnPerform`, `AbilityList`), `GlobalPerk_Ability_Musket_Traps` (`AfterPerform`), the
+    /// healer perks (`OnHealed`), and `RemoveStatusEffects` `AbilitySpecific` with its
+    /// `StatusEffectsList` (141 of 150 filled cells).
+    #[test]
+    fn the_applied_performed_healed_rows_and_the_ability_specific_removal_read() {
+        let applied = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Passive_Greatsword_Off_4",
+            "on_status_effect_applied": true,
+            "status_effect_being_applied": "Greatsword_Stance_Offense",
+            "self_apply_status_effect": "Greatsword_Passive_NextHitCrit"
+        })))
+        .expect("passive");
+        assert_eq!(applied.triggers, [Trigger::StatusEffectApplied]);
+        assert_eq!(
+            applied.conditions,
+            [Condition::BeingApplied(vec![lowercase_crc32(
+                "Greatsword_Stance_Offense"
+            )])]
+        );
+        for (cell, trigger) in [
+            ("OnPerform", Trigger::Performed),
+            ("AfterPerform", Trigger::AfterPerformed),
+        ] {
+            let used = PassiveAbility::of_row(&row(serde_json::json!({
+                "ability_id": "Test_Perform",
+                "ability_trigger": cell,
+                "ability_list": "Ability_Rapier_Evasion,Rapier_Evasion_Mod3",
+                "self_apply_status_effect": "Status_Perk_Rapier_Evade"
+            })))
+            .expect("passive");
+            assert_eq!(used.triggers, [trigger], "{cell}");
+            assert_eq!(
+                used.conditions,
+                [Condition::Performed(vec![
+                    lowercase_crc32("Ability_Rapier_Evasion"),
+                    lowercase_crc32("Rapier_Evasion_Mod3"),
+                ])]
+            );
+        }
+        let healed = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Test_Healed",
+            "on_healed": true,
+            "remove_status_effects": "AbilitySpecific",
+            "status_effects_list": "Status_A,Status_B"
+        })))
+        .expect("passive");
+        assert_eq!(healed.triggers, [Trigger::Healed]);
+        let executed = PassiveAbility::of_row(&row(serde_json::json!({
+            "ability_id": "Global_Weapon_OnKillHeal",
+            "on_executed": true,
+            "self_apply_status_effect": "Status_ItemPerk_Weapon_OnKillHeal"
+        })))
+        .expect("passive");
+        assert_eq!(executed.triggers, [Trigger::Executed]);
+        assert!(Trigger::Executed.by_holder(), "the holder's kill");
+        assert_eq!(
+            healed.effects,
+            [Effect::RemoveOwn(vec![
+                "Status_A".to_owned(),
+                "Status_B".to_owned()
+            ])]
         );
     }
 

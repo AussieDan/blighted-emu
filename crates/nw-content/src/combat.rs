@@ -15,12 +15,13 @@ use thiserror::Error;
 use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
+use crate::generated::VitalsBaseData;
 use crate::player_abilities::{AbilityList, PlayerAbilities, SpellRow};
 use crate::player_attacks::{
     HitReaction, PlayerAttacks, ReactionFragment, ReactionKind, Stance, stance_key,
 };
 use crate::player_sequences::PlayerSequences;
-use crate::status_effects::RowKey;
+use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 
 /// Separates the status effects of an `AddStatusEffects` cell.
 const EFFECT_SEPARATOR: char = '+';
@@ -91,8 +92,11 @@ pub struct MobType {
     /// Multiplies that health again: the creature type's `CategoryHealthMod` (each product
     /// loses its fraction, as on the retail cards).
     pub category_health_mod: f64,
-    /// Multiplies the level's base damage (with the creature type's category mod).
+    /// Multiplies the level's base damage (`DamageMod`).
     pub damage_mod: f64,
+    /// Multiplies that damage again: the creature type's `CategoryDamageMod` (each product
+    /// loses its fraction, as the health: `nw_sim_core::combat::mob_base_hit`).
+    pub category_damage_mod: f64,
     /// The creature type, for the vision offset.
     pub creature_type: Option<String>,
     /// Its guard, for a type that can block.
@@ -100,6 +104,15 @@ pub struct MobType {
     /// Its `CharacterScale`: the size of its model against the slice's own ([`PLAIN_SCALE`]
     /// without one). 5,620 of the 7,408 rows of build 25810808 set another size (0.15 to 1.9).
     pub scale: f32,
+    /// Its `DifficultyTierOverride`: the difficulty tier its trees read (the engine key
+    /// `Difficulty_Tier`) over its slice's own, when its row sets one (3,711 of the rows of
+    /// build 25810808 do).
+    pub difficulty_tier: Option<u32>,
+    /// Its `WKN*` cell less its `ABS*` cell of each damage type that has one of the two:
+    /// (`DamageTypeData` `IntID`, share added to the hits of that type it takes). Observed on
+    /// retail: a thrust hit on a row with `WKNThrust` 0.2 has 1.2 times the scale of a slash hit
+    /// of the same weapon on the same mob (own captures of 2026-09-18 and 2026-11-30).
+    pub taken_by_type: Vec<(u8, f64)>,
 }
 
 impl MobType {
@@ -108,10 +121,70 @@ impl MobType {
         health_mod: PLAIN_MOD,
         category_health_mod: PLAIN_MOD,
         damage_mod: PLAIN_MOD,
+        category_damage_mod: PLAIN_MOD,
         creature_type: None,
         guard: None,
         scale: PLAIN_SCALE,
+        difficulty_tier: None,
+        taken_by_type: Vec::new(),
     };
+
+    /// The share of a hit of damage type `tag` (`DamageTypeData` `IntID`) the type takes: one
+    /// plus its weakness less its absorption, at least 0 (`ABS*` 1 takes none of the hit, as
+    /// the rows of the relics that only one type can hurt).
+    pub fn taken_share(&self, tag: u8) -> f64 {
+        let added: f64 = self
+            .taken_by_type
+            .iter()
+            .filter(|(damage_type, _)| *damage_type == tag)
+            .map(|(_, share)| share)
+            .sum();
+        (PLAIN_MOD + added).max(0.0)
+    }
+}
+
+/// The (damage type `IntID`, `WKN*` less `ABS*`) of the damage types whose cells of `row` change
+/// the hits it takes. Acid has no `WKN*` column; `ABSRangedDamage` is no damage type.
+fn taken_by_type(row: &VitalsBaseData, damage_types: &HashMap<&str, u8>) -> Vec<(u8, f64)> {
+    // A cell of a few whole points: f64 holds it.
+    #[allow(clippy::cast_precision_loss, reason = "a cell of a few whole points")]
+    let whole = |cell: i64| cell as f64;
+    let absorbed = [
+        row.abs_acid.map(whole),
+        row.abs_arcane,
+        row.abs_corruption,
+        row.abs_fire,
+        row.abs_ice,
+        row.abs_lightning,
+        row.abs_nature,
+        row.abs_siege.map(whole),
+        row.abs_slash,
+        row.abs_standard,
+        row.abs_strike,
+        row.abs_thrust,
+    ];
+    let weakness = [
+        None,
+        row.wkn_arcane,
+        row.wkn_corruption,
+        row.wkn_fire,
+        row.wkn_ice,
+        row.wkn_lightning,
+        row.wkn_nature,
+        row.wkn_siege,
+        row.wkn_slash,
+        row.wkn_standard.map(whole),
+        row.wkn_strike,
+        row.wkn_thrust,
+    ];
+    DAMAGE_TYPE_COLUMNS
+        .iter()
+        .zip(absorbed.into_iter().zip(weakness))
+        .filter_map(|(name, (absorbed, weakness))| {
+            let added = weakness.unwrap_or_default() - absorbed.unwrap_or_default();
+            (added != 0.0).then_some((*damage_types.get(name)?, added))
+        })
+        .collect()
 }
 
 /// The `CharacterScale` of a row that sets none: the slice's own size.
@@ -754,6 +827,7 @@ impl CombatSource {
                             health_mod: row.health_mod.unwrap_or(PLAIN_MOD),
                             category_health_mod: PLAIN_MOD,
                             damage_mod: row.damage_mod.unwrap_or(PLAIN_MOD),
+                            category_damage_mod: PLAIN_MOD,
                             creature_type: row.creature_type.clone(),
                             guard: MobGuard::of(
                                 (
@@ -771,6 +845,10 @@ impl CombatSource {
                             scale: row
                                 .character_scale
                                 .map_or(PLAIN_SCALE, |scale| scale as f32),
+                            difficulty_tier: row
+                                .difficulty_tier_override
+                                .and_then(|tier| u32::try_from(tier).ok()),
+                            taken_by_type: taken_by_type(row, &damage_types),
                         },
                     )
                 })
@@ -1310,7 +1388,7 @@ impl CombatData {
                     .and_then(|kind| categories.get(kind))
                 {
                     kind.category_health_mod = mods.health;
-                    kind.damage_mod *= mods.damage;
+                    kind.category_damage_mod = mods.damage;
                     kind.guard = kind.guard.map(|guard| guard.in_category(mods.stamina));
                 }
                 (lowercase_crc32(&id), kind)
@@ -1673,29 +1751,7 @@ mod tests {
     #[test]
     fn an_attack_has_the_int_id_of_its_damage_type() {
         use ColumnKind::{Number, String as Text};
-        // Retail `DamageTypeData` (build 25810808): Slash 4, Thrust 5.
-        let types = sheet(
-            "DamageTypeData",
-            &[
-                ("TypeID", Text),
-                ("IntID", Number),
-                ("Category", Text),
-                ("DamageBonusAgainst", Text),
-                ("DisplayName", Text),
-                ("AfflictionFrac", Number),
-                ("DamageBonusFrac", Number),
-                ("DefenseBonusFrac", Number),
-                ("MitigationBonusFrac", Number),
-            ],
-            &[
-                &[
-                    "Slash", "4", "Physical", "None", "Slash", "0", "0", "0", "0",
-                ],
-                &[
-                    "Thrust", "5", "Physical", "None", "Thrust", "0", "0", "0", "0",
-                ],
-            ],
-        );
+        let types = slash_and_thrust();
         // Retail rows of `javelindata_damagetable_damned_commander_ftue`: the stab's phase-two row
         // has a quarter fire, its phase-one row none.
         let attacks = sheet(
@@ -1893,9 +1949,12 @@ mod tests {
             health_mod: BOAR_HEALTH_MOD,
             category_health_mod: 1.0,
             damage_mod: BOAR_DAMAGE_MOD,
+            category_damage_mod: 1.0,
             creature_type: Some("Beast".to_owned()),
             guard: None,
             scale: PLAIN_SCALE,
+            difficulty_tier: None,
+            taken_by_type: Vec::new(),
         }
     }
 
@@ -2680,6 +2739,89 @@ mod tests {
         );
     }
 
+    /// Retail `DamageTypeData` (build 25810808): Slash 4, Thrust 5.
+    fn slash_and_thrust() -> Datasheet {
+        use ColumnKind::{Number, String as Text};
+        sheet(
+            "DamageTypeData",
+            &[
+                ("TypeID", Text),
+                ("IntID", Number),
+                ("Category", Text),
+                ("DamageBonusAgainst", Text),
+                ("DisplayName", Text),
+                ("AfflictionFrac", Number),
+                ("DamageBonusFrac", Number),
+                ("DefenseBonusFrac", Number),
+                ("MitigationBonusFrac", Number),
+            ],
+            &[
+                &[
+                    "Slash", "4", "Physical", "None", "Slash", "0", "0", "0", "0",
+                ],
+                &[
+                    "Thrust", "5", "Physical", "None", "Thrust", "0", "0", "0", "0",
+                ],
+            ],
+        )
+    }
+
+    /// A `VitalsBaseData` row's `WKN*` and `ABS*` cells give the share of a hit of each damage
+    /// type it takes (retail cells, build 25810808: `Boar_StarterBeach` `WKNThrust` 0.2,
+    /// `Medusa_Maze_01` `ABSThrust` 0.3, `IoN_Lost_Thorpe_Relic` `ABSSlash` 1).
+    #[test]
+    fn a_vitals_row_gives_the_share_of_each_damage_type_it_takes() {
+        use ColumnKind::{Boolean, Number, String as Text};
+        const BOAR: &str = "Boar_StarterBeach";
+        const MEDUSA: &str = "Medusa_Maze_01";
+        const RELIC: &str = "IoN_Lost_Thorpe_Relic";
+        const SLASH: u8 = 4;
+        const THRUST: u8 = 5;
+        let rows = sheet(
+            "VitalsBaseData",
+            &[
+                ("VitalsID", Text),
+                ("CanDropLoot", Boolean),
+                ("HealthInitial", Text),
+                ("HealthMin", Number),
+                ("WKNThrust", Number),
+                ("ABSThrust", Number),
+                ("ABSSlash", Number),
+            ],
+            &[
+                &[BOAR, "1", "100", "0", "0.2", "0", "0"],
+                &[MEDUSA, "1", "100", "0", "0", "0.3", "0"],
+                &[RELIC, "1", "100", "0", "0", "0", "1"],
+            ],
+        );
+        let tables = Tables {
+            vitals_base_data: vec![Table::fill("vitals", &rows).expect("vitals")],
+            damage_type_data: vec![Table::fill("types", &slash_and_thrust()).expect("types")],
+            ..Tables::default()
+        };
+        let source = CombatSource::from_tables(&tables);
+        let share = |id: &str, tag: u8| {
+            source
+                .base_types
+                .iter()
+                .find(|(row, _)| row == id)
+                .map(|(_, mob)| mob.taken_share(tag))
+                .expect("the row")
+        };
+        let near = |share: f64, wanted: f64| (share - wanted).abs() < f64::EPSILON;
+        assert!(near(share(BOAR, THRUST), 1.2), "a weakness adds its share");
+        assert!(near(share(BOAR, SLASH), 1.0), "another type is plain");
+        assert!(
+            near(share(MEDUSA, THRUST), 0.7),
+            "an absorption takes its share"
+        );
+        assert!(
+            near(share(RELIC, SLASH), 0.0),
+            "a full absorption takes all"
+        );
+        assert!(near(share(RELIC, THRUST), 1.0));
+    }
+
     #[test]
     fn mob_types_come_from_vitals_base_first() {
         let data = data();
@@ -2702,7 +2844,8 @@ mod tests {
         let boar = data.mob_type(lowercase_crc32("Boar_20")).expect("boar");
         assert_eq!(boar.health_mod, BOAR_HEALTH_MOD);
         assert_eq!(boar.category_health_mod, 2.0);
-        assert_eq!(boar.damage_mod, BOAR_DAMAGE_MOD * 1.5);
+        assert_eq!(boar.damage_mod, BOAR_DAMAGE_MOD);
+        assert_eq!(boar.category_damage_mod, 1.5);
         let elite = data
             .mob_type(lowercase_crc32("Boar_20_Elite"))
             .expect("variant");

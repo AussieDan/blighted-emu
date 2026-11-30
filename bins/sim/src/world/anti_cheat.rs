@@ -34,11 +34,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bevy_ecs::entity::Entity;
-use nw_db::{WorldAuditEntry, WorldAuditKind};
+use nw_db::{ChangeKind, EconomyChange, WorldAuditEntry, WorldAuditKind};
 use nw_sim_core::combat::{PlayerAttack, player_hit};
 use nw_sim_core::{Jump, MoveLimits, MoveRefusal};
 use uuid::Uuid;
 
+use super::gear::{Gear, ItemChange, ItemReason};
+use super::wallet::{CoinChange, CoinReason};
 use super::{Player, SimWorld};
 use crate::combat::AttackRefusal;
 
@@ -224,7 +226,7 @@ pub(super) fn hit_ceiling(attack: &PlayerAttack) -> u32 {
 }
 
 /// The rise of one player's wallet since the start of its hour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WalletWatch {
     /// When the hour started (sim ms).
     start_ms: u64,
@@ -232,6 +234,8 @@ struct WalletWatch {
     last_coins: u64,
     /// The rises since the start of the hour.
     gained: u64,
+    /// The rises since the start of the hour by their reason ([`CoinReason`]).
+    gained_by: BTreeMap<CoinReason, u64>,
 }
 
 impl WalletWatch {
@@ -241,26 +245,97 @@ impl WalletWatch {
             start_ms: now_ms,
             last_coins: coins,
             gained: 0,
+            gained_by: BTreeMap::new(),
         }
     }
 
-    /// Looks at the wallet of `coins` at `now_ms`: the hour's rise when it passed
-    /// [`GOLD_PER_HOUR_FLAG`] (the hour then starts again). A fall is no rise.
-    fn look(&mut self, coins: u64, now_ms: u64) -> Option<u64> {
+    /// Looks at the wallet of `coins` at `now_ms`, with the coin `changes` since the last look:
+    /// the hour's rise and its rises by reason when it passed [`GOLD_PER_HOUR_FLAG`] (the hour
+    /// then starts again). A fall is no rise.
+    fn look(
+        &mut self,
+        coins: u64,
+        changes: &[CoinChange],
+        now_ms: u64,
+    ) -> Option<(u64, BTreeMap<CoinReason, u64>)> {
         if now_ms.saturating_sub(self.start_ms) >= HOUR_MS {
             self.start_ms = now_ms;
             self.gained = 0;
+            self.gained_by.clear();
         }
         self.gained = self
             .gained
             .saturating_add(coins.saturating_sub(self.last_coins));
         self.last_coins = coins;
+        for change in changes.iter().filter(|change| change.delta > 0) {
+            let gained = self.gained_by.entry(change.reason).or_default();
+            *gained = gained.saturating_add(change.delta.unsigned_abs());
+        }
         if self.gained <= GOLD_PER_HOUR_FLAG {
             return None;
         }
-        let gained = self.gained;
+        let flagged = (self.gained, std::mem::take(&mut self.gained_by));
         *self = Self::new(coins, now_ms);
-        Some(gained)
+        Some(flagged)
+    }
+}
+
+/// The key of the summed changes: the character, the kind (`coins`, `items`), the reason's
+/// name and the item.
+type ChangeKey = (Uuid, &'static str, &'static str, Option<String>);
+
+/// How often the summed changes are written (Inferred: a minute keeps the rows few and the loss
+/// of a stopped sim small).
+const ECONOMY_WRITE_MS: u64 = 60_000;
+
+/// Adds a change of `delta` to the gains or the losses of `sums`.
+fn sum_change(sums: &mut (u64, u64), delta: i64) {
+    let count = delta.unsigned_abs();
+    if delta > 0 {
+        sums.0 = sums.0.saturating_add(count);
+    } else {
+        sums.1 = sums.1.saturating_add(count);
+    }
+}
+
+/// The item changes of one player in one hour, by reason: the counts it gained and lost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ItemWatch {
+    /// When the hour started (sim ms).
+    start_ms: u64,
+    /// The counts gained and lost since then, by reason.
+    by_reason: BTreeMap<ItemReason, (u64, u64)>,
+}
+
+impl ItemWatch {
+    /// Adds `changes` at `now_ms`; an hour that ended starts again.
+    fn add(&mut self, changes: &[ItemChange], now_ms: u64) {
+        if now_ms.saturating_sub(self.start_ms) >= HOUR_MS {
+            *self = Self {
+                start_ms: now_ms,
+                by_reason: BTreeMap::new(),
+            };
+        }
+        for change in changes {
+            sum_change(
+                self.by_reason.entry(change.reason).or_default(),
+                change.delta,
+            );
+        }
+    }
+
+    /// The hour's changes as a flag row shows them: by reason name, the counts gained and lost.
+    fn view(&self) -> serde_json::Value {
+        self.by_reason
+            .iter()
+            .map(|(reason, (gained, lost))| {
+                (
+                    reason.name().to_owned(),
+                    serde_json::json!({ "gained": gained, "lost": lost }),
+                )
+            })
+            .collect::<serde_json::Map<String, serde_json::Value>>()
+            .into()
     }
 }
 
@@ -417,6 +492,13 @@ pub(super) struct AntiCheat {
     now_ms: u64,
     /// The wallet of each player of this sim, by character.
     wallets: HashMap<Uuid, WalletWatch>,
+    /// The item changes of each player of this sim in its hour, by character.
+    items: HashMap<Uuid, ItemWatch>,
+    /// The coin and item changes since the last write, summed by character, kind, reason and
+    /// item: what [`SimWorld::take_economy_changes`] gives (world migration 0054).
+    unwritten: BTreeMap<ChangeKey, (u64, u64)>,
+    /// When the changes were last written (sim ms).
+    written_ms: Option<u64>,
     /// When the wallets were last looked at (sim ms).
     wallets_seen_ms: Option<u64>,
     /// The damage of each attacker (character) on each target (entity number) in its window.
@@ -472,10 +554,16 @@ impl SimWorld {
                 (format!("{source}{KEY_SEPARATOR}{reason}"), (*count).into())
             })
             .collect();
+        let items = self
+            .anti_cheat
+            .items
+            .get(&character)
+            .map_or(serde_json::Value::Null, ItemWatch::view);
         let detail = serde_json::json!({
             "score": flag.points,
             "counts": counts,
             "seen": seen(),
+            "items_by_reason": items,
         });
         self.queue_audit(
             WorldAuditKind::Suspect,
@@ -554,27 +642,75 @@ impl SimWorld {
             return;
         }
         self.anti_cheat.wallets_seen_ms = Some(now_ms);
-        let mut query = self.world.query::<(Entity, &Player)>();
-        let wallets: Vec<(Entity, Uuid, u64)> = query
-            .iter(&self.world)
-            .map(|(entity, player)| (entity, player.character, player.coins))
-            .collect();
-        let watches = &mut self.anti_cheat.wallets;
-        watches.retain(|character, _| wallets.iter().any(|(_, here, _)| here == character));
-        let flagged: Vec<(Entity, u64)> = wallets
-            .iter()
-            .filter_map(|&(entity, character, coins)| {
-                let watch = watches
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        let wallets: Vec<(Entity, Uuid, u64, Vec<CoinChange>)> = query
+            .iter_mut(&mut self.world)
+            .map(|(entity, mut player)| {
+                let changes = player.take_coin_changes();
+                let items = player
+                    .gear
+                    .as_mut()
+                    .map(Gear::take_item_changes)
+                    .unwrap_or_default();
+                let character = player.character;
+                self.anti_cheat
+                    .items
                     .entry(character)
-                    .or_insert_with(|| WalletWatch::new(coins, now_ms));
-                watch.look(coins, now_ms).map(|gained| (entity, gained))
+                    .or_default()
+                    .add(&items, now_ms);
+                let unwritten = &mut self.anti_cheat.unwritten;
+                for change in &changes {
+                    let key = (
+                        character,
+                        ChangeKind::Coins.column(),
+                        change.reason.name(),
+                        None,
+                    );
+                    sum_change(unwritten.entry(key).or_default(), change.delta);
+                }
+                for change in &items {
+                    let key = (
+                        character,
+                        ChangeKind::Items.column(),
+                        change.reason.name(),
+                        Some(change.item_id.clone()),
+                    );
+                    sum_change(unwritten.entry(key).or_default(), change.delta);
+                }
+                (entity, character, player.coins, changes)
             })
             .collect();
-        for (entity, gained) in flagged {
+        self.anti_cheat
+            .items
+            .retain(|character, _| wallets.iter().any(|(_, here, ..)| here == character));
+        let watches = &mut self.anti_cheat.wallets;
+        watches.retain(|character, _| wallets.iter().any(|(_, here, ..)| here == character));
+        let flagged: Vec<(Entity, u64, BTreeMap<CoinReason, u64>)> = wallets
+            .iter()
+            .filter_map(|(entity, character, coins, changes)| {
+                let watch = watches
+                    .entry(*character)
+                    .or_insert_with(|| WalletWatch::new(*coins, now_ms));
+                watch
+                    .look(*coins, changes, now_ms)
+                    .map(|(gained, by)| (*entity, gained, by))
+            })
+            .collect();
+        for (entity, gained, by) in flagged {
+            let by_reason: serde_json::Map<String, serde_json::Value> = by
+                .into_iter()
+                .map(|(reason, coins)| (reason.name().to_owned(), coins.into()))
+                .collect();
             self.note_suspect(
                 entity,
                 Suspect::GoldRate,
-                || serde_json::json!({ "gained": gained, "window_ms": HOUR_MS }),
+                || {
+                    serde_json::json!({
+                        "gained": gained,
+                        "window_ms": HOUR_MS,
+                        "by_reason": by_reason,
+                    })
+                },
                 now_ms,
             );
         }
@@ -643,6 +779,40 @@ impl SimWorld {
             detail,
             result: result.to_owned(),
         });
+    }
+
+    /// The coin and item changes of the players summed since the last write, for the database
+    /// (world migration 0054, [`nw_db::insert_economy_changes`]): once each [`ECONOMY_WRITE_MS`]
+    /// at `now_ms`, else nothing.
+    pub fn take_economy_changes(&mut self, now_ms: u64) -> Vec<EconomyChange> {
+        self.watch_wallets(now_ms);
+        if self
+            .anti_cheat
+            .written_ms
+            .is_some_and(|written| now_ms.saturating_sub(written) < ECONOMY_WRITE_MS)
+        {
+            return Vec::new();
+        }
+        self.anti_cheat.written_ms = Some(now_ms);
+        let at_unix_ms = self.unix_ms();
+        std::mem::take(&mut self.anti_cheat.unwritten)
+            .into_iter()
+            .map(
+                |((character, kind, reason, item_id), (gained, lost))| EconomyChange {
+                    at_unix_ms,
+                    character,
+                    kind: if kind == ChangeKind::Coins.column() {
+                        ChangeKind::Coins
+                    } else {
+                        ChangeKind::Items
+                    },
+                    reason: reason.to_owned(),
+                    item_id,
+                    gained,
+                    lost,
+                },
+            )
+            .collect()
     }
 
     /// The audit rows since the last call, for the world database. Forgets the scores that
@@ -1017,36 +1187,133 @@ mod tests {
     #[test]
     fn a_wallet_far_above_normal_play_in_an_hour_flags_and_normal_play_does_not() {
         let (mut world, entity, _, _) = joined();
-        let set_coins = |world: &mut SimWorld, coins: u64| {
-            world.world.get_mut::<Player>(entity).expect("player").coins = coins;
+        let set_coins = |world: &mut SimWorld, coins: u64, reason: CoinReason| {
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .set_coins(coins, reason);
         };
         assert!(world.take_audit_rows(NOW).is_empty(), "the first look");
+        // Item reason codes: what the player got in the hour shows in its flag rows.
+        const LOOTED: u32 = 3;
+        let flint = super::super::gear::tests::kits()
+            .item(super::super::gear::tests::FLINT)
+            .cloned()
+            .expect("flint");
+        {
+            use super::super::gear::tests::{BACKSTORY, CHARACTER};
+            let mut gear = Gear::starter(
+                &super::super::gear::tests::kits(),
+                CHARACTER,
+                Some(BACKSTORY),
+            )
+            .expect("gear");
+            assert!(gear.add(&flint, LOOTED, ItemReason::Loot));
+            world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+        }
         // A quest reward and a sale: normal play.
-        set_coins(&mut world, GOLD_PER_HOUR_FLAG / 4);
+        set_coins(&mut world, GOLD_PER_HOUR_FLAG / 4, CoinReason::GameEvent);
         assert!(world.take_audit_rows(NOW + WALLET_SAMPLE_MS).is_empty());
-        set_coins(&mut world, GOLD_PER_HOUR_FLAG * 2);
+        set_coins(&mut world, GOLD_PER_HOUR_FLAG * 2, CoinReason::Trade);
+        let rows = world.take_audit_rows(NOW + 2 * WALLET_SAMPLE_MS);
         assert_eq!(
-            read(&world.take_audit_rows(NOW + 2 * WALLET_SAMPLE_MS)),
+            read(&rows),
             [(WorldAuditKind::Suspect, "wallet", ABOVE_RATE, FLAGGED)]
+        );
+        // Anti-cheat notes 2026-11-28, reason codes: the row shows what raised the wallet.
+        let by_reason = rows
+            .iter()
+            .find_map(|row| row.detail.pointer("/seen/by_reason").cloned())
+            .expect("the rises by reason");
+        assert_eq!(
+            by_reason,
+            serde_json::json!({
+                "game_event": GOLD_PER_HOUR_FLAG / 4,
+                "trade": GOLD_PER_HOUR_FLAG * 2 - GOLD_PER_HOUR_FLAG / 4,
+            })
+        );
+        assert_eq!(
+            rows.iter()
+                .find_map(|row| row.detail.pointer("/items_by_reason/loot").cloned()),
+            Some(serde_json::json!({ "gained": LOOTED, "lost": 0 })),
+            "the items of its hour by reason"
+        );
+    }
+
+    /// World migration 0054: the sim writes its players' coin and item changes summed by
+    /// reason (and item) once a minute.
+    #[test]
+    fn the_changes_are_summed_by_reason_and_written_once_a_minute() {
+        use super::super::gear::tests::{BACKSTORY, CHARACTER, FLINT, kits};
+        const LOOT_COINS: u64 = 300;
+        const SPENT: u64 = 100;
+        const GATHERED: u32 = 4;
+        let (mut world, entity, _, _) = joined();
+        let character = world.world.get::<Player>(entity).expect("player").character;
+        assert!(world.take_economy_changes(NOW).is_empty(), "nothing yet");
+        let flint = kits().item(FLINT).cloned().expect("flint");
+        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        assert!(gear.add(&flint, GATHERED, ItemReason::Gather));
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.gear = Some(gear);
+            player.set_coins(LOOT_COINS, CoinReason::Loot);
+            player.set_coins(LOOT_COINS - SPENT, CoinReason::Repair);
+        }
+        assert!(
+            world.take_economy_changes(NOW + 1).is_empty(),
+            "not before the minute"
+        );
+        let mut written: Vec<(&str, String, Option<String>, u64, u64)> = world
+            .take_economy_changes(NOW + ECONOMY_WRITE_MS)
+            .into_iter()
+            .inspect(|change| assert_eq!(change.character, character))
+            .map(|change| {
+                (
+                    change.kind.column(),
+                    change.reason,
+                    change.item_id,
+                    change.gained,
+                    change.lost,
+                )
+            })
+            .collect();
+        written.sort();
+        assert_eq!(
+            written,
+            [
+                ("coins", "loot".to_owned(), None, LOOT_COINS, 0),
+                ("coins", "repair".to_owned(), None, 0, SPENT),
+                (
+                    "items",
+                    "gather".to_owned(),
+                    Some(FLINT.to_owned()),
+                    u64::from(GATHERED),
+                    0
+                ),
+            ]
         );
     }
 
     #[test]
     fn a_wallet_hour_starts_again_and_a_fall_is_no_rise() {
         let mut watch = WalletWatch::new(1_000, START_MS);
-        assert_eq!(watch.look(0, START_MS + 1), None, "spent");
+        assert_eq!(watch.look(0, &[], START_MS + 1), None, "spent");
         assert_eq!(
-            watch.look(GOLD_PER_HOUR_FLAG, START_MS + 2),
+            watch.look(GOLD_PER_HOUR_FLAG, &[], START_MS + 2),
             None,
             "the rise from 0"
         );
         assert_eq!(
-            watch.look(GOLD_PER_HOUR_FLAG, START_MS + HOUR_MS + 2),
+            watch.look(GOLD_PER_HOUR_FLAG, &[], START_MS + HOUR_MS + 2),
             None,
             "a new hour"
         );
         assert_eq!(
-            watch.look(2 * GOLD_PER_HOUR_FLAG + 1, START_MS + HOUR_MS + 3),
+            watch
+                .look(2 * GOLD_PER_HOUR_FLAG + 1, &[], START_MS + HOUR_MS + 3)
+                .map(|(gained, _)| gained),
             Some(GOLD_PER_HOUR_FLAG + 1)
         );
     }

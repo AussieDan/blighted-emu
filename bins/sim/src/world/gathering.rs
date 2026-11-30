@@ -84,6 +84,7 @@ use nw_sim_core::Position;
 use super::abilities::held_abilities;
 use super::crafting::unowned;
 use super::gates::timeline_member;
+use super::gear::ItemReason;
 use super::loot_bag::{EntryRange, LimitsSent};
 use super::slots::Slot;
 use super::statics::{
@@ -243,7 +244,7 @@ const WATER_GATHERABLE: &str = "Water";
 /// How far from the player a node it gathers may be, metres, across the ground (Inferred: the
 /// client's interaction reach is Unknown here; generous, so a large node such as a tree, whose
 /// level point is its trunk, and a position a moment old still pass).
-const GATHER_REACH_M: f32 = 15.0;
+pub const GATHER_REACH_M: f32 = 15.0;
 /// How near a player must be to a closed start object whose fight it still owes for the object's
 /// event to start. Inferred: the `InteractionRadius` of the altar's variant
 /// (`MB_MSQ2_DefeatNavigator_Altar`, 3.25 m); the player stands where it would use the object.
@@ -1143,7 +1144,7 @@ impl SimWorld {
     /// ([`super::encounter_roots::EncounterObjects::tick`]).
     pub(super) fn gathers_due(&mut self, now_ms: u64) {
         self.nodes.tick(now_ms);
-        self.encounter_objects.tick(now_ms);
+        self.encounter_objects.tick(now_ms, self.server_ms);
         self.use_owed_objects(now_ms);
         let (mobs, objects) = (&self.mobs, &self.encounter_objects);
         self.kept_gathers.retain(|kept| {
@@ -1409,7 +1410,7 @@ impl SimWorld {
         self.give_drops(
             gather.number,
             items.into_iter().zip(rolls).collect(),
-            SYNC_MOVED,
+            (SYNC_MOVED, ItemReason::Gather),
             now_ms,
         );
         for (item, quantity) in &gathered {
@@ -1714,8 +1715,15 @@ impl SimWorld {
     /// its gear score and perks ([`SimWorld::roll_drops`]), and each goes into the bag; what does
     /// not fit drops at the player's feet ([`SimWorld::give_drops`]). Whether every item went
     /// into the bag.
-    pub(super) fn give_loot(&mut self, number: u64, loot: Vec<(String, u32)>, now_ms: u64) -> bool {
-        self.give_loot_as(number, loot, SYNC_MOVED, now_ms)
+    /// The items go in for `why` ([`ItemReason`]).
+    pub(super) fn give_loot(
+        &mut self,
+        number: u64,
+        loot: Vec<(String, u32)>,
+        why: ItemReason,
+        now_ms: u64,
+    ) -> bool {
+        self.give_loot_as(number, loot, (SYNC_MOVED, why), now_ms)
     }
 
     /// [`SimWorld::give_loot`] for a bag change of sync reason `reason` (a craft's output).
@@ -1723,10 +1731,10 @@ impl SimWorld {
         &mut self,
         number: u64,
         loot: Vec<(String, u32)>,
-        reason: u8,
+        (reason, why): (u8, ItemReason),
         now_ms: u64,
     ) -> bool {
-        self.give_loot_rolled(number, loot, reason, now_ms).0
+        self.give_loot_rolled(number, loot, (reason, why), now_ms).0
     }
 
     /// [`SimWorld::give_loot`] that also tells the items rolled and given (item id, quantity),
@@ -1735,9 +1743,11 @@ impl SimWorld {
         &mut self,
         number: u64,
         loot: Vec<(String, u32)>,
+        why: ItemReason,
         now_ms: u64,
     ) -> Vec<(String, u32)> {
-        self.give_loot_rolled(number, loot, SYNC_MOVED, now_ms).1
+        self.give_loot_rolled(number, loot, (SYNC_MOVED, why), now_ms)
+            .1
     }
 
     /// Rolls `loot` for player `number` and gives it in a bag change of sync reason `reason`:
@@ -1746,7 +1756,7 @@ impl SimWorld {
         &mut self,
         number: u64,
         loot: Vec<(String, u32)>,
-        reason: u8,
+        reason: (u8, ItemReason),
         now_ms: u64,
     ) -> (bool, Vec<(String, u32)>) {
         let items = self.rolled_tables(number, loot);
@@ -3092,11 +3102,12 @@ pub(crate) mod tests {
         let pick = world.content.kits.item(PICK).cloned().expect("pick");
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            player
-                .gear
-                .as_mut()
-                .expect("gear")
-                .renew(&pick, 1, MINING_SLOT, 0);
+            player.gear.as_mut().expect("gear").renew(
+                &pick,
+                (1, MINING_SLOT),
+                0,
+                ItemReason::GmGive,
+            );
         }
         (world, entity)
     }
@@ -3709,13 +3720,13 @@ pub(crate) mod tests {
                     pick,
                     1,
                     &nw_bus::ItemState::default(),
-                    SYNC_MOVED
+                    (SYNC_MOVED, ItemReason::GmGive)
                 ));
             }
         }
         let bags_before = world.bags.counts();
         assert!(
-            !world.give_loot(NUMBER, vec![(KEY.to_owned(), 1)], NOW),
+            !world.give_loot(NUMBER, vec![(KEY.to_owned(), 1)], ItemReason::GmGive, NOW),
             "not every item went into the bag"
         );
         assert_ne!(
@@ -3724,7 +3735,12 @@ pub(crate) mod tests {
             "a bag of dropped items lies there"
         );
         assert!(
-            !world.give_loot(NUMBER, vec![("NoSuchItem".to_owned(), 1)], NOW),
+            !world.give_loot(
+                NUMBER,
+                vec![("NoSuchItem".to_owned(), 1)],
+                ItemReason::GmGive,
+                NOW
+            ),
             "an unknown item is never given"
         );
     }
@@ -3733,7 +3749,12 @@ pub(crate) mod tests {
     fn an_item_named_in_another_case_is_given_as_its_item_row() {
         let (mut world, entity) = admitted();
         assert!(
-            world.give_loot(NUMBER, vec![(KEY.to_lowercase(), 1)], NOW),
+            world.give_loot(
+                NUMBER,
+                vec![(KEY.to_lowercase(), 1)],
+                ItemReason::GmGive,
+                NOW
+            ),
             "a reward cell in lowercase names the item row"
         );
         let player = world.world.get::<Player>(entity).expect("player");
@@ -3755,7 +3776,13 @@ pub(crate) mod tests {
         let key = world.content.kits.item(KEY).cloned().expect("key");
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            assert!(player.gear.as_mut().expect("gear").add(&key, 1));
+            assert!(
+                player
+                    .gear
+                    .as_mut()
+                    .expect("gear")
+                    .add(&key, 1, ItemReason::GmGive)
+            );
         }
         world.gather_open_world(entity, NUMBER, request(3, 0x13, BARREL), &[], NOW);
         let [gather] = world.open_gathers.as_slice() else {

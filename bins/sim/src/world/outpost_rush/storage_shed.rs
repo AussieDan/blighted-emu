@@ -32,6 +32,7 @@
 //! the outpost changes owner; a shed holds at most [`SHED_STACKS`] stacks; the version starts at
 //! [`FIRST_VERSION`] (retail's first seen versions were 24, 39 and 49, after earlier changes).
 
+use crate::world::gear::ItemReason;
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
 use nw_content::starter::KitItem;
@@ -337,7 +338,9 @@ impl SimWorld {
             if !storable(item, content.instances.item_has_class(&item_id, &classes)) {
                 return None;
             }
-            let moved = gear.take_moved(bag_slot, instance, quantity).ok()?;
+            let moved = gear
+                .take_moved(bag_slot, (instance, quantity), ItemReason::Pvp)
+                .ok()?;
             Some((moved, item.item_index))
         });
         let Some((moved, item_index)) = moved else {
@@ -420,7 +423,7 @@ impl SimWorld {
                             item,
                             taken,
                             stack.values.as_ref(),
-                            SYNC_MOVED,
+                            (SYNC_MOVED, ItemReason::Pvp),
                         )
                     })
                 });

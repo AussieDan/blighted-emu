@@ -55,12 +55,13 @@ use nw_content::rewards::Reward;
 use nw_messages::paperdoll::slot;
 
 use super::game_event_log::{GrantedEvent, UMBRAL_CURRENCY, WHOLE_SHARE};
-use super::gear::Gear;
+use super::gear::{Gear, ItemReason};
 use super::meta_achievements::MetaEvent;
 use super::quest_objects::{gain_experience, grant};
 use super::seasons::SeasonEvent;
 use super::status_effects::GainKind;
 use super::tradeskill::{AZOTH_CURRENCY, ONE_FIRING, progression_gain};
+use super::wallet::CoinReason;
 use super::{Body, Player, Position, SimWorld};
 use crate::player_content::PlayerContent;
 
@@ -401,7 +402,7 @@ impl SimWorld {
                 coins: fired.coins,
                 ..Reward::default()
             };
-            grant(&mut player, &wallet, &content.gameplay);
+            grant(&mut player, (&wallet, CoinReason::Loot), &content.gameplay);
         }
         if fired.standing > 0.0
             && let Some(territory) = self.current_territory(number)
@@ -422,7 +423,7 @@ impl SimWorld {
         let items = fired
             .item
             .clone()
-            .map(|item| self.give_loot_listed(number, vec![item], self.server_ms))
+            .map(|item| self.give_loot_listed(number, vec![item], ItemReason::Loot, self.server_ms))
             .unwrap_or_default();
         let granted = GrantedEvent {
             share,

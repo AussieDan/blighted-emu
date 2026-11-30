@@ -176,6 +176,10 @@
             {
               "check": "The open-world sim is ready again a few seconds after a restart (live 2026-11-14, game VM): it joined the world 6.7 s after the world director started, as before 2026-11-13 (7.5 s). Since the 2026-11-13 build, the quest object scan of the sim's start tested every capital of the level for each quest point (59 s), the world refused the client's own rejoin while the sim loaded, and the client closed. The client's rejoin after a restart is not seen again yet.",
               "proof": "live"
+            },
+            {
+              "check": "A second login of a character that is still in the world takes the old session over (tests only, 2026-11-30): the old session is saved, its client gets the kick and its connection closes, and the new login plays. Before, the server refused the login until the old connection timed out (some 2 minutes after a client crash). The retail rule is Unknown.",
+              "proof": "tests"
             }
           ]
         },
@@ -199,11 +203,19 @@
         },
         {
           "name": "Gateway and registration (M3)",
-          "proof": "live",
+          "proof": "tests",
           "checks": [
             {
               "check": "DTLS and registration with the real client.",
               "proof": "live"
+            },
+            {
+              "check": "A reliable frame is cleared by the ack of any datagram that carried it (2026-11-29, tests and bots): before, a resent frame lost the ack of its first send, and a link with a round trip above 200 ms failed after 2 s. Test bots on a 150 ms link (80 ms jitter, 3 % loss) now hold their connection and play.",
+              "proof": "bots"
+            },
+            {
+              "check": "Not done: a link of 400 ms each way with 8 % loss still fails (cause Unknown).",
+              "proof": "none"
             }
           ]
         },
@@ -277,6 +289,50 @@
             },
             {
               "check": "A sim holds less memory (2026-11-28, measured at the start of a sim): an open world sim 1,871 MB (2,226 MB before), a tutorial or instance sim 580 MB (834 MB before). The mobs use the players' collision index when the level has no solids for only one of them (the open world's 2,146,861 bodies were held twice), and the process gives freed memory back to the system (the content tables read at the start). A sim start logs the memory after each load step. Open: the world file, the collision and the player content are still one copy in each sim, so four open world sims need about 7.5 GB.",
+              "proof": "tests"
+            },
+            {
+              "check": "Test bots walk as the game client does (2026-11-29, tests only). Before, the quest, hunt, gather and swarm bots sent a bare place each step, in a straight line and through walls, and the server took its test path for them. Now every bot sends one input record a frame with the camera on a boom, moves its own body by the server's movement rules over the level's ground, goes around walls by the server's own way search, jumps onto a rise it cannot step onto, and takes the server's place when the server moves it. Attacks, the block, the summon and fishing keys and the interactions go in those records. Not done: no bot rides a mount or uses fast travel to cross the map; a long walk can still be stuck where the way search finds no way.",
+              "proof": "tests"
+            },
+            {
+              "check": "Retail mode of the quest, expedition and arena bots (2026-11-29, tests only): after the setup (level, gear, tools, started quests) a bot sends no game master help line. It walks where the old mode teleported, takes real damage and asks to respawn after a death, and a step that needs help stops as not played with the line named. The report lists every game master line of the run. The old mode stays behind `--game-master`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Bot findings (2026-11-29, tests only): the bots report by themselves a walk that does not move while it presses forward, a server place under the ground or inside a solid, a door landing off the door rule (3.00 m past the door plane), an unstuck landing off the own track or off the floor, a teleport landing off its place, and a move that does not come. Each finding has its place and time. Two new activities pass a teleport door both ways and use unstuck after a walk. Not done: no bot passes a war gate, so the gate rule is not checked by a bot.",
+              "proof": "tests"
+            },
+            {
+              "check": "Bot actions against retail (2026-11-29, tests only): door passes, gathers, quest takes, turn-ins, unstucks and fast travels are compared with retail recordings of the same actions (missing answer, later than retail, out of order, an error retail never sent), and every card of a slice in the content's retail tables must hold retail's members. The bot also ends its talk after a quest's accept, as the retail client does. Not done: crafting, fights and NPC talks have no retail recording in the comparison yet; the level's locked door groups are not checked.",
+              "proof": "tests"
+            },
+            {
+              "check": "Faults of the first VM bot run in retail mode are fixed in the bots (2026-11-30, tests only). A duel stopped at its `!god off`, which takes help away and is no help; an activity's leading game master lines and teleports now count as its setup. A walk that got stuck went on with the next act, so a gather went out from far away and the server refused it (status 2, out of reach); now a walk stuck more than the gather reach (15 m) short fails its step. The way search follows the mobs' floor lines, which miss solids the player capsule meets: the walker now tries 16 directions with copies of its own body and walks the best one, and searches at most once a second (before, a closed way asked for a search every frame). With real level data, the walker now leaves four places where the bots had stood still and ends three walks of 419 to 1205 m that had stopped. The bot loop read one datagram a pass; it now reads every datagram that came (Inferred cause of the \"reliable frame sent 10 times without an ack\" drops after stuck walks). A cast was held 6.6 to 6.9 s on the server for a 1.5 s hold of the bot, and each cast fell on land: the held key now goes in every frame and the release in one. In retail mode a kill step fights the placed mobs instead of a `!spawn`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: a walk to a place on an upper floor. The way search reaches 48 m and picks the nearest place across the ground, so from below it ends on the floor under the goal (`12A_MSQ_04_MeetPayne`: 13 m under the trigger sphere of 8.5 m; the stairs are 60 m away). The game master mode passes because its teleport lands on the right floor.",
+              "proof": "none"
+            },
+            {
+              "check": "Bot fixes of the second VM run (2026-11-30, tests only): a teleport's landing is the first own state that moved the body (before, the state before the move was read, and each finding named the place of the teleport before); a lone bot does not play a quest whose instance needs a group (`NotEnoughMembers`, the game mode's `MinGroupSize`) and says so; a war, invasion or social check of the same accounts keeps the company that its bots made in an earlier run.",
+              "proof": "tests"
+            },
+            {
+              "check": "Long walks by the roads (2026-11-30, tests only, real level data). A walk goes straight first; one that does not get nearer takes a route over the level's land on a 4 m grid in which the road cells cost a fifth of other land (the road map of the client's road share), and walks it point by point. The real-level test ends 5 walks of 419 to 1,450 m, among them `99A_MSQ_11_02B_cinematicTrigger` (9269.0 3922.0 105.0). Not done: four places of the VM run (for example the town hall of Monarch's Bluffs at 7259.6 3732.4 z 115.5, and a body at 7246.3 5448.6 that moves in no direction; a stuck walk now asks for an unstuck once) and walks to an upper floor (`12A_MSQ_04_MeetPayne`: the walk ends 13.7 m under the trigger).",
+              "proof": "tests"
+            },
+            {
+              "check": "Town walks between houses (2026-11-30, tests only, real level data). The trade bot's walks in Windsward to the trees east of the town and to the crafting stations stopped 19 to 91 m short. Bugs fixed in the bot's walk: a way that leads away from the goal first is kept while the length still to walk gets shorter, and that counts as progress of the walk; the bot's way search goes 160 m and 60,000 cells (a mob's 48 m and 2,000 cells found no way out of the town) and runs on its own thread, so the bot's frames and acks go on while it searches (up to 6.9 s for these walks); a way point counts as reached only within 0.25 m and on its own floor, and the bot's ways are pulled straight only on their own floors (a way point under a gallery left the bot on the gallery at its rail). The real-level test ends the 4 town walks. Not done: the bot's way search keeps the mobs' floor lines, so a raised deck with knee-high rails is closed to it while a player steps over them; the bot walks off it straight.",
+              "proof": "tests"
+            },
+            {
+              "check": "The gateway's drops of bots in a quest instance are found and fixed in the bots (2026-11-30, tests only). The gateway's new log line named its own reliable frames to the bot, unacked 10 times: the bot loaded the level ground of the `QuestGawain` instance in its network loop, for longer than the 2 s of resends. A level's ground now loads on its own thread, and the bot reads and acks the server meanwhile, as the client's network does at a loading screen.",
+              "proof": "tests"
+            },
+            {
+              "check": "The sim takes every waiting input batch each loop round, up to 64 (2026-11-30, tests only). Bug: it took one batch a round, and with ticks over 33 ms (half the ticks of the VM bot run of 2026-11-30) that was about one batch a tick, while the gateways send one each 10 ms. The inputs waited up to 30 minutes: a bot's records were still read 30 minutes after its program ended, GM lines got no answer, and a leave waited behind the old records, so the next login of the character was refused as \"already in the world\". An input record costs about 10 us of one core on the real open world (100 players: 98,569 records a second), so the input path itself is not the limit.",
               "proof": "tests"
             }
           ]
@@ -450,7 +506,7 @@
               "proof": "tests"
             },
             {
-              "check": "The flag score is not tested with bots on a bad connection yet.",
+              "check": "The flag score on a very bad link (400 ms each way) is not tested: the test bot cannot hold such a link yet.",
               "proof": "none"
             },
             {
@@ -536,6 +592,30 @@
             {
               "check": "Coin and item changes have no reason codes: the wallet has many write paths and no single one.",
               "proof": "none"
+            },
+            {
+              "check": "A player trade and a trading post order save the changed characters and their rows in one database transaction (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A staff rollback gives an item back with its gear score, perks and look (migration 0053; rows from before it still give a base item) (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Every coin and item change of a player has a reason (loot, quest, trade, craft, ...); the wallet flag row shows the hour's changes by reason, and the daily economy check compares each reason with the day before (migration 0054) (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Ability damage on a player has the same ceiling and flag as weapon hits (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A zero-target storage open names its capital by any facet of its id, as the retail vault request does (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Lag does not flag honest players (2026-11-29, bots on the game server): two test bots on a 150 ms link with 80 ms jitter and 3 % loss played 25 quests in 40 minutes and the world audit log got no suspect row.",
+              "proof": "bots"
             }
           ]
         },
@@ -747,6 +827,26 @@
             {
               "check": "Physics leads the body and the camera only corrects small error: not done (2026-11-21). Open: attack chains, the 25 percent of retail dodge presses that start late or not at all (1,657 of 6,507; attack lock or stamina, not proven), the sprint before a jump and the landing, and walls our collision has where retail walks by.",
               "proof": "none"
+            },
+            {
+              "check": "A held attack key chains the next combo step's charged attack, as retail does (2026-11-29, tests only; keyboard and pad). Retail held chains of 284 ledgers line up with it.",
+              "proof": "tests"
+            },
+            {
+              "check": "A dodge pressed outside an attack's cancel windows waits up to 700 ms after the key is let go and rolls at the next window, in the server's rule and in the body (2026-11-29, tests only; 947 of 1,070 late retail rolls came after the release).",
+              "proof": "tests"
+            },
+            {
+              "check": "A moving jump keeps its direction and speed in the air, a jump that lands at full sprint plays the sprint landing, no jump starts in a dodge, and a jump at an obstacle 0.75 to 1.25 m high steps up onto it (2026-11-29, tests only; the replay guard passes).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: the zero lunges of some held great sword chains (no body or mob in the way), the low step-up, vault and mantle.",
+              "proof": "none"
+            },
+            {
+              "check": "A body no longer walks into the terrain at a rise higher than the automatic step-up (2026-11-30, tests only). Bug: it took the step's ground-plane move at its old height, so a player on a steep slope stood under the terrain (VM 2026-11-30 05:46:18: 1.05 m under it at 8213.9 4979.8). A structure that low is still passed as before (the beach rocks of the retail captures). The real-level walk up that slope did not repeat the finding, so the fix is Inferred from the code and a test of a terrain step.",
+              "proof": "tests"
             }
           ]
         },
@@ -1144,6 +1244,14 @@
             {
               "check": "Not done: the cultist's `Damned_Priest_Fireball_Spell` shot still has no damage row (if a shot reads the creature's table or its projectile's table is Unknown). About 90 strikes of stand-in trees are now left out; some may be a mob's own attack (werebear `Slam`, wereraven `Mist_Winds`, the palatine shadow guard). A retail hit record (state 1927 carries the table and row) can decide these.",
               "proof": "none"
+            },
+            {
+              "check": "A heavy attack charges by the time the key is held, not by the number of input records: a client at 20 records a second reached no charge before (2026-11-29, tests only; retail: 1,848 holds at 30 Hz and 38 at 20 Hz started at 633 to 650 ms). The server sends the input throttle clear again until the client answers.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's base hit drops its fractions as its max health does: the level's base damage, then its `DamageMod`, then its creature type's `CategoryDamageMod` (2026-11-30, tests only). Every retail hit of one capture fits it: Valoth 178 (the plain product 180.09), his swarmer 27 (27.71), the grenadier 115 (115.44), each times the row of the hit. Before, every mob hit 0.4 to 2.6 % too hard.",
+              "proof": "tests"
             }
           ]
         },
@@ -1266,6 +1374,10 @@
             {
               "check": "Two great sword charged hits on Dynasty warriors that did not break a full guard (Dynasty Shipyard expedition): Inferred cause, the category stamina mod (the expedition warriors are `Dungeon` or `Dungeon+`: a guard of 200 or 300 against a charged hit of about 83); not checked against that capture's guard bar.",
               "proof": "none"
+            },
+            {
+              "check": "The block rise is not delayed by 1 s: 3,472 retail block presses rise at a median of 44 ms (2026-11-29, from captures; the server already raises it in the record that holds the key).",
+              "proof": "tests"
             }
           ]
         },
@@ -1521,6 +1633,14 @@
             },
             {
               "check": "Not built: the mutation curse meter (a game mode meter of its own: each second it rises by one for each player in combat, each ability a player uses takes one off, and when full a Weary zone is cast on every player). It needs the expedition's game mode entity, which is not built yet. Mobs take no afflictions on retail (no action plays the rapier and club attack that has them) and the block absorb cells are on no worn item.",
+              "proof": "none"
+            },
+            {
+              "check": "Passive triggers built from retail captures (2026-11-29, tests only): on a hit taken while invulnerable, a crit taken, a consumable used, a weapon swap, a status effect applied, an ability performed and after it, a heal of another player, an execute. A passive's `AbilitySpecific` removal now removes its listed effects.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not read yet: the mob-only and mount triggers and the rows with unread condition columns.",
               "proof": "none"
             }
           ]
@@ -1991,6 +2111,18 @@
             {
               "check": "A game master mob sleeps when no player is near, and a way search that gets no answer comes less often (2026-11-28, bots). Bug, seen in a bot run of 5 hours: the 664 game master mobs that the bots made never slept. With no player online each one still thought and asked for a way about once a second, the search threads used 4 cores, and 98 of 100 asks were dropped as too old with no answer, so the longer waits never started. Now a game master mob without waypoints of its own sleeps and wakes as a world mob, and an ask that got no answer in its life counts as a search with no way. Bot run of 2 hours 24 minutes with 7 bots on the game server: one minute after the last bot left no mob was awake, and in the next 20 minutes no way search ran. In the whole run 58 asks were dropped as too old (15.2 million in the run before).",
               "proof": "bots"
+            },
+            {
+              "check": "A mob does not stand with its middle at the face of a fence or a wall that the walk map refuses (2026-11-29, tests only). Live 2026-11-29: a pig of the Preiddeu Farms pen stood 0 to 0.05 m in front of its pen's fence and was seen half inside it, after a kill too. The map judges each 0.25 m cell at its middle; there the middle was on the fence's top, the map gave no answer and kept the cell open. A cell whose middle has no floor near the feet is now judged at the feet. A real-level test holds the pig for 10 minutes: it never stands in a closed place for more than 1 s. The pig may still leave the pen through its open west gate, as the retail pig did in a shared retail capture.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob keeps the walk map distance from walls that retail mobs of its kind keep (2026-11-29, tests only). Live 2026-11-29: a withered beetle stood 0.4 m from the Preiddeu Farms gate wall and was seen half in it; the map had one body of 0.25 m for every mob. Now each mob kind takes its own radius, measured against 1,220 retail captures: the largest of 0.25, 0.5, 0.75 and 1 m that holds 99 % or more of the kind's moving retail places (379 kinds measured, 177 wider; the withered beetle 0.5 m). A real-level test holds the beetle for 10 minutes off the places its body does not fit. Not seen live yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's vitals row `DifficultyTierOverride` is the difficulty tier its trees read, over its slice's own (2026-11-30, tests only). Valoth's slice says tier 3 and his row 1; with tier 3 he cast `Cultist_CorruptingLight` every 20 to 25 s, which he never did in two retail fights. This changes the tier of every mob whose row sets an override; only Valoth is checked against retail.",
+              "proof": "tests"
             }
           ]
         },
@@ -2106,6 +2238,22 @@
             {
               "check": "Play test 2 fixes need a live check; hits from behind; the terrain cookie fix at La Roussette and the Satisfaction wreck needs a live check.",
               "proof": "none"
+            },
+            {
+              "check": "Starter mob numbers against two retail captures of one new character (2026-11-30, a study, no code change): 379 of 380 mobs have the retail level at their spawn, and each mob kind has the retail max health. Retail has no level scaling on the beaches.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's weak point for a damage type: a player's weapon hit takes the `WKN` and `ABS` cells of the mob row (retail adds 20 % to a thrust hit on the beach sailors and boars). Not done for damage that is no weapon hit (damage over time, spell areas).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: the armor of a new character takes off about 4.5 % more of a mob hit than on retail (starter kit of gear score 75; the cause per item is not known).",
+              "proof": "none"
+            },
+            {
+              "check": "Not done: the lost presents of the winter event. Retail showed two in Windsward town on 2026-11-30 that are not among the level's fixed present points; the server has no presents and no loot for them.",
+              "proof": "none"
             }
           ]
         },
@@ -2163,7 +2311,7 @@
               "proof": "tests"
             },
             {
-              "check": "772 quest trigger volumes from the level data.",
+              "check": "A quest trigger area step ends in the volume of the level data when the level has a volume of its tag, not in a circle around its map place (2026-11-29, tests only): a sphere, or a box along the world axes, with the size the level data stores; the step ends when the body of the player reaches into the volume. Checked against the places of retail players at the ends of such steps in the retail captures: most ends have the body in the volume, the others are at most 2 m away. Open: a tag whose level entity has no detection shape, and a tag with no entity in the level, still count 18 m around the step's map place (a guess); the rule for a turned box comes from the retail ends, not from the client code.",
               "proof": "tests"
             },
             {
@@ -2281,6 +2429,22 @@
             {
               "check": "A step of a PvP faction mission ends without a death (2026-11-24, bots): each step sits in a group with a die task (`M_task_die_reset`), and the engine waited for every task of the group, so for a death. Now such a die task is the step's reset: the step ends when its other tasks are done, and a death starts it again (the reset is Inferred from the task ids; no retail capture of a death in such a step was read).",
               "proof": "bots"
+            },
+            {
+              "check": "Faction rank quests (2026-11-29, tests only): reputation keeps its points across ranks with the cap of each rank, a quest's progression reward gives its rank and its objective reward starts the next rank quest; faction tokens have the cap of the rank (15,000 to 300,000).",
+              "proof": "tests"
+            },
+            {
+              "check": "Control point steps (`TaskControlPoint`) count a fort or tower take for each capturer of the faction that takes it (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A quest of a closed season schedule (`EventSummer`, `EventSpring`, `EventWinter`) is not offered; the cooldown schedules (`Hourly`, `Daily`, `Weekly`) gate nothing (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "The quest walk of 2026-11-29: 17,892 quests end, 56 do not (354 before the night's fixes): season content that is not in the client build, missions whose mob or place the data lacks, and quests that need a capture.",
+              "proof": "tests"
             }
           ]
         },
@@ -2331,8 +2495,8 @@
               "proof": "tests"
             },
             {
-              "check": "The crown chamber door of Monarch's Bluffs (Broken Oath) as retail (tests ran 2026-11-12): a player with the dagger achievement near the locked plot gets the door slice with its retail states (closed door, gatherable state, interact state, place of the plot), the game table gives the plot its slice and achievement, and the door interaction moves the player through. The real level plot (world file) turns the door -90 degrees, as the retail door (rotation z 9597; a check of the world file plot is written, not run yet).",
-              "proof": "tests"
+              "check": "The crown chamber door of Monarch's Bluffs (Broken Oath) as retail (live on the game server, 2026-11-29: a player got the door prompt and the door put the player 3 m inside, at the retail landing): every player near the locked plot gets the door slice with its retail states (gatherable state, closed door, place of the plot, interact state) and the plot's level object with the script state that names the door, so that the client shows the door locked or open by the dagger achievement; the game table gives the plot its slice and achievement, and the door interaction puts the player 3 m behind the door plane on its other side, as the retail server did in 11 door uses of 7 door kinds (the level doors too). The real level plot (world file) turns the door -90 degrees and has the retail card id. The two trigger steps of Broken Oath behind the door end in the volumes of the level data (a box in the hall behind the door, a 7 m sphere at the scene), which match two retail runs. Open: the server does not check the achievement at a door use. The two trigger steps ended live in their volumes and the quest was turned in (2026-11-29).",
+              "proof": "live"
             },
             {
               "check": "Not made: the other locked plot doors of the same table (the Corbenic castle door, the Season 2 egg chamber, temple, map room and chest room doors): no retail capture shows them.",
@@ -2375,8 +2539,12 @@
               "proof": "none"
             },
             {
-              "check": "The Windsward start beach chain (`06_getoffbeach` to `06_raisealarm`) runs by bots with a GM start (10 of 10, 2026-11-21), but nothing offers it to a new character yet: not done.",
-              "proof": "none"
+              "check": "The Windsward start beach chain (`06_getoffbeach` to `06_raisealarm`) runs by bots with a GM start (10 of 10, 2026-11-21).",
+              "proof": "bots"
+            },
+            {
+              "check": "A new character leaves the tutorial onto one of the two retail start beaches (2026-11-30, tests only): Monarch's Bluffs with `12_getoffbeach` or Windsward with `06_getoffbeach`, at the retail start place of each. The server picks at random; the `start_beach` key of `config/sim.toml` names one. How retail picks is not known. Not seen with a game client yet.",
+              "proof": "tests"
             },
             {
               "check": "More next-zone quests by bots with a GM start (2026-11-21): the Windsward side quests `06A_F_01`, `06A_F_02`, `06A_P_01`, `06A_P_02`, `06A_TS_03`, `06A_S_01`, `06A_S_02`, `06A_Z_01` and `06A_IR_03`, the Windsward story `06A_MSQ_07_alt`, `06A_MSQ_22` and `06A_MSQ_22_alt`, the Aeternum story `99A_MSQ_01`, `99A_MSQ_01B` and `99A_MSQ_03` (the Soulwarden plaque's achievement), and the Everfall side quests `04A_Side02_03` to `04A_Side02_05` and `04A_Side04_07` complete.",
@@ -2465,6 +2633,30 @@
             {
               "check": "Story quests whose fight starts at a quest object, for a character that used the object before and comes back (2026-11-28, bots on the game server): the bot uses the object again when its quest still opens it, and the fight starts. `99B_MSQ_07_cursedcemetery`, `1605_0301_awakenanubis` and `1625_0100_brimstoneundersiege` complete this way; `99B_MSQ_02_meetgalahad` completes after the bot leaves the trial of the quest before it; `99A_MSQ_15_Ritual` completes with a bow; `99C_MSQ_10_Andrometus` completes with a void gauntlet, after the bot got the camera of a game client (behind and above its body, crosshair on the mob) in place of a look from its feet; `99D_MSQ_08_ThorpeFight` completes (2026-11-29) after the fight plan got the event's real area (55 m around the area's own middle, in place of 35 m around the event's place), so the bot also takes a rifleman that holds its place 44 m from the event's place. These were faults of the test bot's plan and aim, not of the quests. A bot is a game master that does not die: this is no proof for a real player.",
               "proof": "bots"
+            },
+            {
+              "check": "A story trial step that waits for the end of its boss encounter plans a wait, not a kill of the dead boss, while the encounter ends (2026-11-29, tests only). Bug in the bot plan: for about 1 s after Liang's death (`QuestLiang`, until `Phase 4 Cleanup` ends the encounter) the plan named the kill of Liang at his spawn, and a bot that asked then fought 45 s with no mob. A test plays the real `QuestLiang` script with the real talisman piles and effects: the death ends the encounter, the step `99F_MSQ_ER_FightLiang_KillLiang` counts, then the plan names the gather of his soul. Not proven by a bot yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "One new soldier played the main story list in one run with no restart on the game server (2026-11-29, build of 11:20Z): 104 quests ended, none failed; it stopped at the Liang fight (a 1 s gap of the plan after the boss's death, fixed since with tests) and at the siege of `1625_0100` (the bot's fight floor, fixed since), and the quests after them could not start.",
+              "proof": "bots"
+            },
+            {
+              "check": "Sneed's Revenge at Preiddeu Farms runs as a world event (2026-11-29, tests only). Before, its spawn group was not read, and Farmer Sneed and the Lost of the event stood as plain mobs: Sneed came back 62 s after each kill. Now a player unloads the cart, the supplies wave holds 180 s while three Lost sub waves come, and Sneed comes 1 s after it, as a shared retail capture of the event shows. He spawns with his own vitals id, which the faction kill missions of Preiddeu Farms name; a run of such a mission with the event is not tested yet. It comes back 180 to 300 s after its end (the game data's value; no capture shows a second run).",
+              "proof": "tests"
+            },
+            {
+              "check": "Sneed's Revenge supplies at Preiddeu Farms (2026-11-29, tests only). Before, the defend wave spawned no supplies, so it could not be lost. Now the wave spawns its three supplies at their retail places with their retail health when it starts. The Lost of its sub waves walk to the nearest whole supply and hit it with their structure attack; each hit sends the health, and a supply at no health breaks and goes 3 s later. The wave fails when the third supply goes, as a shared retail capture of the event shows; with one supply left it holds its 180 s, and Farmer Sneed's death breaks the rest. Not done: the hit size is not checked against the retail hits, and after a failure the event starts again at once (retail shows the failed event for 10 s first).",
+              "proof": "tests"
+            },
+            {
+              "check": "Mobs and objects that stand come as retail shows them (2026-11-30, tests only). The retail card of a standing mob has no ALC state: its place is in its position state (`Lost_Totem_60` of `0716_0101_malevolentofferings`, so `0716_0101_d_02_02_kill_1_CorruptionBarbs` could not end). The miner now also counts, per prefab, the entities retail hurt through their damage receiver, the hits on the player they made and the entities that moved: of 287 standing prefabs, 155 were hurt or killed (totems, nests, barrels, darkness monoliths, the Ennead obelisks), the others never were (boss attack objects that carry their boss's vitals, such as the siren's tornado, hazards, beams). A standing prefab that retail hurt is a mob that stands and runs no tree; one never hurt is an object with its retail card, never a mob; a boss whose objects show more often than it does keeps its moving look. Bug fixed: after the first standing-prefab table the Cutlass Keys admiral, the Broodmother, Isabella, the sandworm and the rabbits took a standing look, and the encounter slices of standing prefabs (3,041 target slices, the siren's tornado among them) spawned as full mobs with a tree; now 3,007 stand as mobs with no tree and 34 are objects. A full mining keeps the 20 vitals ids that no ledger shows now. Open: a bot run of the quest and of the siren and Ennead bosses; a boss tree's summon of an object slice shows nothing; retail hits made by standing objects (cannons, hazards) are not made.",
+              "proof": "tests"
+            },
+            {
+              "check": "Valoth, Tempest High Priest (the Demon Storm boss of the starting beach), fights as a retail capture of a solo fight and the quest captures show (2026-11-30, tests only). Bug: nothing set his boss phase, so his `Sub-Phase_01` never opened a portal while he lived. Now he enters phase 1 below 95 % health (retail: at 93.7 % and 92.1 %, never at 96.1 %) and phase 3 at his death; his portals open 0, 15 and 25 s later at their retail places with two Priest's Swarmers each (level 5, 156 health). A portal's swarmers come back together once both are dead, not alone 3 to 8 s after a death (retail: none came back within 12 to 15 s). Not done: retail shows each swarmer 1.7 to 2.0 s (the second 1.3 s later) after its portal; ours come with the portal.",
+              "proof": "tests"
             }
           ]
         },
@@ -2646,6 +2838,10 @@
             {
               "check": "A bot opens one elite chest in each of four zones, and a second open on the same day is refused (2026-11-25, bots). 106 of the 576 elite chest places have no object in the level data: they are not built.",
               "proof": "bots"
+            },
+            {
+              "check": "A kill's loot roll holds the loot tags of the killer's territory (2026-11-30, tests only). Valoth's boots need the tags `FTUE_TempestPriest` and `Monarchs`; only Monarch's Bluffs gives `Monarchs`, and retail dropped them. Before, no kill roll held a territory's tag, and the boots never dropped.",
+              "proof": "tests"
             }
           ]
         },
@@ -3131,6 +3327,10 @@
             {
               "check": "Live check of the inn recall (no used point named since 2026-11-08), the unstuck stand, the inn check in and a shrine in a settlement's area.",
               "proof": "none"
+            },
+            {
+              "check": "An unstuck lands as retail: on an earlier place of the player, 0.2 m over its floor, from where the player falls onto it (13 retail landings stood up to 0.17 m over the floor and settled onto it). A place is kept for an unstuck only where the player stood on the floor, not in a jump. Before, the server put the player on the very face of a rock, and the game client fell through it (live 2026-11-29; tests only).",
+              "proof": "tests"
             },
             {
               "check": "The fast travel kneel plays (live since 2026-11-08).",
@@ -3649,6 +3849,34 @@
             {
               "check": "Not done in the catacombs: the side gates and the key. The server keeps no gate shut, so a run needs no key and no room clear; the retail rule is Unknown. A bot plays only the first boss room.",
               "proof": "none"
+            },
+            {
+              "check": "Groups of 5 test bots ended 10 expeditions on the game server (2026-11-29, build before the night's fixes): Edengrove, Savage Divide, Restless Shores, Brimstone Sands, Shattered Mountain, Glacial Tarn and its twin, Starstone, Reekwater, Barnacles and Black Powder, Dynasty Shipyard.",
+              "proof": "bots"
+            },
+            {
+              "check": "The end chest plan takes the player to the chest first: in Amrine the bots opened the nearest large chests of the same kind, 120 m and more from the end chest (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "The random expedition queue picks only the 12 expeditions with a retail run; the game data's 13th mode has no encounter (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Trials (2026-11-29, tests only): the Sandworm trial spawns its worm (a point spawner with no mob row spawns the creature of its slice); the Hatchery runs its encounters in the retail order with 15 s first stages; a soul trial's encounter whose first stage never ends stays idle, and the trial ends without it.",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: the order of the Ice Guardian group trial (no capture of it).",
+              "proof": "none"
+            },
+            {
+              "check": "On the build of 2026-11-29 11:20Z, groups of 5 test bots ended Amrine (with the end chest walk), Edengrove, Savage Divide, Restless Shores, Brimstone Sands, Glacial Tarn and its twin, Starstone, Reekwater and Dynasty Shipyard (with its tiger adds).",
+              "proof": "bots"
+            },
+            {
+              "check": "Not done (2026-11-29, bots): Barnacles and Black Powder's siren fight ran out of time on the later build; the Sandworm trial (a boss for 20 players) and the group trials ran out of time with 5 bots.",
+              "proof": "none"
             }
           ]
         },
@@ -3823,6 +4051,10 @@
             {
               "check": "The director keeps an instance sim that just got a match (2026-11-25, bots: 11 of 11 3v3 matches after the fix moved in): before, it could stop the sim before the sim's next beat showed the match, and the six players who accepted never moved in (1 of 11 bot 3v3 matches).",
               "proof": "bots"
+            },
+            {
+              "check": "An arena match gets an instance sim while every place holds a free spare sim of other levels (2026-11-30, tests only). Bug, game VM 2026-11-30 08:51 to 09:00 UTC: eight spare dungeon and open world sims held all eight places, a 3v3 match of `nw_arena02` was found and not opened 407 times until two spares were stopped 9 minutes later, and the six arena bots that accepted never moved in (then they left, and the leave barred their queue for 30 minutes). Now the spare of the level asked for longest ago stops for a level with no sim, and that level starts first. Open: a bot run.",
+              "proof": "tests"
             },
             {
               "check": "Not made: the arena hazards' damage and the score board stats (839); no arena match with the real game client yet.",
@@ -4027,6 +4259,14 @@
             {
               "check": "The director gives no new instance to an instance sim that it just stopped (2026-11-28, tests only). Bug, 12 times in a bot run: a stopped sim stayed in the list of free sims for about 3 s, a new arena match went to it, the open got no answer and the match ended at once.",
               "proof": "tests"
+            },
+            {
+              "check": "The arena queue refusals after a bot run are the leaver bar, not a stuck queue (2026-11-30, read from the VM logs). Bots that left a running match (a lost connection, or a run that ended before the match end reached them) got the retail 30-minute bar (Observed 1800.5 s), and bots that logged in again came back into the old match's instance, where no queue runs. The bots now leave such a match first and report the bar's end. Open: in one match four of six bots did not see the match's end state (cause Unknown).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: what retail does with a second login of a character that is still in the world is Unknown (no capture of one); the sim refuses it. The refusals of the VM run of 2026-11-30 came from leaves that waited behind old inputs (the input fix of 2026-11-30, M5).",
+              "proof": "none"
             }
           ]
         },
@@ -4391,7 +4631,7 @@
               "proof": "tests"
             },
             {
-              "check": "A war gate's door lets a player of its own side through while the gate stands: the pass lands within 2.5 m of the gate (Observed 0.2-2.0 m in 8 retail uses); a broken gate or the other side's gate refuses the use (Inferred; tests only).",
+              "check": "A war gate's door lets a player of its own side through while the gate stands: the server answers the use once and puts the player 3 m past the gate's plane, at its place along the gate and its height, as the retail server did in 20 uses of 9 gates (wars and invasions, both directions). Before, the server waited for a move of the client and took the camera's place as the pass. A broken gate or the other side's gate refuses the use (Inferred; tests only).",
               "proof": "tests"
             },
             {
@@ -4405,6 +4645,10 @@
             {
               "check": "An invasion by ten bots (2026-11-23): sign-up, raid, the fort, and wave 2 and wave 3 start only after the earlier wave is cleared, as retail. Wave mobs now stay dead (before, they came back after 62 s and no next wave ever started). A full invasion to its end is not run.",
               "proof": "bots"
+            },
+            {
+              "check": "A player placed on a war or invasion roster after its instance opened may enter it (2026-11-30, tests only). Bug: the director gave the instance the roster of the moment it opened; the invasion roster placed the second player 11 s later, and the instance sim refused that player's move once a second for 10 minutes (\"not a member of this sim's instance\"). Now each read of the wars adds the new roster players to the open instance. Inferred: retail lets roster changes before the start in.",
+              "proof": "tests"
             }
           ]
         },
@@ -4492,6 +4736,18 @@
             },
             {
               "check": "Not built: seasonal events. Found 2026-11-24: the game data's schedule table names each event (`EventHalloween`, `EventWinter`, `EventSpring`, `EventSummer`, `TurkeyTerror`, the world boss weeks), and retail moved an event to its weeks with a `javelin.schedule-overrides` line of the remote config. The server reads those lines and does nothing with a schedule yet. How an event's world objects are tied to its schedule is Unknown.",
+              "proof": "none"
+            },
+            {
+              "check": "World bosses run only in their schedule week (2026-11-29, tests only): each of the 57 world boss spawners of the game data names its boss's schedule, and the server opened them all at once before. The remote config's schedule overrides take the place of the table dates. A game master opens one with `!schedule <id> <hours>`.",
+              "proof": "tests"
+            },
+            {
+              "check": "The world boss spawners spawn the boss's own mob row; the content gave each boss slice the row of its add before (2026-11-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: a world boss's setup wave does not end on the game server (2026-11-29, 5 bots in 25 min); cause Unknown.",
               "proof": "none"
             }
           ]
@@ -4669,6 +4925,10 @@
     }
   ],
   "nextSteps": [
+    "**Valoth fight (fixes of 2026-11-30, tests only).** Play the Demon Storm quest, or walk into the Old Tidal Cave, with the bots and live: he opens his first portal after the first hits (below 95 % health), two Priest's Swarmers come out of each portal, he never casts a light beam, and his bag holds the Tempest Priest's Boots. Read the retail facts in the research note of 2026-11-30 (Valoth retail fight).",
+    "**Bot run in retail mode (2026-11-29, tests only).** Run the quest, expedition and arena bots on the VM without `--game-master`, plus `--activities door-pass,unstuck`. Read the Findings, Game master lines and Against retail sections of each report.\n\n- After the fixes of 2026-11-30: run the retail mode bots on the VM again and read the duel, gather, fishing, skinning and long walk results and the connection drops.\n- Bot fixes of 2026-11-30 (tests only): the bot searches its ways and road routes off its own loop (a bot that searched each frame for a foe on another floor sent no ack for 2 s and the gateway dropped it), ends a connection after 10 s of server silence, plays no quest step while it is down, and walks to trigger areas on upper floors. Check that no bot is dropped in a fight and that the story bots get past the raised places.",
+    "**Live check: war gate door and unstuck (fixes of 2026-11-29, tests only).**\n\n- In a war, use the door of your side's gate from both sides: you must stand 3 m past the gate.\n- Climb a rock, walk on for a few minutes, then use unstuck: you must land on the rock and stay on it.",
+    "**Live check of the night of 2026-11-29 (tests only).** Heavy attacks on keyboard and pad for a long fight; dodge pressed during a light attack and let go before the window; a jump onto a crate; the vault quest of Monarch's Bluffs with a new character; a trade with another player; `!schedule Admiral2 2` and the world boss at Brightwood; Sneed's Revenge at Preiddeu Farms: unload the cart, let the Lost break the three supplies, and check that the event fails when the last one goes.",
     "**House purchase with the game client (fix of 2026-11-27).**\n\n- Reach standing rank 1 or more in a territory, and pick the house ownership bonus on the standing screen.\n- Open a plot's purchase screen in that territory: the purchase button must be on.\n- If it is still off, send the sim log lines of that moment (`point call refused` and `home purchase refused`).",
     "**Live check after the night of 2026-11-26.**\n\n- Beach first mate: does he hit a player who runs and dodges, and is his speed right.\n- Run up behind a mob: it must turn and attack.\n- Mobs that slid before: do their legs move.\n- `!marks 1000` in chat: the store counter must change at once.\n- Store mount of a locked type: read the `mount choice refused` line of the sim log.",
     "**Bots, 2026-11-25.**\n\n- Main story: one new character through the whole list in one run with no restart.\n- Catacombs: the side gates and the key (retail rule Unknown). Raids: the later bosses and the run end; the second raid.\n- Open world encounters: read the trigger areas and the horn of the encounter slices, so a wait ends by the real trigger and not by the fight area.\n- World bosses and world tours: none is on the schedule now; a schedule rule is needed first. Artifacts: no loot table of this build drops one.\n- Free-for-all zone and influence towers: server rules have tests only; no bot check yet.",
@@ -4714,7 +4974,6 @@
     "**Night order 2026-11-10: live check (all built, tests only).**\n\nSee in the game: a story instance door (Medea), the heart rune charge and Detonate, day and night after a restart, mob spells (ground areas, self heals), reactions from behind and the sides, crits from behind, head shots, knockback stopped by a wall, faction reputation and tokens from a faction quest, lore XP on a first read. The PC and the game VM need world migration 0035 (`world_clock`) and the new data files (dungeon scripts, player abilities) first.",
     "**Mob movement and world events: live check (2026-11-10).**\n\nAll parts are built, in tests only. See in the game: mobs strike from near (homing), walk around obstacles, stop at town gates; world events start when a player walks into their volume, show their status, wait for their start object and come back at their data time; trees and stones block as their own mesh.",
     "**Live check of the new saves (migration 0034).**\n\nMigration 0034 is applied on the PC and on the game VM (2026-11-10), and the game VM runs the new programs. Then: take damage, use an ability, log out during its cooldown, log back in; health and the cooldown must be as they were. Die, log out, log back in: the death screen must show and the respawn must work. Gather a node, restart the sim, and check that the node is still empty.",
-    "**Heavy attacks stop from time to time (reported live 2026-11-10, two players, cause not known).**\n\nHeavy attacks work for a while, then stop. Sometimes they come back, sometimes they do not. No pattern found yet. To do: find a stop in the sim log (the attack key held past the hold time with no charge state after it) and compare the records before it with a heavy attack that worked.",
     "**Bugs from the two-player test on the game VM (2026-11-09), not fixed yet.**\n\nReported live by two players. (1) Other players' animations (first): their light and heavy attacks, casts and weapon swaps do not show; their walk glides (the server starts the move state again every 0.3 to 0.8 s); a life staff shows held like a musket; a player floats on the other's screen (cause found 2026-11-12: an NPC talk or town board camera moved the server's body; fixed in code, tests only, check live). (2) Ground-target abilities (life staff Sacred Ground) do nothing. (3) Assigning weapon points does nothing (respec now has the right table; check live). (4) Hits do not register as they should (hit box). (5) A Windows client crashed when it opened the keyboard and mouse settings. (6) Voice chat fails on the VM and works on the PC (port or something else: Unknown). (7) A spinner stays on in the inventory's currency bar, next to the coins, after Tab opens the inventory. (8) The admin web panel does not give flails by item id (several flail ids tried). (9) In the K window (attributes, weapon masteries) the attributes tab opens empty, for both players; when it started is Unknown. (10) Life staff heals do not appear to work. (11) Mana drain does not work. (13) Crouch and prone (the Z key) do not show to the other player (built 2026-11-12 from retail's sequences, tests only, check live). (12) `!tp <player>` put the game master under the ground: the teleport goes to the other player's place as the server estimates it (the same estimate that makes players float), not its client's place. From the second player's report (2026-11-09): (14) the void blade turns off at the wrong times; (15) the buff and debuff bar does not show; (16) the button that moves all items into storage does not move dye (drag and drop does); (17) the quest step \"Visit the Prydwen Trading Post\" does not complete at the trading post. From the first player (2026-11-10, after the ability and heal fixes): (18) Orb of Protection gives its buffs, but their time shows as 10957 days (they end at the right time); (19) Sacred Ground and the other aimed heal still do nothing for the caster (they open 25 m ahead); (20) life staff light attacks often do not connect with a red crosshair on the target (hit box); (21) Boatswain Bridget does not act as on retail (captures exist); (22) quest \"Amidst the Wreckage\": the corrupted growths do not play their explosion when destroyed; (23) voice chat on the VM fails about every minute; (24) quest \"Lessons of a Pirate Life\": the pigs on the boat stand, on retail they lie asleep; (25) quest \"Memories of Grace\": some corrupted mariners walk with half of their legs in the ground. (26) quest \"Demon Storm\" (destroy the corruption nexus): the Tempest High Priest stands and does nothing, with no aggro range; he started to fight only about a minute after the first hit. (27) a boar stands in the air next to a stone pillar, on the way to Prydwen in the quest \"Bearer of Bad Tidings\" (screenshot 2026-11-10). (28) Torok the Beast (level 5 boar boss) does not use all its retail attacks; it does not charge a player who runs away (captures to check). (29) Towns and outposts feel empty. Measured on one retail trip into Prydwen (`12a_msq_16_fasttravel`): the retail server spawned 193 entities, 102 of them with a slice of their own: 13 settlement crafting stations and their 12 station buildings (tiered: `settlement_station_*_tN`, `craftingstation_tN_*_complete`), the trading post and its building, 16 lanterns and torches, a fireplace, 5 house plots and 5 houses, 37 trees, a camp. The level file holds many of these slices (71 settlement stations, 870 lanterns, 208 house plots), but retail sends each one a spawn card with its slice asset and place, and our server sends cards for the crafting stations only. The trading post has two retail entities at one place: the logic entity (built 2026-11-10) and the building `craftingstation_t5_tradingpost_complete` (card and place only), which our server does not send yet, so no trading post shows (2026-11-10). (30) Fall damage from a wall jump is not right (2026-11-10; details to get). Checked 2026-11-10 for (22): in the retail capture `12-5_survivors` no entity spawns when a growth is destroyed (the `corrupted_miner_bomb_poi` cards about every 5.6 s there are thrown bombs: a card, an ownership and a projectile state), so the explosion is in the states of the growth itself; not compared yet.",
     "**Voice with two players.**\n\nSeen live on 2026-11-08 with one player: the rooms join and the player hears itself (`echo = true` in the local voice server). Still to see: two games in one room hear each other, and the speaking icon (whether retail shows one for the own voice is Unknown). Turn `echo` off for that test.",
     "**Live check of the town points on the map.**\n\nBuilt (2026-11-06). Seen live on 2026-11-07: walking into a town gave the \"town visited\" line, and the visit was still saved after a new login (`visited_towns`). Still to see: which map icon changes, and a fast travel to that town (use `!azoth 1000`, or set `[fast_travel] free = true`). Then check one Brimstone shrine (its point moved by 0.4 m to the retail place). Towns from before this build count only after one new visit, because the server did not keep them before.",
@@ -4763,6 +5022,9 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
+    "Valoth, Tempest High Priest (2026-11-30, tests only): his portals open in his boss phase 1, his swarmers come back by portal, no light beam, retail mob base hits for every mob, territory loot tags in kill rolls (his boots).",
+    "Overnight 2026-11-29, game server: three deploys; bots ended 10 expeditions, the lag check and 104 main story quests in one run; a gateway resend bug for high pings fixed.",
+    "Overnight fixes of 2026-11-29 (tests only, not live): heavy attack charge by time, held-key charged chains, late dodges, jump physics, faction rank quests, control point steps, season and world boss schedules, trial fixes, end chest plan, random expedition pool, one-transaction trades, rollback with perks, coin and item reasons.",
     "The mob walk map is on by default (2026-11-27): a server needs no setting for it; `mob_walk_map = false` in the sim config turns it off.",
     "Store mounts (2026-11-26, tests only): a bought mount needs only riding unlocked, not the unlock of its own mount type.",
     "Live play test of 2026-11-26, second round (seen live by a player): a named knife mob walks with its walk animation; grenadiers throw grenades that explode and hit with the torch at close range; the beach first mate moves faster. New fix after that round (tests only): mobs that ran in place beside a tree, and a torch mob on a wreck's deck whose swings did not reach.",
@@ -5035,9 +5297,10 @@
     "Mob attacks (2026-11-24, tests only): a javelin skeleton no longer starts a new throw each tick at mid range; an attack that cannot be cut plays to its end.",
     "World events, the random expedition queue and game master mobs (2026-11-28, tests; some by bots on the PC): a player who took part in a world event gets its end, a won event does not reset in its clean-up, a random expedition match moves its players into the expedition, `!gearup` gives only a weapon that can attack, a game master mob sleeps with no player near, and the director gives no instance to a sim it stopped.",
     "Story quest fights that start at a quest object (2026-11-28, bots on the game server): the test bot's plan now uses the object again for a character that comes back to the kill step, leaves a trial before a quest of the open world, fights a mob that stands just outside the fight's area, and aims a ranged shot at the mob. Five story quests that stopped the ranged and magic class bots complete. Open: `99C_MSQ_10_Andrometus` stopped one bot (cause not known).",
-    "Shared kills in the open world (2026-11-29, tests only): a quest kill and the quest items of a loot bag now go to each player that hit the mob, not to the killer alone. Found when two test bots fought the same mobs at a story step and one could not collect its items. Not seen with two players yet."
+    "Shared kills in the open world (2026-11-29, tests only): a quest kill and the quest items of a loot bag now go to each player that hit the mob, not to the killer alone. Found when two test bots fought the same mobs at a story step and one could not collect its items. Not seen with two players yet.",
+    "Door passes of war gates and unstuck landings (2026-11-29, tests only): a war gate's door now puts the player 3 m past the gate, as 20 retail gate uses show, instead of at the camera's place. An unstuck now puts the player a little over the earlier place it stood on, so the player no longer falls through a rock. Not checked with the game client yet."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-11-29",
+  "updated": "2026-11-30",
   "lastCommit": "b17dc046"
 }

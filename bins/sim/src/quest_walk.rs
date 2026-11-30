@@ -11,9 +11,12 @@ use std::sync::Arc;
 use nw_bus::{BusId, SimSlot};
 use nw_common::logging::init_logging;
 use nw_content::Tables;
+use nw_content::client_build::load_client_build;
+use nw_content::layout::ContentLayout;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 use nw_world::WorldFile;
+use nw_world::records::VitalsSpawn;
 
 use crate::config::{SimConfig, load_sim_config};
 use crate::login::WorldIds;
@@ -44,6 +47,10 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
     let _log_flush = init_logging(WALK_LOG_FILTER)?;
     let level = load_level(&config, &nw_content::layout::content_dir())?;
     let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).map_err(RunError::WalkId)?;
+    let guide = QuestGuide {
+        instance_spawns: instance_spawns(&config, &level)?,
+        ..level.content.quest_guide.clone()
+    };
     let mut world = walk_world(&config, &level)?;
     let lower_only = only.map(str::to_lowercase);
     let quests: Vec<(String, String)> = level
@@ -63,13 +70,7 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
         let number = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
         walks.push((
             kind.clone(),
-            world.walk_quest(
-                &level.content.quest_guide,
-                &gateway,
-                number,
-                quest,
-                &mut now_ms,
-            ),
+            world.walk_quest(&guide, &gateway, number, quest, &mut now_ms),
         ));
         if (index + 1) % PROGRESS_EVERY == 0 {
             eprintln!("walked {} of {} quests", index + 1, quests.len());
@@ -82,6 +83,41 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
         report_path.display()
     );
     Ok(())
+}
+
+/// The vitals spawns of the level of each instance game mode of `level`'s content, by lowercase
+/// `GameModeID`: a kill step of a game mode is checked against them. A game mode whose level
+/// the content folder does not hold has no entry.
+fn instance_spawns(
+    config: &SimConfig,
+    level: &LoadedLevel,
+) -> Result<HashMap<String, Vec<VitalsSpawn>>, RunError> {
+    let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
+    let layout = ContentLayout::open(nw_content::layout::content_dir(), &build)?;
+    let mut by_folder: HashMap<&str, Vec<VitalsSpawn>> = HashMap::new();
+    by_folder.insert(
+        config.level.as_str(),
+        level.content.quest_guide.all_spawns.clone(),
+    );
+    let mut spawns = HashMap::new();
+    for mode in level.content.instances.modes() {
+        let folder = mode.map.folder.as_str();
+        if !by_folder.contains_key(folder) {
+            match WorldFile::load(&layout, folder) {
+                Ok(world_file) => {
+                    by_folder.insert(folder, world_file.vitals);
+                }
+                Err(error) => {
+                    tracing::warn!(game_mode = %mode.id, level = folder, %error, "no world file of the game mode's level");
+                    continue;
+                }
+            }
+        }
+        if let Some(vitals) = by_folder.get(folder) {
+            spawns.insert(mode.id.to_lowercase(), vitals.clone());
+        }
+    }
+    Ok(spawns)
 }
 
 /// The walk's world of `level` under `config`: a sim of its own, with no database and no bus.
@@ -305,6 +341,7 @@ pub fn quest_guide(world_file: &WorldFile, tables: &Tables, content: &PlayerCont
         achievement_sources,
         success_events,
         all_spawns: world_file.vitals.clone(),
+        instance_spawns: HashMap::new(),
         start,
     }
 }
@@ -351,6 +388,9 @@ fn outcome_title(outcome: Outcome) -> &'static str {
         Outcome::NeedsLook => "Needs a look: the walk cannot tell whether the step can end",
         Outcome::NotWalked => "Not walked: a step needs a flow the walk does not play",
         Outcome::NotStarted => "Not started",
+        Outcome::NotOffered => {
+            "Not offered: a step of a board mission cannot end, and no mission row or NPC gives it to a player"
+        }
     }
 }
 
@@ -391,19 +431,20 @@ fn report(level: &str, walks: &[(String, QuestWalk)]) -> String {
     let _ = writeln!(text, "| Total | {} |\n", walks.len());
     let _ = writeln!(
         text,
-        "## By quest type\n\n| Type | Completed | Broken | Needs a look | Not walked | Not started |\n|---|---|---|---|---|---|"
+        "## By quest type\n\n| Type | Completed | Broken | Needs a look | Not walked | Not started | Not offered |\n|---|---|---|---|---|---|---|"
     );
     for (kind, counts) in &by_kind {
         let count = |outcome| counts.get(&outcome).copied().unwrap_or_default();
         let _ = writeln!(
             text,
-            "| {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} |",
             cell(if kind.is_empty() { "(none)" } else { kind }),
             count(Outcome::Completed),
             count(Outcome::Broken),
             count(Outcome::NeedsLook),
             count(Outcome::NotWalked),
-            count(Outcome::NotStarted)
+            count(Outcome::NotStarted),
+            count(Outcome::NotOffered)
         );
     }
     for (outcome, list) in &by_outcome {

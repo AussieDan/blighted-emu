@@ -5,18 +5,16 @@
 //! until then. The characters keep their saved places, which can be far apart, so the first
 //! client goes to the second with a game master teleport (`!tp`). Then it walks a route while
 //! the second watches, then sends one move that is far too long, which the world must refuse.
-//! Then the first logs in again at the position the world saved. The walk sends the route's
-//! points, or, with a [`RecordWalk`], key or pad records as the game client does
-//! ([`crate::record_walk`]); then the second client must see the first where its own body walked.
+//! Then the first logs in again at the position the world saved. The walk sends key or pad
+//! records as the game client does ([`RecordWalk`], [`crate::record_walk`]); the second client
+//! must see the first where its own body walked.
 
 use std::cell::Cell;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nw_messages::{
-    BodyCodec, ClientInputMsg, InputPosition, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WorldPosition,
-};
+use nw_messages::{BodyCodec, ClientInputMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WorldPosition};
 use nw_reflect::{LoginToken, REGISTRATION_STATUS_AUTHORIZED};
 use nw_sim_core::{Ground, Position};
 use reqwest::Client;
@@ -381,8 +379,8 @@ struct Meeting {
 
 /// The first client during its walk: once in the game it goes to the second client with a
 /// teleport, then it follows its own position in the bundles and sends [`walk_offset`] from
-/// where it landed, every [`SEND_INTERVAL`]: as the point itself, or, in a [`RecordWalk`], as
-/// the goal of its own body's next record. In a [`RecordWalk`] the far move is records whose
+/// where it landed, every [`SEND_INTERVAL`], as the goal of its own body's next record. The far
+/// move is records whose
 /// camera is `jump_m` east of the body (a client that puts itself far away), and the body stays
 /// at the end of the route.
 struct Walker<'a> {
@@ -394,8 +392,8 @@ struct Walker<'a> {
     /// The start of the walk, and its time since the registration.
     start: Option<(WalkStart, Duration)>,
     last_sent: Option<Duration>,
-    records: Option<&'a RecordWalk>,
-    /// Its own body in a [`RecordWalk`], from the start of the walk.
+    records: &'a RecordWalk,
+    /// Its own body, from the start of the walk.
     body: Option<RecordWalker>,
 }
 
@@ -496,9 +494,7 @@ impl Walker<'_> {
                     track_index: view.track(number).len().saturating_sub(1),
                     at: Instant::now(),
                 };
-                self.body = self
-                    .records
-                    .map(|records| RecordWalker::new(body_place(own), records.device));
+                self.body = Some(RecordWalker::new(body_place(own), self.records.device));
                 *self.start.insert((start, since_registration))
             }
         };
@@ -513,31 +509,31 @@ impl Walker<'_> {
         let walked = since_registration.saturating_sub(started);
         let [east, north] = walk_offset(self.route, self.jump_m, walked);
         let goal = [origin.x + east, origin.y + north];
-        let input = match (self.records, self.body.as_mut()) {
-            (Some(records), Some(body)) => {
-                body.follow_server(body_place(own));
-                let jumping = in_jump(self.route, walked);
-                let [end_east, end_north] = self.route.end();
-                let goal = if jumping {
-                    [origin.x + end_east, origin.y + end_north]
-                } else {
-                    goal
-                };
-                let input = body.frame(
-                    goal,
-                    SEND_INTERVAL.as_secs_f32(),
-                    &*records.ground,
-                    records.sea_level_m,
-                );
+        let Some(body) = self.body.as_mut() else {
+            return Ok(());
+        };
+        body.follow_server(body_place(own));
+        let jumping = in_jump(self.route, walked);
+        let [end_east, end_north] = self.route.end();
+        let goal = if jumping {
+            [origin.x + end_east, origin.y + end_north]
+        } else {
+            goal
+        };
+        let input = body
+            .frame(
+                goal,
+                SEND_INTERVAL.as_secs_f32(),
+                &*self.records.ground,
+                self.records.sea_level_m,
+            )
+            .map(|input| {
                 if jumping {
-                    input.map(|input| camera_moved_east(input, self.jump_m))
+                    camera_moved_east(input, self.jump_m)
                 } else {
                     input
                 }
-            }
-            _ => InputPosition::from_metres(goal[0], goal[1], origin.z())
-                .map(ClientInputMsg::position),
-        };
+            });
         let Some(input) = input else {
             return Ok(());
         };
@@ -560,7 +556,7 @@ impl Walker<'_> {
 pub async fn run_pair(
     http: &Client,
     settings: &PairSettings,
-    records: Option<&RecordWalk>,
+    records: &RecordWalk,
     new_client: impl Fn(LoginToken) -> Result<RepClient, RepError>,
     mut report: impl FnMut(String),
 ) -> Result<PairReport, PairError> {

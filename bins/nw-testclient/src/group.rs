@@ -28,7 +28,6 @@ use nw_messages::wire::RAW_ID_LEN;
 use nw_world::collision_index::CollisionIndex;
 
 use crate::activity::{Act, Proof, Step, trial_steps};
-use crate::pair::RecordWalk;
 
 /// The seat of the bot that leads the group.
 pub const LEADER: usize = 0;
@@ -427,16 +426,10 @@ fn seat_group_steps(seat: &GroupSeat, hold: Duration, members_play: bool) -> Vec
 }
 
 /// The steps of the bot of `seat` in the group that enters the expedition of game mode `mode`
-/// (the CRC-32 of its lowercase id `crc`) and walks with `records`: the group
+/// (the CRC-32 of its lowercase id `crc`) and walks there: the group
 /// (the leader invites, a member accepts and waits for the leader in the instance), the entry,
 /// and the walk of [`WALK_LEGS`] with a server place before it and after each leg.
-pub fn expedition_steps(
-    seat: &GroupSeat,
-    mode: &str,
-    crc: u32,
-    mutation: Option<u8>,
-    records: &RecordWalk,
-) -> Vec<Step> {
+pub fn expedition_steps(seat: &GroupSeat, mode: &str, crc: u32, mutation: Option<u8>) -> Vec<Step> {
     let mut steps = if seat.leads() {
         vec![invite_step(seat)]
     } else {
@@ -470,7 +463,6 @@ pub fn expedition_steps(
                 seat: seat.clone(),
                 east_m,
                 north_m,
-                records: records.clone(),
             }],
             proof: Proof::Sent,
             wait: LEG_WAIT,
@@ -678,20 +670,11 @@ mod tests {
         assert_eq!(seats[0].places(), [[1.0, 2.0, 3.0]]);
     }
 
-    /// A keyboard walk over flat ground at 10 m.
-    fn flat_walk() -> RecordWalk {
-        RecordWalk {
-            device: crate::record_walk::InputDevice::Keys,
-            ground: Arc::new(nw_sim_core::test_support::FlatGround(10.0)),
-            sea_level_m: 0.0,
-        }
-    }
-
     #[test]
     fn the_leader_enters_first_and_each_bot_walks_every_leg() {
         let seats = GroupBoard::seats(2);
         let what = |seat: &GroupSeat| -> Vec<String> {
-            expedition_steps(seat, "DungeonTest", 1, None, &flat_walk())
+            expedition_steps(seat, "DungeonTest", 1, None)
                 .into_iter()
                 .map(|step| step.what)
                 .collect()

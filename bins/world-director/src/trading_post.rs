@@ -108,6 +108,7 @@ mod tests {
                     posting_fee: 0,
                     max_open: 40,
                 },
+                None,
             )
             .await
             .expect("post")

@@ -165,6 +165,18 @@ pub fn mob_max_health(base_max_health: f64, health_mod: f64, category_mod: f64) 
     to_whole((typed * category_mod).floor())
 }
 
+/// The base hit of a mob, before its attack row and the target's armor: the level's base damage,
+/// its `DamageMod`, then its creature type's `CategoryDamageMod`, each product without its
+/// fraction (the base too), as [`mob_max_health`]. Observed (retail fight of 2026-11-30, the
+/// `OnDamage` item amount over its armor scale): Valoth (`Damned_Cultist_Named_03`, level 5,
+/// base 230.89, 0.65, `Solo+` 1.2) hit for 178 times the row (53.4, 44.5 and 124.6 for the rows
+/// of 0.3, 0.25 and 0.7), where the plain product gives 180.09; his swarmer (0.2, `Solo-` 0.6)
+/// for 27 times 0.35 (9.45, plain 27.71); the grenadier (0.5, 1.0) for 115 times 0.2 (23.0).
+pub fn mob_base_hit(base_damage: f64, damage_mod: f64, category_mod: f64) -> f64 {
+    let typed = (base_damage.floor() * damage_mod).floor();
+    (typed * category_mod).floor()
+}
+
 /// A rounded, finite, non-negative value as a whole number.
 fn to_whole(value: f64) -> u32 {
     if value.is_finite() && value > 0.0 {
@@ -212,9 +224,9 @@ impl PlayerAttack {
 /// A mob's attack.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MobAttack {
-    /// The level's base damage.
+    /// The mob's base hit ([`mob_base_hit`]).
     pub base_damage: f64,
-    /// The type's damage mod.
+    /// A multiple of that hit: 1, or a mutation's damage factor.
     pub damage_mod: f64,
     /// The config factor for the attack row, which lives in the mob's action list.
     pub factor: f64,
@@ -477,6 +489,16 @@ mod tests {
         assert_eq!(mob_max_health(LEVEL_2, 0.75, 2.0), 562);
         assert_eq!(mob_max_health(LEVEL_3, 0.75, 2.0), 618);
         assert_eq!(mob_max_health(LEVEL_4, 1.3, 2.5), 1512);
+    }
+
+    /// The retail fight of 2026-11-30 (level 5 `BaseDamage` 230.888…; `DamageMod` and
+    /// `CategoryDamageMod` of each row): Valoth 178, his swarmer 27, the grenadier 115.
+    #[test]
+    fn mob_base_hit_matches_the_retail_hits() {
+        const LEVEL_5: f64 = 2078.0 / 9.0;
+        assert_eq!(mob_base_hit(LEVEL_5, 0.65, 1.2), 178.0);
+        assert_eq!(mob_base_hit(LEVEL_5, 0.2, 0.6), 27.0);
+        assert_eq!(mob_base_hit(LEVEL_5, 0.5, 1.0), 115.0);
     }
 
     #[test]

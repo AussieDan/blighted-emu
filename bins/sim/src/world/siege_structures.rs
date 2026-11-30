@@ -53,20 +53,19 @@
 //! the siege data ([`super::war_fight`]). A player's hit or a turret's shot meets a gate within
 //! its slice's physical radius ([`StructureBody::reach_m`]).
 //!
-//! **A gate's door** (Observed, batch F1: 8 passes of `joining_defending_war_2` 100.942 to
-//! 1844.934 s, `arvaysa_ES_attacker_war_45vs45` 927.167 and 1026.000 s, `RS_offensive_war`
-//! 847.357 s): a player uses the door interact of a gate of its own side, a defender a fort gate
-//! (`siege_fortgate_m_t2` of jdw2), an attacker a war camp gate (`siege_warcamp_gate_t3` of ES and
-//! RS); the client sends the interaction (kind 67, `TeleportToOtherSideOfDoor_FortGate`) four or
-//! five times 30 ms apart, retail accepts it (3743, jdw2 100.988 s) and the client's next place
-//! is the pass: 6.6 to 8.4 m from where it stood, 0.2 to 2.0 m from the gate's place, from
-//! either side of the gate (jdw2 from 13684, 6327 and from 13675, 6338 to the gate at 13680.4,
-//! 6332.6). The plain door pass of [`super::travel`] takes a step of at most 6.5 m, so a gate's
-//! pass is the move that lands within [`GATE_DOOR_LANDING_M`] of the gate's place
-//! ([`SimWorld::gate_door`]). Inferred: a broken gate (its door interact off) or a gate of the
-//! other side lets no pass through: the client offers neither, and no capture holds a use of
-//! one. A broken gate is walked through as its ruin stands; the server keeps no body of it in a
-//! player's way.
+//! **A gate's door** (Observed, 20 retail uses of 9 gates: [`super::door_frames`]): a player uses
+//! the door interact of a gate of its own side, a defender a fort gate (`siege_fortgate_m_t2` of
+//! `joining_defending_war_2`), an attacker a war camp gate (`siege_warcamp_gate_t3` of
+//! `arvaysa_ES_attacker_war_45vs45` and `RS_offensive_war`); the client sends the interaction
+//! (kind 67, `TeleportToOtherSideOfDoor_FortGate`) four or five times 30 ms apart, retail accepts
+//! it once (3743, jdw2 100.988 s) and its own state puts the player 3.00 m past the gate's plane,
+//! as a level door's pass does, in the frame of the gate's place and facing
+//! ([`SimWorld::gate_door`]). Bug (batch F1 study): the client's input records carry the
+//! camera's place, which that study read as the player's "next place, 6.6 to 8.4 m from where it
+//! stood"; the server waited for it and put the player at its camera. Inferred: a broken gate (its
+//! door interact off) or a gate of the other side lets no pass through: the client offers
+//! neither, and no capture holds a use of one. A broken gate is walked through as its ruin
+//! stands; the server keeps no body of it in a player's way.
 //!
 //! **A build** (Observed, `fort-equipements-territory`, 17 calls, one player of the fort's
 //! company in the territory's open-world fort): the client's interaction of kind
@@ -110,6 +109,8 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use super::crafting::{Station, dynamic_ref};
+use super::door_frames::DoorFrame;
+use super::gear::ItemReason;
 use super::siege_areas::{COMPLETED_DELAY_S, UseState, apply_ownership_change, timer_member};
 use super::supply_generators::GeneratorRun;
 use super::turrets::{USE_ACCEPTED, USE_REFUSED, turret_ownership};
@@ -146,10 +147,6 @@ const NO_COMPANY: [u8; GUILD_ID_LEN] = [0; GUILD_ID_LEN];
 pub(super) const GATE_PERMISSION_RULE: u8 = 1;
 /// The faction of a structure outside its war's run (Observed: 0 on every fort structure).
 const NO_FACTION: u8 = 0;
-/// How near a gate's place the move of a door pass lands, metres (Observed: the 8 retail passes
-/// landed 0.2 to 2.0 m from the gate's place, module doc; Inferred: half a metre more for the
-/// client's own landing).
-pub(super) const GATE_DOOR_LANDING_M: f32 = 2.5;
 
 /// A structure's health share of its committed resource ([`super::turrets`] module doc).
 #[derive(Debug, Clone, PartialEq)]
@@ -764,8 +761,8 @@ fn built_structure(
 /// What the door interaction of a war gate lets a player do (module doc, **A gate's door**).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum GateDoor {
-    /// The pass: the player's next move lands near this place, the gate's.
-    Pass(Position),
+    /// The pass through the door of this frame, the gate's.
+    Pass(DoorFrame),
     /// No pass: the gate is broken, or of the other side.
     Refused,
 }
@@ -788,7 +785,7 @@ impl SimWorld {
         Some(if body.broken || !own_side {
             GateDoor::Refused
         } else {
-            GateDoor::Pass(body.place())
+            GateDoor::Pass(DoorFrame::of_turn(body.structure.place, body.structure.yaw))
         })
     }
 
@@ -1170,12 +1167,11 @@ impl SimWorld {
         self.world
             .get_mut::<Player>(entity)
             .and_then(|mut player| {
-                Some(
-                    player
-                        .gear
-                        .as_mut()?
-                        .take_as(SIEGE_SUPPLY, cost, SYNC_CRAFT_USED),
-                )
+                Some(player.gear.as_mut()?.take_as(
+                    SIEGE_SUPPLY,
+                    (cost, SYNC_CRAFT_USED),
+                    ItemReason::Pvp,
+                ))
             })
             .unwrap_or(false)
     }
@@ -1809,19 +1805,19 @@ pub(crate) mod tests {
         );
     }
 
-    /// Observed (module doc, **A gate's door**): a defender passes the door of its fort gate and
-    /// lands at the gate's place; an attacker gets no pass through it, nor does anyone once it
-    /// broke; a structure that is no gate has no door.
+    /// Observed (module doc, **A gate's door**): a defender passes the door of its fort gate in
+    /// the gate's frame; an attacker gets no pass through it, nor does anyone once it broke; a
+    /// structure that is no gate has no door.
     #[test]
     fn a_gate_door_passes_its_own_side_while_the_gate_stands() {
         use crate::world::turrets::HeldHit;
         use crate::world::turrets::tests::REPEATER_REF;
         let (mut world, defender) = gate_world_of(SIDE_DEFENDER);
         start_war(&mut world);
-        let place = gate(&world, FORT_GATE_REF).body.place();
+        let fort = gate(&world, FORT_GATE_REF).body.structure;
         assert_eq!(
             world.gate_door(defender, &FORT_GATE_REF),
-            Some(GateDoor::Pass(place))
+            Some(GateDoor::Pass(DoorFrame::of_turn(fort.place, fort.yaw)))
         );
         assert_eq!(world.gate_door(defender, &REPEATER_REF), None, "no gate");
         let (mut attacking, attacker) = gate_world();
@@ -1839,6 +1835,90 @@ pub(crate) mod tests {
             Some(GateDoor::Refused),
             "a broken gate"
         );
+    }
+
+    /// Observed (module doc, **A gate's door**; `joining_defending_war_2` 100.942 s, the player
+    /// 0.64 m before the gate's plane): the use is accepted once, the interactor names the gate
+    /// and the server puts the player 3.00 m past the plane, its place along the gate and its
+    /// height kept; the client's repeats of the press move it no further, and the camera's place
+    /// in its input records moves nobody. The other side's gate is refused and moves nobody.
+    #[test]
+    fn a_gate_door_use_puts_the_player_past_the_gate_as_retail() {
+        use crate::world::statics::interactor_target;
+        use crate::world::tests::connection;
+        use crate::world::travel::kind;
+        use crate::world::turrets::tests::answer_status;
+        use crate::world::{Body, Placement};
+        use nw_messages::{InputPosition, InputRecord};
+        /// The retail place before the use, in the gate's frame (along, across, up).
+        const ALONG_M: f32 = 0.43;
+        const BEFORE_M: f32 = 0.64;
+        const UP_M: f32 = 0.14;
+        /// The retail pass: 3.00 m past the plane (`ownat`, 101.026 s).
+        const AFTER_M: f32 = -3.0;
+        /// The step of the capture's places, metres.
+        const NEAR_M: f32 = 0.01;
+        /// The camera's place in an input record: 8 m behind the body (live 2026-11-29).
+        const CAMERA_BACK_M: f32 = 8.0;
+        const GATE_FACET: u64 = 0x0af9_0d60_c178_0d68;
+        const REFUSED: u8 = 2;
+        let request = InteractionRequest {
+            target: FORT_GATE_REF,
+            target_entity: GATE_FACET,
+            interaction: 1,
+            kind: kind::DOOR,
+            gatherable: None,
+        };
+        let body = |world: &SimWorld, player: Entity| {
+            world
+                .world
+                .get::<Body>(player)
+                .expect("a body")
+                .motion
+                .position()
+        };
+        let (mut world, defender) = gate_world_of(SIDE_DEFENDER);
+        start_war(&mut world);
+        // The fixture's gate faces +y (yaw 0): along the gate is x, across it is y.
+        let [x, y, z] = gate(&world, FORT_GATE_REF).body.structure.place;
+        let before = Position {
+            x: x + ALONG_M,
+            y: y + BEFORE_M,
+            z: z + UP_M,
+        };
+        world.place_player(defender, before, None, Placement::Stand, NOW_MS);
+        world.take_messages();
+        assert!(world.travel_interaction(defender, DEFENDER, request, b"", NOW_MS));
+        assert_eq!(answer_status(&mut world), Some(USE_ACCEPTED));
+        let landed = body(&world, defender);
+        assert!(
+            (landed.x - before.x).abs() < NEAR_M
+                && (landed.y - (y + AFTER_M)).abs() < NEAR_M
+                && (landed.z - before.z).abs() < NEAR_M,
+            "{landed:?}"
+        );
+        assert!(
+            world
+                .world
+                .get::<Player>(defender)
+                .expect("player")
+                .extra_members
+                .contains(&interactor_target(GATE_FACET)),
+            "the interactor names the gate"
+        );
+        let camera = InputRecord {
+            bit_7: InputPosition::from_metres(landed.x, landed.y - CAMERA_BACK_M, landed.z),
+            ..InputRecord::default()
+        };
+        world.travel_input(&connection(DEFENDER), &[camera]);
+        assert!(body(&world, defender).horizontal_distance(landed) < NEAR_M);
+        let (mut attacking, attacker) = gate_world();
+        start_war(&mut attacking);
+        let from = body(&attacking, attacker);
+        attacking.take_messages();
+        assert!(attacking.travel_interaction(attacker, DEFENDER, request, b"", NOW_MS));
+        assert_eq!(answer_status(&mut attacking), Some(REFUSED));
+        assert!(body(&attacking, attacker).horizontal_distance(from) < NEAR_M);
     }
 
     /// Observed (`RS_offensive_war` 933.736 and 957.321 s): a fort gate at no health breaks with

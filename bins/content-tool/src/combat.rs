@@ -231,9 +231,12 @@ mod tests {
                     health_mod: HALF,
                     category_health_mod: 1.0,
                     damage_mod: 1.0,
+                    category_damage_mod: 1.0,
                     creature_type: None,
                     guard: None,
                     scale: PLAIN_SCALE,
+                    difficulty_tier: None,
+                    taken_by_type: Vec::new(),
                 },
             )],
             levels: vec![(

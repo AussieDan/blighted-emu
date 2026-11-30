@@ -2,7 +2,10 @@
 //! The passive abilities that combat events fire on players ([`nw_content::passive_abilities`]):
 //! a player's hit on a mob (`OnHit`, `OnCrit`, `OnKill`; on a mob whose block stops it,
 //! `OnBlockedHit`, and `OnTargetBlockBreak` when it breaks the mob's guard), a mob's hit on a
-//! player (`OnHitTaken`), its block (`OnBlockedHitTaken`) and its guard break (`OnBlockBreak`).
+//! player (`OnHitTaken`; `OnCritTaken` too for a crit of another player), its block
+//! (`OnBlockedHitTaken`), its guard break (`OnBlockBreak`) and a hit that its dodge's
+//! invulnerable time took (`OnHitTakenWhileInvulnerable`); and the player's own events with no
+//! other side: a consumable's use (`OnUsedConsumable`) and a weapon swap (`OnWeaponSwap`).
 //!
 //! A player holds the abilities of its mastery points, worn perks and attribute thresholds
 //! ([`super::abilities::held_abilities`]), and the helpers of those
@@ -52,6 +55,10 @@ const PASSIVE_POTENCY: f64 = 1.0;
 const ONE_HELPER: u32 = 1;
 /// An `ExcludeFromGameModes` entry that names every mutated instance.
 const MUTATION_MODE: &str = "Mutation";
+/// The other side of an event that has none (a consumable's use, a weapon swap): no player or
+/// mob has this number (the world's entity sequence starts at 1, `nw_db::next_entity_number`),
+/// so the other side's conditions do not hold and its effects go nowhere.
+const NO_OTHER: u64 = 0;
 
 /// One side of a combat event, as the engine reads it.
 #[derive(Debug, Clone)]
@@ -91,6 +98,19 @@ pub(super) struct PassiveEvent<'a> {
     pub(super) game_mode: Option<&'a str>,
     /// This sim's instance is mutated.
     pub(super) mutated: bool,
+    /// What the event applied or used.
+    pub(super) cause: EventCause,
+}
+
+/// What an event applied or used, for the rows that name it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct EventCause {
+    /// The status effect applied to the holder (`OnStatusEffectApplied`), by CRC-32 of the
+    /// lowercase id ([`Condition::BeingApplied`]).
+    pub(super) applied: Option<u32>,
+    /// The ability the holder used or ended (`AbilityTrigger`), by CRC-32 of the lowercase id
+    /// ([`Condition::Performed`]).
+    pub(super) performed: Option<u32>,
 }
 
 /// When each passive ability of a player may fire again.
@@ -344,6 +364,14 @@ fn holds(
         Condition::EquipLoads(loads) => event
             .equip_load
             .is_some_and(|load| named(loads, Some(equip_load_name(load)))),
+        Condition::BeingApplied(effects) => event
+            .cause
+            .applied
+            .is_some_and(|effect| effects.contains(&effect)),
+        Condition::Performed(abilities) => event
+            .cause
+            .performed
+            .is_some_and(|ability| abilities.contains(&ability)),
     }
 }
 
@@ -503,7 +531,7 @@ impl SimWorld {
         &self,
         content: &'a PlayerContent,
         (entity, mob): (Entity, u64),
-        triggers: &[Trigger],
+        (triggers, cause): (&[Trigger], EventCause),
         (row, dealt): (Option<RowKey>, bool),
         now_ms: u64,
     ) -> Vec<Fired<'a>> {
@@ -528,6 +556,7 @@ impl SimWorld {
             equip_load: facts.equip_load,
             game_mode: self.instance_run.as_ref().map(|run| run.game_mode()),
             mutated: self.instance_mutation().is_some(),
+            cause,
         };
         fired(
             &content.passive_abilities,
@@ -553,7 +582,13 @@ impl SimWorld {
         now_ms: u64,
     ) -> HitMods {
         let content = Arc::clone(&self.content);
-        HitMods::of(&self.fired_on_player(&content, (entity, mob), triggers, (row, true), now_ms))
+        HitMods::of(&self.fired_on_player(
+            &content,
+            (entity, mob),
+            (triggers, EventCause::default()),
+            (row, true),
+            now_ms,
+        ))
     }
 
     /// Runs the passives of player `entity` that `triggers` of a landed hit between it and mob
@@ -566,9 +601,30 @@ impl SimWorld {
         (row, amount): (Option<RowKey>, u32),
         now_ms: u64,
     ) {
+        self.run_caused_passives(
+            (entity, mob),
+            (triggers, EventCause::default()),
+            (row, amount),
+            now_ms,
+        );
+    }
+
+    /// As [`SimWorld::run_passives`], for an event that applied or used `cause`.
+    fn run_caused_passives(
+        &mut self,
+        (entity, mob): (Entity, u64),
+        (triggers, cause): (&[Trigger], EventCause),
+        (row, amount): (Option<RowKey>, u32),
+        now_ms: u64,
+    ) {
         let content = Arc::clone(&self.content);
-        let fired =
-            self.fired_on_player(&content, (entity, mob), triggers, (row, amount > 0), now_ms);
+        let fired = self.fired_on_player(
+            &content,
+            (entity, mob),
+            (triggers, cause),
+            (row, amount > 0),
+            now_ms,
+        );
         if fired.is_empty() {
             return;
         }
@@ -700,6 +756,89 @@ impl SimWorld {
         }
     }
 
+    /// Runs the passives of player `entity` that `trigger`, an event of its own with no other
+    /// side, fires at `now_ms`: a consumable's use (`OnUsedConsumable`), a weapon swap
+    /// (`OnWeaponSwap`).
+    pub(super) fn run_own_passives(
+        &mut self,
+        entity: Entity,
+        (trigger, cause): (Trigger, EventCause),
+        now_ms: u64,
+    ) {
+        self.run_caused_passives((entity, NO_OTHER), (&[trigger], cause), (None, 0), now_ms);
+    }
+
+    /// The use or the end of ability `ability` (CRC-32 of the lowercase id) by player `entity`
+    /// at `now_ms` fires its passives of `trigger` (`AbilityTrigger` `OnPerform`,
+    /// `AfterPerform`) whose `AbilityList` holds it (or that name none).
+    ///
+    /// Observed (own status effect maps and ability key presses of 1,220 retail ledgers,
+    /// 2026-11-29): the `OnPerform` effects came soon after the press: `Status_SkillPerk_Rapier_
+    /// Evade` a median 180 ms (66 times, p90 331 ms), `Status_SkillPerk_Rapier_Flurry_DmgRed`
+    /// 202 ms (30), `VoidGauntlet_VoidBlade_Fortify` 220 ms, `Blunderbuss_ClawShot_Mod1`
+    /// 443 ms; the `AfterPerform` effect `Status_Perk_Musket_Traps_Haste` later, a median
+    /// 1,367 ms (153 times, p10 783, p90 1,517 ms). Inferred: `AfterPerform` is the end of the
+    /// ability's action ([`super::abilities::AbilityEvent::Ended`]).
+    pub(super) fn performed_passives(
+        &mut self,
+        entity: Entity,
+        (trigger, ability): (Trigger, u32),
+        now_ms: u64,
+    ) {
+        let cause = EventCause {
+            performed: Some(ability),
+            ..EventCause::default()
+        };
+        self.run_own_passives(entity, (trigger, cause), now_ms);
+    }
+
+    /// The heal of `healed` points that player `healer` gave player `target` at `now_ms` fires
+    /// the healer's `OnHealed` passives, the target being the other side. Observed
+    /// (`general-other-01`, findings 2026-10-31 ability use wire): retail sent the healer a
+    /// 4298 `OnHealed` 70 to 95 ms after each tick of its Sacred Ground heal, and no 4298 of
+    /// 8,991 in 14 ledgers named the player it went to; Inferred: the rows fire at the same
+    /// event, for a heal of another player only.
+    pub(super) fn healed_passives(
+        &mut self,
+        (healer, target): (u64, u64),
+        healed: u32,
+        now_ms: u64,
+    ) {
+        if healer == target || healed == 0 {
+            return;
+        }
+        let Some(entity) = self.player_entity(healer) else {
+            return;
+        };
+        self.run_passives((entity, target), &[Trigger::Healed], (None, healed), now_ms);
+    }
+
+    /// Runs the passives of the players whose status effects were applied since the last call
+    /// (`OnStatusEffectApplied`), one event per application, with the effects held after it.
+    /// Observed (heavy hold study 2026-11-29, own status effect maps of 1,220 retail ledgers):
+    /// `Passive_Greatsword_Off_4` (`StatusEffectBeingApplied` `Greatsword_Stance_Offense`)
+    /// added `Greatsword_Passive_NextHitCrit` a median 52 ms after the stance (3,461 times,
+    /// p90 230 ms), `Passive_Greatsword_Def_4` `Greatsword_Passive_NextHitReduce` 50 ms after
+    /// `Greatsword_Stance_Defense` (1,293). An effect a passive applies here fires the next
+    /// call's events.
+    pub(super) fn run_applied_passives(&mut self, now_ms: u64) {
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        let applied: Vec<(Entity, Vec<u32>)> = query
+            .iter_mut(&mut self.world)
+            .map(|(entity, mut player)| (entity, player.status_effects.take_applied()))
+            .filter(|(_, applied)| !applied.is_empty())
+            .collect();
+        for (entity, effects) in applied {
+            for effect in effects {
+                let cause = EventCause {
+                    applied: Some(effect),
+                    ..EventCause::default()
+                };
+                self.run_own_passives(entity, (Trigger::StatusEffectApplied, cause), now_ms);
+            }
+        }
+    }
+
     /// Mob `mob` goes `metres` back from player `entity`, stopped by the first wall on its way
     /// ([`crate::mobs::Mobs::knock_back`]).
     fn knock_back_mob(&mut self, entity: Entity, mob: u64, metres: f64) {
@@ -795,6 +934,7 @@ mod tests {
             equip_load: None,
             game_mode: None,
             mutated: false,
+            cause: EventCause::default(),
         }
     }
 

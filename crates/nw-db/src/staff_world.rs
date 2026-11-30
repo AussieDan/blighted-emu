@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::WorldAuditKind;
 use crate::error::DbError;
+use crate::items::SavedItemRolls;
 use crate::progression::{from_column, to_column};
 
 /// `character_item.place` of a bag item (as in [`crate::items`]).
@@ -24,7 +25,8 @@ const WORLD_AUDIT_COLUMNS: &str = "id, CAST(EXTRACT(EPOCH FROM at) * 1000 AS BIG
      sim, account_id, character_id, command, target, detail, result";
 /// The columns of an [`EconomyRow`], in its order.
 const ECONOMY_COLUMNS: &str = "audit_id, CAST(EXTRACT(EPOCH FROM at) * 1000 AS BIGINT), kind, \
-     character_id, other_character_id, contract_id, coins, item_id, quantity";
+     character_id, other_character_id, contract_id, coins, item_id, quantity, gear_score, \
+     durability, perks, bound, dye, appearance, skin_dye";
 
 /// One player report with its proof.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -311,6 +313,9 @@ pub struct EconomyRow {
     pub item: Option<String>,
     /// The change of the character's count of the item (below 0: it lost them).
     pub quantity: i32,
+    /// The stack's own values (world migration 0053); the item's data values for a row stored
+    /// before it.
+    pub rolls: SavedItemRolls,
 }
 
 /// An economy row as the query gives it.
@@ -324,13 +329,40 @@ type EconomyRecord = (
     i64,
     Option<String>,
     i32,
+    Option<i32>,
+    Option<i32>,
+    Option<Vec<String>>,
+    Option<bool>,
+    Vec<i16>,
+    i64,
+    Vec<i16>,
 );
 
 impl EconomyRow {
     fn of(
-        (id, at_unix_ms, kind, character, other, contract, coins, item, quantity): EconomyRecord,
+        (
+            id,
+            at_unix_ms,
+            kind,
+            character,
+            other,
+            contract,
+            coins,
+            item,
+            quantity,
+            gear_score,
+            durability,
+            perks,
+            bound,
+            dye,
+            appearance,
+            skin_dye,
+        ): EconomyRecord,
     ) -> Self {
         Self {
+            rolls: SavedItemRolls::of_columns((
+                gear_score, durability, perks, bound, dye, appearance, skin_dye,
+            )),
             id,
             at_unix_ms,
             kind,

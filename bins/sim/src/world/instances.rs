@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use super::catacombs::{CatacombRun, open_run};
 use super::expedition_mode::ExpeditionMode;
+use super::gear::ItemReason;
 use super::mutations::{FIRST_RANK, InstanceMutation, difficulty_of_request};
 use super::war_fight::WarFight;
 use super::{
@@ -1410,7 +1411,7 @@ impl SimWorld {
             })
             .collect();
         for item in removed {
-            gear.remove(&item, time_ns);
+            gear.remove(&item, time_ns, ItemReason::Instance);
         }
     }
 }

@@ -52,6 +52,17 @@ impl Position {
     }
 }
 
+/// A level without height data: every ground check is skipped (a test level, or a level whose
+/// ground a client could not load: its body then holds to the server's own states).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoGround;
+
+impl Ground for NoGround {
+    fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+        None
+    }
+}
+
 /// Ground height of a level.
 pub trait Ground {
     /// Ground height at (`x`, `y`), or `None` where the level has no height data.
@@ -120,6 +131,17 @@ pub trait Ground {
     fn closed_by_walk_map(&self, _feet: Position) -> bool {
         false
     }
+
+    /// [`Self::no_stand`] for a mob body of radius `_radius_m` (the walk map's body of the mob's
+    /// kind, [`crate::walk_map::SizedGround`]). A ground without a walk map knows no body size.
+    fn no_stand_sized(&self, feet: Position, _radius_m: f32) -> bool {
+        self.no_stand(feet)
+    }
+
+    /// [`Self::closed_by_walk_map`] for a mob body of radius `_radius_m`.
+    fn closed_by_walk_map_sized(&self, feet: Position, _radius_m: f32) -> bool {
+        self.closed_by_walk_map(feet)
+    }
 }
 
 /// The ground a reference names.
@@ -163,6 +185,14 @@ impl<T: Ground + ?Sized> Ground for &T {
     fn closed_by_walk_map(&self, feet: Position) -> bool {
         (**self).closed_by_walk_map(feet)
     }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        (**self).no_stand_sized(feet, radius_m)
+    }
+
+    fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+        (**self).closed_by_walk_map_sized(feet, radius_m)
+    }
 }
 
 /// The ground a shared value holds.
@@ -205,6 +235,14 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 
     fn closed_by_walk_map(&self, feet: Position) -> bool {
         (**self).closed_by_walk_map(feet)
+    }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        (**self).no_stand_sized(feet, radius_m)
+    }
+
+    fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+        (**self).closed_by_walk_map_sized(feet, radius_m)
     }
 }
 

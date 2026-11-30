@@ -127,6 +127,15 @@ pub fn capital_id(guid: &str) -> Option<u64> {
     Some((high ^ low) & !CAPITAL_CLEARED_BIT | CAPITAL_TAG)
 }
 
+/// The entity id of the capital that a facet entity `facet` of it names: a facet entity and its
+/// capital's id ([`capital_id`]) differ in the low bits only, which the capital's id sets to its
+/// tag. Retail: the vault storage request of 2026-09-27 named `e0f260617543bb93`, the capital id
+/// of GUID `f7763200-249e-87c4-1784-526151dd3c56`; a quest plan names that object with its low
+/// bits clear (`e0f260617543bb90`, the GUID key of `nw_content::gathering::capital_key`).
+pub const fn capital_of_facet(facet: u64) -> u64 {
+    facet & !(CAPITAL_CLEARED_BIT | CAPITAL_TAG) | CAPITAL_TAG
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +148,20 @@ mod tests {
             Some(0x8c14_619c_4048_5243)
         );
         assert_eq!(capital_id("not-a-guid"), None);
+    }
+
+    #[test]
+    fn each_facet_of_a_capital_names_its_capital_id() {
+        /// Retail vault capture 2026-09-27: the storage's capital and the facet it sent.
+        const GUID: &str = "f7763200-249e-87c4-1784-526151dd3c56";
+        const SENT_FACET: u64 = 0xe0f2_6061_7543_bb93;
+        /// The low bits in which a facet entity may differ from its capital's id.
+        const LOW_BITS: u64 = 0b111;
+        let capital = capital_id(GUID).expect("capital");
+        assert_eq!(capital, SENT_FACET, "retail sent the capital id itself");
+        for low in 0..=LOW_BITS {
+            assert_eq!(capital_of_facet(capital & !LOW_BITS | low), capital);
+        }
     }
 
     const FULL: &str = r#"{"Capitals": [{

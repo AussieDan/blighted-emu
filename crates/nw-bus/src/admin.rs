@@ -73,6 +73,14 @@ pub enum AdminAction {
         /// The objective id (`Objectives` `ObjectiveID`).
         objective: String,
     },
+    /// Resets a quest of the player, running or done, so it can be taken again from its first
+    /// step: its progress, its done mark and the achievements it set go.
+    ResetQuest {
+        /// The player.
+        entity: u64,
+        /// The objective id (`Objectives` `ObjectiveID`).
+        objective: String,
+    },
     /// Wears, for each item the player wears, the best item of its kind (the same item classes)
     /// at the highest gear score that item allows; each item taken off goes into the bag.
     GearUp {
@@ -311,6 +319,10 @@ mod tests {
             AdminAction::SetAzoth {
                 entity: 7,
                 azoth: 2_500,
+            },
+            AdminAction::ResetQuest {
+                entity: 7,
+                objective: "12A_MSQ_20_CollectCrown".to_owned(),
             },
             AdminAction::WarnCharacter {
                 character: Uuid::from_u128(3),

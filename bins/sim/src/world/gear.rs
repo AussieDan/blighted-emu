@@ -23,6 +23,7 @@ use uuid::Uuid;
 mod charms;
 mod durability;
 mod holdings;
+mod ledger;
 mod look;
 mod rolls;
 
@@ -30,6 +31,7 @@ pub(super) use charms::{CharmRefusal, CharmTarget};
 pub(super) use durability::RepairPick;
 use holdings::Holdings;
 pub(super) use holdings::{ItemRefusal, MAX_CONTAINER_SLOTS, MovedStack};
+pub(super) use ledger::{ItemChange, ItemReason};
 pub(super) use rolls::BagEntry;
 
 /// The version of the first gear states (retail value).
@@ -220,6 +222,9 @@ pub(super) struct Gear {
     changed: bool,
     /// Whether the items changed since they were last taken for a save.
     unsaved: bool,
+    /// The changes of the holdings since the anti-cheat watch looked, each with its reason
+    /// ([`Gear::take_item_changes`]).
+    item_changes: Vec<ItemChange>,
     /// The main-hand option slot drawn; `None`: every weapon is sheathed.
     drawn: Option<u32>,
     /// The main-hand option slot selected (the active map): the last one drawn, kept while every
@@ -267,6 +272,7 @@ impl Gear {
             version: FIRST_GEAR_VERSION,
             changed: false,
             unsaved: false,
+            item_changes: Vec::new(),
             drawn: None,
             active: FIRST_ACTIVE_OPTION,
             attach_at_ms: None,
@@ -325,6 +331,7 @@ impl Gear {
             version: FIRST_GEAR_VERSION,
             changed: false,
             unsaved: false,
+            item_changes: Vec::new(),
             drawn,
             active: drawn.or(active).unwrap_or(FIRST_ACTIVE_OPTION),
             attach_at_ms: None,
@@ -406,15 +413,22 @@ impl Gear {
     }
 
     /// Every stack of `item` becomes one new stack of `quantity` worn in paperdoll slot
-    /// `slot_id`, at time `time_ns` ([`Gear::remove`]).
-    pub(super) fn renew(&mut self, item: &KitItem, quantity: u32, slot_id: u32, time_ns: u64) {
-        self.remove(&item.item_id, time_ns);
+    /// `slot_id`, at time `time_ns`, for `why` ([`Gear::remove`]).
+    pub(super) fn renew(
+        &mut self,
+        item: &KitItem,
+        (quantity, slot_id): (u32, u32),
+        time_ns: u64,
+        why: ItemReason,
+    ) {
+        self.remove(&item.item_id, time_ns, why);
         self.worn
             .retain(|(worn, stack)| *worn != slot_id || stack.is_none());
         let renewed = self.new_stack(item, quantity);
         self.put_on(slot_id, renewed);
         self.changed = true;
         self.unsaved = true;
+        self.note_items(why, &item.item_id, i64::from(quantity));
     }
 
     /// The worn items by paperdoll slot, without the emptied slots.
@@ -511,9 +525,9 @@ impl Gear {
         }
     }
 
-    /// Uses one of the stack worn in paperdoll slot `slot_id`: its item id; `None` when the slot
-    /// is empty. The last one empties the slot.
-    pub(super) fn use_one(&mut self, slot_id: u32) -> Option<String> {
+    /// Uses one of the stack worn in paperdoll slot `slot_id` for `reason`: its item id; `None`
+    /// when the slot is empty. The last one empties the slot.
+    pub(super) fn use_one(&mut self, slot_id: u32, reason: ItemReason) -> Option<String> {
         let at = self
             .worn
             .iter()
@@ -527,6 +541,7 @@ impl Gear {
         }
         self.changed = true;
         self.unsaved = true;
+        self.note_items(reason, &item_id, -1);
         Some(item_id)
     }
 
@@ -1049,13 +1064,19 @@ impl Gear {
 
     /// Takes `quantity` of `item_id` (any case) out of the bag, emptying the slots of stacks it
     /// uses up; whether the bag held that many (it changes nothing when not).
-    pub(super) fn take(&mut self, item_id: &str, quantity: u32) -> bool {
-        self.take_as(item_id, quantity, SYNC_MOVED)
+    pub(super) fn take(&mut self, item_id: &str, quantity: u32, reason: ItemReason) -> bool {
+        self.take_as(item_id, (quantity, SYNC_MOVED), reason)
     }
 
-    /// [`Gear::take`] for a change of sync reason `reason` (a craft's
+    /// [`Gear::take`] for a change of sync reason `sync` (a craft's
     /// [`nw_messages::items::SYNC_CRAFT_USED`]): each stack it takes from shows it.
-    pub(in crate::world) fn take_as(&mut self, item_id: &str, quantity: u32, reason: u8) -> bool {
+    pub(in crate::world) fn take_as(
+        &mut self,
+        item_id: &str,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) -> bool {
+        let reason = sync;
         if self.bag_count(item_id) < quantity {
             return false;
         }
@@ -1081,6 +1102,7 @@ impl Gear {
         }
         self.changed = true;
         self.unsaved = true;
+        self.note_items(why, item_id, -i64::from(quantity));
         true
     }
 
@@ -1103,19 +1125,29 @@ impl Gear {
 
     /// Takes `quantity` of the stack in bag slot `bag_slot`, emptying the slot when the stack is
     /// used up; whether the slot held that many (it changes nothing when not).
-    pub(super) fn take_from_slot(&mut self, bag_slot: u32, quantity: u32) -> bool {
-        self.take_from_slot_marked(bag_slot, quantity, None)
+    pub(super) fn take_from_slot(&mut self, bag_slot: u32, quantity: u32, why: ItemReason) -> bool {
+        self.take_from_slot_marked(bag_slot, quantity, (None, why))
     }
 
     /// [`Gear::take_from_slot`] for a change of sync reason `reason` (a dye's
     /// [`nw_messages::items::SYNC_CRAFT_USED`], a salvage's): the stack's record, or the
     /// emptied slot's, shows it.
-    pub(super) fn take_from_slot_as(&mut self, bag_slot: u32, quantity: u32, reason: u8) -> bool {
-        self.take_from_slot_marked(bag_slot, quantity, Some(reason))
+    pub(super) fn take_from_slot_as(
+        &mut self,
+        bag_slot: u32,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) -> bool {
+        self.take_from_slot_marked(bag_slot, quantity, (Some(sync), why))
     }
 
-    /// [`Gear::take_from_slot`], marking the stack with `reason` when there is one.
-    fn take_from_slot_marked(&mut self, bag_slot: u32, quantity: u32, reason: Option<u8>) -> bool {
+    /// [`Gear::take_from_slot`] for `why`, marking the stack with `reason` when there is one.
+    fn take_from_slot_marked(
+        &mut self,
+        bag_slot: u32,
+        quantity: u32,
+        (reason, why): (Option<u8>, ItemReason),
+    ) -> bool {
         let Some(index) = usize::try_from(bag_slot).ok() else {
             return false;
         };
@@ -1129,6 +1161,7 @@ impl Gear {
             return false;
         };
         stack.item.quantity -= quantity;
+        let item_id = stack.item_id.clone();
         if let Some(reason) = reason {
             stack.reason = reason;
         }
@@ -1140,13 +1173,15 @@ impl Gear {
         }
         self.changed = true;
         self.unsaved = true;
+        self.note_items(why, &item_id, -i64::from(quantity));
         true
     }
 
     /// Removes every stack of `item_id`, worn or in the bag, at time `time_ns`; whether there
     /// was one. A worn one leaves its visible slot emptied in its place, and its weapon leaves
     /// the hand.
-    pub(super) fn remove(&mut self, item_id: &str, time_ns: u64) -> bool {
+    pub(super) fn remove(&mut self, item_id: &str, time_ns: u64, why: ItemReason) -> bool {
+        let held = self.held_count(item_id);
         let mut removed = false;
         while let Some(index) = self
             .worn
@@ -1168,22 +1203,41 @@ impl Gear {
         }
         self.changed |= removed;
         self.unsaved |= removed;
+        self.note_items(why, item_id, -i64::from(held));
         removed
+    }
+
+    /// How many of `item_id` the bag and the worn slots hold.
+    fn held_count(&self, item_id: &str) -> u32 {
+        self.worn
+            .iter()
+            .filter_map(|(_, stack)| stack.as_ref())
+            .chain(self.bag.iter().flatten())
+            .filter(|stack| stack.item_id == item_id)
+            .map(|stack| stack.item.quantity)
+            .sum()
     }
 
     /// Puts `quantity` of `item` into the bag: onto its stacks up to its `MaxStackSize`, the
     /// rest as new stacks in the first free slots, new slots when none is free (retail bags grew
     /// to 406 slots); whether all of it fit.
-    pub(super) fn add(&mut self, item: &KitItem, quantity: u32) -> bool {
-        self.add_as(item, quantity, SYNC_MOVED)
+    pub(super) fn add(&mut self, item: &KitItem, quantity: u32, why: ItemReason) -> bool {
+        self.add_as(item, (quantity, SYNC_MOVED), why)
     }
 
-    /// [`Gear::add`] for a change of sync reason `reason` (a craft's
+    /// [`Gear::add`] for a change of sync reason `sync` (a craft's
     /// [`nw_messages::items::SYNC_CRAFTED`]): each stack it adds to or makes shows it.
-    pub(in crate::world) fn add_as(&mut self, item: &KitItem, quantity: u32, reason: u8) -> bool {
+    pub(in crate::world) fn add_as(
+        &mut self,
+        item: &KitItem,
+        (quantity, sync): (u32, u8),
+        why: ItemReason,
+    ) -> bool {
+        let reason = sync;
         if quantity == 0 {
             return false;
         }
+        let asked = quantity.min(MAX_STACK_QUANTITY);
         let limit = item
             .max_stack
             .unwrap_or(MAX_STACK_QUANTITY)
@@ -1212,6 +1266,7 @@ impl Gear {
         }
         self.changed = true;
         self.unsaved = true;
+        self.note_items(why, &item.item_id, i64::from(asked - left));
         left == 0
     }
 
@@ -1248,11 +1303,12 @@ impl Gear {
                 None => taken.push((stack.item_id.clone(), stack.item.quantity)),
             }
         }
+        // The free-for-all zone's cursed items become their plain ones.
         for (item_id, quantity) in &taken {
-            self.take_as(item_id, *quantity, SYNC_CRAFT_USED);
+            self.take_as(item_id, (*quantity, SYNC_CRAFT_USED), ItemReason::Pvp);
         }
         for (into, quantity) in &converted {
-            self.add_as(into, *quantity, SYNC_CONVERTED);
+            self.add_as(into, (*quantity, SYNC_CONVERTED), ItemReason::Pvp);
         }
         !converted.is_empty()
     }
@@ -1478,7 +1534,10 @@ pub(crate) mod tests {
         ]);
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
         for item in [PICK, KNIFE] {
-            assert!(gear.add(kits.item(item).expect("tool"), 1), "{item}");
+            assert!(
+                gear.add(kits.item(item).expect("tool"), 1, ItemReason::GmGive),
+                "{item}"
+            );
         }
         let classes_of = |item_id: &str| -> Vec<String> {
             let tool = if item_id == PICK {
@@ -1505,7 +1564,7 @@ pub(crate) mod tests {
             .map(str::to_owned)
             .into();
         assert_eq!(gear.equip_place(KNIFE, &classes), None, "not in the bag");
-        assert!(gear.add(kits.item(KNIFE).expect("knife"), 1));
+        assert!(gear.add(kits.item(KNIFE).expect("knife"), 1, ItemReason::GmGive));
         let (bag_slot, instance, slot_id) = gear
             .equip_place("1hskinningknifet1", &classes)
             .expect("in the bag");
@@ -1541,7 +1600,10 @@ pub(crate) mod tests {
         let kits = kits_with(&[(DISABLED_HELM, head), (HELM, head), (SECOND_HELM, head)]);
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
         for item in [DISABLED_HELM, HELM, SECOND_HELM, STAFF] {
-            assert!(gear.add(kits.item(item).expect("item"), 1), "{item}");
+            assert!(
+                gear.add(kits.item(item).expect("item"), 1, ItemReason::GmGive),
+                "{item}"
+            );
         }
         let worn = gear.wear_bag_gear(|item_id| item_id == DISABLED_HELM, |_| Vec::new());
         assert_eq!(
@@ -1569,7 +1631,7 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
         for item in kits.bag(BACKSTORY) {
-            assert!(gear.add(item, 1));
+            assert!(gear.add(item, 1, ItemReason::GmGive));
         }
         gear.equip(
             0,
@@ -1597,7 +1659,7 @@ pub(crate) mod tests {
         ]);
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
         for item_id in [BOW, SPEAR, MUSKET, HEAD] {
-            assert!(gear.add(kits.item(item_id).expect("artifact"), 1));
+            assert!(gear.add(kits.item(item_id).expect("artifact"), 1, ItemReason::GmGive));
         }
         let bag_slot = |gear: &Gear, item_id: &str| {
             gear.bag
@@ -1638,9 +1700,9 @@ pub(crate) mod tests {
         let kits = kits_with(&[(SHIELD, "Weapon+EquippableOffHand+Shield+RoundShield")]);
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
         for item in kits.bag(BACKSTORY) {
-            assert!(gear.add(item, 1));
+            assert!(gear.add(item, 1, ItemReason::GmGive));
         }
-        assert!(gear.add(kits.item(SHIELD).expect("shield"), 1));
+        assert!(gear.add(kits.item(SHIELD).expect("shield"), 1, ItemReason::GmGive));
         let bag_slot = |gear: &Gear, item_id: &str| {
             gear.bag
                 .iter()
@@ -1884,17 +1946,20 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         let flint = kits.item(FLINT).expect("flint");
-        assert!(gear.add(flint, FLINTS));
+        assert!(gear.add(flint, FLINTS, ItemReason::GmGive));
         assert_eq!(gear.bag_count("flintt1"), FLINTS);
-        assert!(!gear.take(FLINT, FLINTS + 1), "not that many");
+        assert!(
+            !gear.take(FLINT, FLINTS + 1, ItemReason::GmGive),
+            "not that many"
+        );
         assert_eq!(gear.bag_count(FLINT), FLINTS, "nothing taken");
-        assert!(gear.take(FLINT, 2));
+        assert!(gear.take(FLINT, 2, ItemReason::GmGive));
         assert_eq!(gear.bag_count(FLINT), 1);
-        assert!(gear.take(FLINT, 1));
+        assert!(gear.take(FLINT, 1, ItemReason::GmGive));
         assert_eq!(gear.bag_count(FLINT), 0, "the slot is empty");
         assert!(gear.carried().iter().all(|item| item.item_id != FLINT));
         assert_eq!(gear.bag_count(SWORD), 0, "a worn item is not in the bag");
-        assert!(!gear.take(SWORD, 1));
+        assert!(!gear.take(SWORD, 1, ItemReason::GmGive));
     }
 
     #[test]
@@ -1902,8 +1967,8 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         assert_eq!(gear.take_change(), None);
-        assert!(gear.remove(SWORD, 0));
-        assert!(!gear.remove(SWORD, 0));
+        assert!(gear.remove(SWORD, 0, ItemReason::GmGive));
+        assert!(!gear.remove(SWORD, 0, ItemReason::GmGive));
         let after = gear.take_change().expect("change");
         assert_eq!(
             visible_slots(&after),
@@ -1911,11 +1976,14 @@ pub(crate) mod tests {
             "retail keeps the sword's slot, emptied"
         );
         for item in kits.bag(BACKSTORY) {
-            assert!(gear.add(item, 1));
+            assert!(gear.add(item, 1, ItemReason::GmGive));
         }
         let potion = kits.item(POTION).expect("potion");
-        assert!(gear.add(potion, 1));
-        assert!(gear.add(potion, 1), "onto the same stack");
+        assert!(gear.add(potion, 1, ItemReason::GmGive));
+        assert!(
+            gear.add(potion, 1, ItemReason::GmGive),
+            "onto the same stack"
+        );
         assert_eq!(
             gear.equip(0, slot::CHEST, 1, instance(STAFF), none_disabled),
             Err(EquipRefusal::WrongSlot)
@@ -1969,15 +2037,24 @@ pub(crate) mod tests {
         );
         // Drinking: one potion less per use; the last one empties the slot.
         assert_eq!(gear.worn_item(POTION_SLOT), Some(POTION));
-        assert_eq!(gear.use_one(POTION_SLOT), Some(POTION.to_owned()));
+        assert_eq!(
+            gear.use_one(POTION_SLOT, ItemReason::GmGive),
+            Some(POTION.to_owned())
+        );
         assert!(gear.take_change().is_some());
-        assert_eq!(gear.use_one(POTION_SLOT), Some(POTION.to_owned()));
+        assert_eq!(
+            gear.use_one(POTION_SLOT, ItemReason::GmGive),
+            Some(POTION.to_owned())
+        );
         assert_eq!(gear.worn_item(POTION_SLOT), None);
-        assert_eq!(gear.use_one(POTION_SLOT), None);
+        assert_eq!(gear.use_one(POTION_SLOT, ItemReason::GmGive), None);
         // The quest's end: a fresh stack of potions in the quick slot.
-        gear.renew(potion, POTIONS, POTION_SLOT, 0);
+        gear.renew(potion, (POTIONS, POTION_SLOT), 0, ItemReason::GmGive);
         assert_eq!(gear.worn_item(POTION_SLOT), Some(POTION));
-        assert_eq!(gear.use_one(POTION_SLOT), Some(POTION.to_owned()));
+        assert_eq!(
+            gear.use_one(POTION_SLOT, ItemReason::GmGive),
+            Some(POTION.to_owned())
+        );
         assert_eq!(gear.worn_item(POTION_SLOT), Some(POTION), "one left");
     }
 
@@ -1988,7 +2065,7 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         gear.take_in_hand(slot::MAIN_HAND_OPTION_1, DRAWN_NS);
-        assert!(gear.remove(SWORD, REMOVED_NS));
+        assert!(gear.remove(SWORD, REMOVED_NS, ItemReason::GmGive));
         let after = gear.take_change().expect("change");
         let public = after.paperdoll.public.as_ref().expect("public");
         assert_eq!(whole(public.visuals.as_ref())[1], ItemVisual::of(0));
@@ -2020,7 +2097,7 @@ pub(crate) mod tests {
         );
         // The next weapon goes into the sword's place: owned key 1, as retail's greatsword.
         for item in kits.bag(BACKSTORY) {
-            assert!(gear.add(item, 1));
+            assert!(gear.add(item, 1, ItemReason::GmGive));
         }
         assert_eq!(
             gear.equip(
@@ -2046,7 +2123,7 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         for item in kits.bag(BACKSTORY) {
-            gear.add(item, 1);
+            gear.add(item, 1, ItemReason::GmGive);
         }
         let mut carried = gear.carried();
         let again = Gear::carried_in(&kits, CHARACTER, &carried, None, None);
@@ -2084,10 +2161,10 @@ pub(crate) mod tests {
             "drawing a weapon changes no item"
         );
         let flint = kits.item(FLINT).expect("flint").clone();
-        assert!(gear.add(&flint, 1));
+        assert!(gear.add(&flint, 1, ItemReason::GmGive));
         assert_eq!(gear.take_unsaved(), Some(gear.carried()));
         assert_eq!(gear.take_unsaved(), None);
-        assert!(gear.remove(FLINT, 0));
+        assert!(gear.remove(FLINT, 0, ItemReason::GmGive));
         assert!(gear.take_unsaved().is_some());
     }
 
@@ -2096,9 +2173,12 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         let flint = kits.item(FLINT).expect("flint").clone();
-        assert!(!gear.add(&flint, 0), "no stack of nothing");
-        assert!(gear.add(&flint, MAX_STACK_QUANTITY));
-        assert!(gear.add(&flint, 1));
+        assert!(
+            !gear.add(&flint, 0, ItemReason::GmGive),
+            "no stack of nothing"
+        );
+        assert!(gear.add(&flint, MAX_STACK_QUANTITY, ItemReason::GmGive));
+        assert!(gear.add(&flint, 1, ItemReason::GmGive));
         let stacks: Vec<u32> = gear
             .carried()
             .iter()
@@ -2143,7 +2223,7 @@ pub(crate) mod tests {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         for item in kits.bag(BACKSTORY) {
-            gear.add(item, 1);
+            gear.add(item, 1, ItemReason::GmGive);
         }
         assert_eq!(
             gear.equip(
@@ -2245,8 +2325,13 @@ pub(crate) mod tests {
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
         let musket = kits.item(MUSKET).expect("musket");
         let pole = kits.item(POLE).expect("pole");
-        gear.renew(musket, 1, slot::MAIN_HAND_OPTION_1, TIME_NS);
-        gear.renew(pole, 1, FISHING_SLOT, TIME_NS);
+        gear.renew(
+            musket,
+            (1, slot::MAIN_HAND_OPTION_1),
+            TIME_NS,
+            ItemReason::GmGive,
+        );
+        gear.renew(pole, (1, FISHING_SLOT), TIME_NS, ItemReason::GmGive);
         assert!(gear.draw(0, 0, TIME_NS));
         gear.tick_hands(LATER_MS, TIME_NS);
         gear.take_change();
@@ -2371,7 +2456,7 @@ pub(crate) mod tests {
         const NOW_NS: u64 = 5;
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(STAFF).expect("staff"), 1));
+        assert!(gear.add(kits.item(STAFF).expect("staff"), 1, ItemReason::GmGive));
         assert_eq!(
             gear.equip(0, SECOND_OPTION, 1, instance(STAFF), none_disabled),
             Ok(STAFF.to_owned())
@@ -2390,7 +2475,7 @@ pub(crate) mod tests {
         // An empty selected option draws nothing.
         let mut empty =
             Gear::carried_in(&kits, CHARACTER, &gear.carried(), None, Some(SECOND_OPTION));
-        assert!(empty.remove(STAFF, NOW_NS));
+        assert!(empty.remove(STAFF, NOW_NS, ItemReason::GmGive));
         assert!(!empty.draw_to_attack(NOW_NS));
         assert_eq!(empty.drawn(), None);
     }
@@ -2621,7 +2706,7 @@ pub(crate) mod tests {
         assert_eq!(gear.take_change(), None, "once");
         // A change of the items sends its changed children at a new version.
         let version = gear.shown_version();
-        assert!(gear.remove(SWORD, DRAW_NS));
+        assert!(gear.remove(SWORD, DRAW_NS, ItemReason::GmGive));
         let whole = gear.take_change().expect("change");
         assert!(
             whole
@@ -2688,7 +2773,7 @@ pub(crate) mod tests {
     fn an_item_of_a_disabled_class_stays_in_the_bag() {
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(STAFF).expect("staff"), 1));
+        assert!(gear.add(kits.item(STAFF).expect("staff"), 1, ItemReason::GmGive));
         let staff = |item_id: &str| item_id == STAFF;
         assert_eq!(
             gear.equip(0, slot::MAIN_HAND_OPTION_1, 1, instance(STAFF), staff),

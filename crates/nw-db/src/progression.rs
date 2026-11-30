@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::arena::{SavedArena, character_arena, save_character_arena};
@@ -284,6 +284,22 @@ pub async fn save_character_progression(
     progression: &SavedProgression,
     taken_at_ms: u64,
 ) -> Result<SaveOutcome, DbError> {
+    let mut transaction = world.begin().await?;
+    let outcome =
+        save_progression_in(&mut transaction, character_id, progression, taken_at_ms).await?;
+    transaction.commit().await?;
+    Ok(outcome)
+}
+
+/// As [`save_character_progression`], in `transaction` (it does not commit): a trade or a
+/// trading post order saves the characters it changes with its own rows
+/// ([`crate::CharacterSave`]).
+pub(crate) async fn save_progression_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    character_id: Uuid,
+    progression: &SavedProgression,
+    taken_at_ms: u64,
+) -> Result<SaveOutcome, DbError> {
     let coins = to_column(progression.coins, "coins")?;
     let achievements = progression
         .achievements
@@ -307,7 +323,6 @@ pub async fn save_character_progression(
         })
         .collect::<Result<Vec<_>, DbError>>()?;
     let taken_at_seconds = taken_at_ms as f64 / MILLIS_PER_SECOND;
-    let mut transaction = world.begin().await?;
     let updated = sqlx::query(
         "UPDATE player_character SET progression_saved_at = to_timestamp($2), \
          experience = $3, coins = $4, achievements = $5 \
@@ -319,13 +334,13 @@ pub async fn save_character_progression(
     .bind(i64::from(progression.experience))
     .bind(coins)
     .bind(&achievements)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await?;
     if updated.rows_affected() == 0 {
         let exists: Option<(i32,)> =
             sqlx::query_as("SELECT 1 FROM player_character WHERE character_id = $1")
                 .bind(character_id)
-                .fetch_optional(&mut *transaction)
+                .fetch_optional(&mut **transaction)
                 .await?;
         return exists
             .map(|_| SaveOutcome::Older)
@@ -333,7 +348,7 @@ pub async fn save_character_progression(
     }
     sqlx::query("DELETE FROM character_loot_limit WHERE character_id = $1")
         .bind(character_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     for (limit_id, count, counted_ns, ends_ns) in limits {
         sqlx::query(
@@ -345,12 +360,12 @@ pub async fn save_character_progression(
         .bind(count)
         .bind(counted_ns)
         .bind(ends_ns)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     }
     sqlx::query("DELETE FROM character_mastery WHERE character_id = $1")
         .bind(character_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     for (category, experience) in &progression.masteries {
         sqlx::query(
@@ -360,12 +375,12 @@ pub async fn save_character_progression(
         .bind(character_id)
         .bind(category)
         .bind(i64::from(*experience))
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     }
     sqlx::query("DELETE FROM character_attribute WHERE character_id = $1")
         .bind(character_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     for (position, (attribute, points)) in progression.attributes.iter().enumerate() {
         sqlx::query(
@@ -376,12 +391,12 @@ pub async fn save_character_progression(
         .bind(small_column(*attribute, "attribute")?)
         .bind(i64::from(*points))
         .bind(small_column(position, "attribute position")?)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     }
     sqlx::query("DELETE FROM character_weapon_point WHERE character_id = $1")
         .bind(character_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     for (position, (point, level)) in progression.weapon_points.iter().enumerate() {
         sqlx::query(
@@ -394,12 +409,12 @@ pub async fn save_character_progression(
         .bind(i32::try_from(position).map_err(|_| DbError::OutOfRange {
             field: "weapon point position",
         })?)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     }
     sqlx::query("DELETE FROM character_territory_point WHERE character_id = $1")
         .bind(character_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     for (position, (pool, point, level)) in progression.territory_points.iter().enumerate() {
         sqlx::query(
@@ -413,11 +428,11 @@ pub async fn save_character_progression(
         .bind(i32::try_from(position).map_err(|_| DbError::OutOfRange {
             field: "territory point position",
         })?)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     }
-    save_character_travel(&mut transaction, character_id, &progression.travel).await?;
-    save_character_mounts(&mut transaction, character_id, &progression.mounts).await?;
+    save_character_travel(transaction, character_id, &progression.travel).await?;
+    save_character_mounts(transaction, character_id, &progression.mounts).await?;
     let meta = SavedMeta {
         ability_slots: progression.ability_slots.clone(),
         counters: progression.meta_counters.clone(),
@@ -425,30 +440,22 @@ pub async fn save_character_progression(
         title: progression.title,
         pronoun: progression.pronoun,
     };
-    save_character_meta(&mut transaction, character_id, &meta).await?;
-    save_character_arena(&mut transaction, character_id, &progression.arena).await?;
-    save_character_music(&mut transaction, character_id, &progression.music).await?;
-    save_character_notifications(&mut transaction, character_id, &progression.notifications)
+    save_character_meta(transaction, character_id, &meta).await?;
+    save_character_arena(transaction, character_id, &progression.arena).await?;
+    save_character_music(transaction, character_id, &progression.music).await?;
+    save_character_notifications(transaction, character_id, &progression.notifications).await?;
+    save_character_recipe_cooldowns(transaction, character_id, &progression.recipe_cooldowns)
         .await?;
-    save_character_recipe_cooldowns(
-        &mut transaction,
-        character_id,
-        &progression.recipe_cooldowns,
-    )
-    .await?;
-    save_character_faction(&mut transaction, character_id, &progression.faction).await?;
-    save_character_status_effects(&mut transaction, character_id, &progression.status_effects)
-        .await?;
+    save_character_faction(transaction, character_id, &progression.faction).await?;
+    save_character_status_effects(transaction, character_id, &progression.status_effects).await?;
     save_character_consumable_cooldowns(
-        &mut transaction,
+        transaction,
         character_id,
         &progression.consumable_cooldowns,
     )
     .await?;
-    save_character_log_out_state(&mut transaction, character_id, &progression.log_out_state)
-        .await?;
-    save_character_rested(&mut transaction, character_id, &progression.rested).await?;
-    transaction.commit().await?;
+    save_character_log_out_state(transaction, character_id, &progression.log_out_state).await?;
+    save_character_rested(transaction, character_id, &progression.rested).await?;
     Ok(SaveOutcome::Saved)
 }
 

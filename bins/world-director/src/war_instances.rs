@@ -97,6 +97,34 @@ impl WarInstances {
         openings
     }
 
+    /// The players on the roster of each war of `wars` with an instance whose instance does not
+    /// take them yet (`members` gives the members an instance takes): (instance, character). A
+    /// player placed on the roster after the opening goes in too. VM bot run 2026-11-30: the
+    /// invasion roster placed its second player 11 s after the instance opened with the first,
+    /// and the instance sim refused that player's move once a second for 10 minutes.
+    pub fn late_members(
+        &self,
+        wars: &[TerritoryWar],
+        members: impl Fn(Uuid) -> Option<Vec<Uuid>>,
+    ) -> Vec<(Uuid, Uuid)> {
+        let mut late = Vec::new();
+        for war in wars.iter().filter(|war| war.result.is_none()) {
+            let Some(&instance) = self.opened.get(&war.war) else {
+                continue;
+            };
+            let Some(admitted) = members(instance) else {
+                continue;
+            };
+            late.extend(
+                war.roster()
+                    .map(|(character, _)| character)
+                    .filter(|character| !admitted.contains(character))
+                    .map(|character| (instance, character)),
+            );
+        }
+        late
+    }
+
     /// The opening of `war`'s instance ended: it runs `instance`, or it did not open (`None`: the
     /// next read tries again).
     pub fn opened(&mut self, war: Uuid, instance: Option<Uuid>) {
@@ -184,6 +212,33 @@ mod tests {
             wars.due(&[war(8)], &forts, STARTS_MS).len(),
             1,
             "its instance ended"
+        );
+    }
+
+    /// A player placed on the roster after the opening is a member the instance still lacks;
+    /// one it already takes, one off the roster and a war with no instance give none.
+    #[test]
+    fn a_player_placed_on_the_roster_after_the_opening_joins_the_instance() {
+        let instance = Uuid::from_u128(9);
+        let mut wars = WarInstances::default();
+        let mut later = war(8);
+        later.signups[1].roster.place = Some((0, 1));
+        assert!(
+            wars.late_members(&[later.clone()], |_| Some(Vec::new()))
+                .is_empty(),
+            "no instance yet"
+        );
+        wars.opened(later.war, Some(instance));
+        let first = vec![Uuid::from_u128(1)];
+        assert_eq!(
+            wars.late_members(&[later.clone()], |asked| (asked == instance)
+                .then(|| first.clone())),
+            [(instance, Uuid::from_u128(2))]
+        );
+        assert!(
+            wars.late_members(&[war(8)], |_| Some(first.clone()))
+                .is_empty(),
+            "the second player is off the roster"
         );
     }
 

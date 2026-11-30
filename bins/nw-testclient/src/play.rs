@@ -11,9 +11,16 @@
 //! faction calls a client sends. It kills a step's mobs with attack inputs: the placed mobs at
 //! the step's spawn when only those count (by their spawn group), else mobs of the step's type
 //! that a game master spawns there. It gathers the nodes of a quest object or a gatherable that
-//! gives a step's item, with a client's gather interaction. Game master lines move it (`!tp`),
+//! gives a step's item, with a client's gather interaction. Every input goes through its mover,
+//! one record a frame ([`crate::record_walk::Mover`]).
+//!
+//! In the game master mode ([`PlaySettings::game_master`]) game master lines move it (`!tp`),
 //! keep it alive (`!god on`), and give it the items no gather gives (`!give`), with the source
-//! the sim names.
+//! the sim names. In retail mode (the default) it gets that help only in its setup
+//! ([`crate::gm_help`]): it walks where the other mode teleports, takes real damage and asks to
+//! respawn, and a step that needs help stops as not played. It notes the bugs it sees by itself
+//! ([`crate::findings`]) and compares the server's answers with retail recordings
+//! ([`crate::retail_compare`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -30,9 +37,13 @@ use nw_messages::fishing::{FISHING_FACET, FishingClientMsg};
 use nw_messages::item_calls::ItemCallMsg;
 use nw_messages::social::SocialFacet;
 use nw_messages::social::chat::{ChatCall, ChatChannel};
+use nw_messages::travel::{
+    FAST_TRAVEL_LANDMARK_TYPE_INDEX, TravelClientMsg, component as travel_component,
+};
 use nw_messages::{
-    AfkWarningMsg, Bit8, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, FacetHeader,
-    InputPosition, InteractionRequest, PersistentAttributes, PointsClientMsg, ServerMessage,
+    AfkWarningMsg, Bit8, BodyCodec, ClientFacetMsg, ConversationClientMsg, FacetHeader, FrameKey,
+    InteractionRequest, PersistentAttributes, PointsClientMsg, REQUEST_RESPAWN_TYPE_INDEX,
+    RequestRespawnMsg, ServerMessage,
 };
 use nw_reflect::LoginToken;
 use nw_sim_core::{CameraView, Position, yaw_toward};
@@ -51,13 +62,18 @@ use crate::arena::{
     ArenaSeat, BETWEEN_ROUNDS_STATE, OVERTIME_STATE, PREGAME_STATE, READY_BIT, ROUND_STATE,
 };
 use crate::chat::{chat_lines, is_system};
+use crate::findings::{Finding, Landing, Watch, findings_table};
 use crate::fishing::{Angler, FishAct, FishEnd};
 use crate::gather::GatherNode;
+use crate::gm_help::{GmLines, gives_no_help};
 use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
-use crate::hunt::{MAX_SWINGS_WITHOUT_HIT, planar, send_input};
-use crate::pair::{PairError, RecordWalk, SEND_INTERVAL, session_with};
-use crate::record_walk::{ARRIVED_M, CAMERA_BOOM_M, RecordWalker, camera_at};
+use crate::hunt::{ATTACK_FRAMES, MAX_SWINGS_WITHOUT_HIT, planar, send_input};
+use crate::pair::{INPUT_CHANNEL, PairError, session_with};
+use crate::record_walk::{
+    ARRIVED_M, CAMERA_BOOM_M, InputDevice, InteractionEnd, LevelGrounds, Mover,
+};
 use crate::rep::{Received, RepClient, RepError};
+use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
 use crate::walk::{WalkSettings, login_token, walk};
@@ -65,6 +81,8 @@ use nw_messages::GameModeClientMsg;
 use nw_messages::facet::component::GAME_MODE_PARTICIPANT;
 use nw_messages::game_mode::MATCHMAKING_LOGIN_REQUESTED_TYPE_INDEX;
 use nw_messages::social::groups::SIEGE_WARFARE_ENDED_TYPE_INDEX;
+use sim::world::GATHER_REACH_M;
+use sim::world::door_frames::DOOR_PASS_KIND;
 
 /// The game master lines after the tutorial's exit, before the first quest: the bot does not
 /// die, lives again when a mob killed it before (a dead player wakes no mob), is at the top
@@ -87,14 +105,23 @@ const SAVED_SETUP_LINES: [&str; 7] = [
     "!give 2hFishingPoleT5 1",
     "!gearup",
 ];
-/// The game master lines the bot sends at its setup: [`SIM_LINES`], [`SAVED_SETUP_LINES`],
-/// then a start of each quest of `gm_start` ([`PlaySettings::gm_start`]).
-fn setup_lines(gm_start: &[String]) -> Vec<String> {
-    SIM_LINES
+/// The game master lines the bot sends at its setup: [`SIM_LINES`] in the game master mode
+/// (`game_master`; a retail bot takes real damage), [`SAVED_SETUP_LINES`], then each entry of
+/// `gm_start` ([`PlaySettings::gm_start`]): a game master line as it is (`!schedule Admiral2 2`:
+/// a world boss opened for a test), else a start of that quest.
+fn setup_lines(gm_start: &[String], game_master: bool) -> Vec<String> {
+    let sim_lines: &[&str] = if game_master { &SIM_LINES } else { &[] };
+    sim_lines
         .iter()
         .chain(&SAVED_SETUP_LINES)
         .map(|line| (*line).to_owned())
-        .chain(gm_start.iter().map(|quest| format!("{GM_QUEST} {quest}")))
+        .chain(gm_start.iter().map(|entry| {
+            if entry.starts_with(GM_LINE_START) {
+                entry.clone()
+            } else {
+                format!("{GM_QUEST} {entry}")
+            }
+        }))
         .collect()
 }
 
@@ -116,8 +143,23 @@ fn phase_after_sim_change(changed_sim: bool) -> Option<Phase> {
     changed_sim.then_some(Phase::SimLines(0))
 }
 
+/// The steps of a use of the settlement storage that a quest plan names by `object` at `at`. The
+/// plan names it by its capital's GUID key; retail's request names the capital's id (vault capture
+/// 2026-09-27: `e0f260617543bb93`), and so does the bot's.
+fn storage_use_steps(object: u64, at: Position) -> Vec<Step> {
+    use_steps(
+        nw_world::capitals::capital_of_facet(object),
+        [at.x, at.y, at.z],
+        OPEN_STORAGE_KIND,
+        OPEN_STORAGE_NAME,
+    )
+}
+
 /// The game master line that starts a quest (`!quest <objective id>`).
 const GM_QUEST: &str = "!quest";
+/// The first character of a game master line: a [`PlaySettings::gm_start`] entry that starts
+/// with it is sent as it is.
+const GM_LINE_START: char = '!';
 /// The byte of the client's leave of the tutorial (0 in the capture).
 const LEAVE_FLAG: u8 = 0;
 /// Time a new character takes from the tutorial's leave into the open world (the leave, the
@@ -170,10 +212,6 @@ const REACH_M: f32 = 2.5;
 const STAND_OFF_M: f32 = REACH_M / 2.0;
 /// How far inside the edge of its fight area the bot stays at the least, metres.
 const AREA_EDGE_M: f32 = 0.1;
-/// Walking speed toward a mob, metres per second.
-const SPEED_MPS: f32 = 4.0;
-/// Time between two moves toward a mob.
-const MOVE_INTERVAL: Duration = Duration::from_millis(100);
 /// The level of the mobs the bot spawns for a kill step.
 const SPAWN_LEVEL: u32 = 1;
 /// Most rounds of one quest: a quest still running after them stops as broken.
@@ -191,6 +229,11 @@ const BUSY_NODE_WAIT: Duration = Duration::from_secs(6);
 /// The answer to an instance entry while no instance sim is free, as the bot's step names it
 /// ([`crate::activity::arena_verdict`]).
 const ENTRANCE_BUSY: &str = "answered EntranceBusy";
+/// The activation answer of a game mode whose `MinGroupSize` the bot's group is short of: a
+/// lone bot does not play the quest, the group runs (`nw-testclient expedition`) do. Retail
+/// refuses it too (the client's `eDungeonActivateResponse` `NotEnoughMembers`): runs8
+/// 2026-11-30, a lone side quest bot tried the expeditions of 11 quests three times each.
+const NOT_ENOUGH_MEMBERS: &str = "answered NotEnoughMembers";
 /// How often the bot asks again for an instance whose entrance was busy, in one quest, and its
 /// wait before each new ask (Inferred: a player waits and asks again; live 2026-11-25
 /// 14:25-14:30Z the PC director's 4 instance sims were taken by other runs and three asks in a
@@ -207,12 +250,14 @@ const DROP_PERCENT_WORD: &str = "percent: ";
 /// Most fights of one kill step while its hits land: a placed mob of a higher level takes
 /// some 200 hits of a starter weapon (live 2026-11-06: 8776 health, 42 a hit).
 const MAX_KILL_FIGHTS: u32 = 10;
-/// The input records of one attack: the press and the release.
-const ATTACK_RECORDS: u16 = 2;
-/// The counter of the bot's first input record.
-const FIRST_INPUT_COUNTER: u16 = 1;
 /// A bot looks level.
 const LEVEL_PITCH: f32 = 0.0;
+/// The places of the body's own track an unstuck may land on: the last 10 minutes of frames
+/// (Inferred: retail landed 39 to 264 m back on the trail).
+const UNSTUCK_TRACK_PLACES: usize = 18_000;
+/// How long a dead retail bot stays at its death screen before it asks to respawn (Inferred: a
+/// player reads the screen a few seconds; the hunt bots wait 2.5 s).
+const RESPAWN_WAIT: Duration = Duration::from_secs(5);
 /// How far above its place the middle of a mob's body is, metres (Inferred: half the 2 m body
 /// the sim gives a player, `sim::world::hit_shape::PLAYER_CAPSULE`).
 const MOB_MIDDLE_M: f32 = 1.0;
@@ -385,6 +430,8 @@ const CRAFT_STATION: &str = "station";
 const CRAFT_WITH: &str = "with";
 /// The word of a craft plan line before each ingredient the bag lacks.
 const CRAFT_GIVE: &str = "give";
+/// The word of a craft plan line before the station fee the wallet lacks.
+const CRAFT_FEE: &str = "fee";
 /// The words before a song line's sheet and length.
 const SONG_SHEET: &str = "sheet";
 const SONG_SECONDS: &str = "seconds";
@@ -423,6 +470,10 @@ pub struct PlaySettings {
     /// The mutation difficulty the bot's entries from afar ask for (the 5037 byte); `None`
     /// for a normal run.
     pub mutation: Option<u8>,
+    /// It plays with game master help after its setup: god mode, heals, teleports, items and
+    /// spawned mobs (the old mode). Without it (retail mode) it plays as a player after its
+    /// setup ([`crate::gm_help`]).
+    pub game_master: bool,
 }
 
 /// How the play of one quest ended.
@@ -474,6 +525,14 @@ pub struct PlayReport {
     pub quests: Vec<QuestPlay>,
     /// Each activity the bot played, in order (named as the activity).
     pub activities: Vec<QuestPlay>,
+    /// The bugs the bot found by itself ([`crate::findings`]), in order.
+    pub findings: Vec<Finding>,
+    /// The game master lines it used ([`crate::gm_help`]).
+    pub gm_lines: GmLines,
+    /// It played with game master help after its setup (the old mode); else as a player.
+    pub game_master: bool,
+    /// Its actions against retail recordings ([`crate::retail_compare`]).
+    pub retail: Compare,
 }
 
 impl PlayReport {
@@ -488,13 +547,19 @@ impl PlayReport {
         };
         let mut text = String::new();
         let _ = writeln!(text, "# Quest play of the test bot\n");
+        let help = if self.game_master {
+            "Game master lines moved it, kept it alive, spawned a step's other mobs where the \
+             step's spawn is and gave it the items no gather gives."
+        } else {
+            "It played as a player after its setup (retail mode): it walked, took real damage \
+             and respawned, and a step that needs game master help stopped as not played."
+        };
         let _ = writeln!(
             text,
             "One bot of a game master account played each quest on the live servers through the \
              client's calls: the accept, talks, topics, territory entries, cinematics, gathers, \
-             attacks and the turn-in. It fought the placed mobs when only those count. Game \
-             master lines moved it, kept it alive, spawned a step's other mobs where the step's \
-             spawn is and gave it the items no gather gives.\n"
+             attacks and the turn-in, one input record a frame. It fought the placed mobs when \
+             only those count. {help}\n"
         );
         let _ = writeln!(
             text,
@@ -520,6 +585,17 @@ impl PlayReport {
                 let _ = writeln!(text, "{}", activity.line());
             }
         }
+        let _ = writeln!(
+            text,
+            "\n## Findings\n\nThe bugs the bot saw by itself: a walk that did not move, a body under the ground or inside a solid, a door, gate, unstuck or teleport landing off its rule.\n\n{}",
+            findings_table(&self.findings)
+        );
+        let _ = writeln!(text, "## Game master lines\n\n{}", self.gm_lines.table());
+        let _ = writeln!(
+            text,
+            "## Against retail\n\nThe server's answers to the bot's actions and the cards it sent, against retail recordings of the same.\n\n{}",
+            self.retail.table()
+        );
         text
     }
 }
@@ -565,7 +641,8 @@ enum PlanStep {
         placed: bool,
         /// The radius that the bot fights within (`within <m>`).
         within: Option<f32>,
-        /// The middle of that radius (`around x y z`); `at` when the plan names none.
+        /// The middle of that radius (`around x y z`); `at` when the plan names none. The
+        /// fight's floor is the height of `at` ([`kill_fight_area`]).
         around: Option<Position>,
         /// The lowest and the highest height of the fight volume (`levels <low> <high>`).
         levels: Option<(f32, f32)>,
@@ -686,13 +763,15 @@ enum PlanStep {
     },
     /// Craft `recipe` once at the station of raw id `station` at `at` from the bag's
     /// `ingredients` (item, quantity), after the game master gives the `missing` ones (a player
-    /// gathers or buys them).
+    /// gathers or buys them) and sets the wallet to the `unpaid_fee` the wallet lacks (a
+    /// player earns it).
     Craft {
         recipe: String,
         at: Position,
         station: [u8; nw_messages::wire::RAW_ID_LEN],
         ingredients: Vec<(String, u32)>,
         missing: Vec<(String, u32)>,
+        unpaid_fee: Option<u32>,
     },
 }
 
@@ -719,6 +798,40 @@ impl PlanStep {
             _ => 0,
         }
     }
+}
+
+/// Whether one of `steps` is a step the bot plays: not a stop of the plan. A gather whose nodes
+/// the bot all tried, beside a step the plan cannot play, is tried again: runs8 2026-11-29, after
+/// the refused vine of `99A_MSQ_01_01B_vines_Interact` the bot took its sibling of the same
+/// partial container, `99A_MSQ_01_01B_vines_Hidden_Optional_Interact`, whose trigger tag
+/// `TriggerVol_MSQ_DummyTask` no place of the level carries, and stopped the quest there.
+fn any_playable(steps: &[(String, PlanStep)]) -> bool {
+    steps
+        .iter()
+        .any(|(_, step)| !matches!(step, PlanStep::Broken(_) | PlanStep::NotPlayed(_)))
+}
+
+/// Why a lone bot does not play a quest whose instance answered `why`
+/// ([`NOT_ENOUGH_MEMBERS`]).
+fn needs_group(why: &str) -> String {
+    format!(
+        "{why}: the instance takes a group (its game mode's `MinGroupSize`); a lone bot does not \
+         play it, `nw-testclient expedition` runs groups"
+    )
+}
+
+/// The words of a walk that got stuck at `at` on its way to `goal`.
+fn stuck_words(at: Position, goal: Position) -> String {
+    format!(
+        "the walk got stuck at {:.1} {:.1} {:.1}, {:.1} m short of {:.1} {:.1} {:.1}",
+        at.x,
+        at.y,
+        at.z,
+        at.horizontal_distance(goal),
+        goal.x,
+        goal.y,
+        goal.z
+    )
 }
 
 /// The waiting step the bot plays next among `steps` ([`PlanStep::pick_order`]; the first of
@@ -1053,6 +1166,7 @@ fn what_step(what: &str, header: FacetHeader) -> Option<PlanStep> {
                 station: raw_id_of(word_after(&words, CRAFT_STATION)?)?,
                 ingredients: pairs(CRAFT_WITH)?,
                 missing: pairs(CRAFT_GIVE)?,
+                unpaid_fee: word_after(&words, CRAFT_FEE).and_then(|fee| fee.parse().ok()),
             }
         }
         "use" => PlanStep::Use {
@@ -1257,9 +1371,12 @@ struct RunningSteps {
     interaction: Option<u64>,
     /// The steps proved so far.
     proved: Vec<String>,
+    /// The leading steps that set the bot up ([`setup_steps`]): an activity's own setup.
+    setup_steps: usize,
 }
 
 impl RunningSteps {
+    /// The steps of a quest step: none of them is setup.
     const fn of(steps: Vec<Step>) -> Self {
         Self {
             steps,
@@ -1269,7 +1386,22 @@ impl RunningSteps {
             marks: StepMarks::NONE,
             interaction: None,
             proved: Vec::new(),
+            setup_steps: 0,
         }
+    }
+
+    /// The steps of an activity: its leading steps of setup acts are its setup.
+    fn of_activity(steps: Vec<Step>) -> Self {
+        let setup_steps = setup_steps(&steps);
+        Self {
+            setup_steps,
+            ..Self::of(steps)
+        }
+    }
+
+    /// Whether the step it is at is one of the setup steps.
+    const fn in_setup(&self) -> bool {
+        self.step < self.setup_steps
     }
 
     /// The step is proved: the next one starts at its first act, with new marks.
@@ -1278,6 +1410,24 @@ impl RunningSteps {
         self.act = 0;
         self.marks.set = false;
     }
+}
+
+/// The number of leading steps of `steps` that only set the bot up: game master lines, teleports
+/// and pauses before the activity's first call, walk or fight (an arena's `!god off` and the
+/// duelists' meeting, a trade's coins and mastery). A game master line after them is help.
+fn setup_steps(steps: &[Step]) -> usize {
+    steps
+        .iter()
+        .take_while(|step| {
+            !step.acts.is_empty()
+                && step.acts.iter().all(|act| {
+                    matches!(
+                        act,
+                        Act::Gm(_) | Act::Teleport(_) | Act::TeleportTo(_) | Act::Pause(_)
+                    )
+                })
+        })
+        .count()
 }
 
 /// The counts of what came before a step's first act: system lines, messages, interaction
@@ -1384,13 +1534,14 @@ struct Player {
     rounds: u32,
     last_plan: Option<String>,
     same_plan: u32,
+    /// The bot was down (at death's door or dead) since its last plan: the count of tries of the
+    /// step starts again at its next plan ([`Self::count_try`]).
+    down_since_plan: bool,
     actions: Vec<String>,
     plays: Vec<QuestPlay>,
     last_swing: Option<Duration>,
-    last_move: Option<Duration>,
     /// When the bot last teleported to a fleeing mob of its kill.
     last_chase: Option<Duration>,
-    input_counter: u16,
     interaction: u64,
     /// The activities still to play, and the one played now.
     activities: std::collections::VecDeque<Activity>,
@@ -1448,8 +1599,48 @@ struct Player {
     activity_plays: Vec<QuestPlay>,
     /// Every interaction answer so far.
     answers: Vec<InteractionAnswer>,
-    /// The place of the last teleport, or of the bot's last own move.
+    /// The place of the game master teleport the server has not done yet: the bot stands
+    /// still until its own state shows it there.
     teleported_to: Option<Position>,
+    /// The bot's own body: every input record it sends ([`Mover`]).
+    mover: Mover,
+    /// The grounds of the levels it comes into ([`PlayData::walking`]).
+    grounds: Arc<LevelGrounds>,
+    /// The own states of the server it took so far.
+    own_states: usize,
+    /// The interaction answers its mover took so far.
+    answers_taken: usize,
+    /// It plays with game master help after its setup ([`PlaySettings::game_master`]).
+    game_master: bool,
+    /// The game master lines it sent or, in retail mode, did not send.
+    gm_lines: GmLines,
+    /// A help line retail mode did not send since the last look: what needed it stops.
+    refused_help: Option<String>,
+    /// It plays a setup step of its activity ([`RunningSteps::in_setup`]).
+    activity_setup: bool,
+    /// The place it walks to instead of a teleport (retail mode); the play waits meanwhile.
+    traveling: Option<Position>,
+    /// The level it came into whose ground the mover still waits for.
+    ground_level: Option<String>,
+    /// It asked for an unstuck on its walk instead of a teleport ([`Self::traveling`]).
+    unstuck_asked: bool,
+    /// Its last walk instead of a teleport ended stuck, in words: the step that needed the walk
+    /// fails, and the bot does not act from where it stands (runs8 2026-11-29: a gather sent
+    /// from 1204 m short of its vine was refused nine times).
+    stuck_on_way: Option<String>,
+    /// When it saw itself dead (retail mode: it asks to respawn after [`RESPAWN_WAIT`]).
+    dead_since: Option<Duration>,
+    /// Its findings ([`crate::findings`]).
+    watch: Watch,
+    /// Its actions against retail recordings ([`crate::retail_compare`]).
+    compare: Compare,
+    /// Retail's card members ([`PlayData::retail_cards`]).
+    retail_cards: Arc<RetailCards>,
+    /// Its open talk interaction: the client ends it after a quest's accept (Observed:
+    /// `12a_msq_20_collectcrown` 59.656 s, the 3772, then the 2473 of the talk 68 ms later).
+    talk: Option<u64>,
+    /// The time of its last tick, from the registration.
+    now: Duration,
     /// The areas the bot told the server it came into (2297), each with where it was then; a
     /// teleport far from that place leaves it (6416), as a client does when it travels.
     entered_areas: Vec<(u16, Position)>,
@@ -1463,8 +1654,6 @@ struct Player {
     fought: Option<Fought>,
     /// The mobs the running fight swung at.
     swung_at: Vec<u64>,
-    /// The bot's own body on its walk ([`Act::Walk`]).
-    walker: Option<RecordWalker>,
     /// The quick courses' rules and node paths.
     courses: Arc<CourseRoutes>,
     /// The client item index of the mount quest's reward box, or why the catalog has none.
@@ -1770,6 +1959,24 @@ fn out_of_reach(from: [f32; 3], at: &nw_messages::WorldPosition) -> bool {
 /// of the step before, stayed there, and the encounter never saw it.
 const FIGHT_AREA_HEIGHT_M: f32 = 8.0;
 
+/// The fight area (place and radius) of a kill step at `at` with the plan's radius `within`
+/// around `around` ([`PlanStep::Kill`]): the circle's middle is `around` (else `at`), and its
+/// height, the floor of the fight ([`on_area_floor`]), is that of `at`, the mob's place. The
+/// middle of an encounter's volume has the height of the encounter's place, and its mobs may
+/// spawn on another level. Game VM 2026-11-29 14:30:17Z to 14:31:48Z
+/// (`1625_0100_brimstoneundersiege`): the plan named `Legion_AxeThrower_M-F_62_Spawn` at
+/// z 199.4 around the middle of `WorldEvent_SpawnGroup_Enc_1625_LegionAttack` at z 187.6, the
+/// fight's floor was 187.6, each mob of `Wave_02 - Objective: Kill AI` stood 10 to 12 m over
+/// it, and the bot saw no mob there in two fights of 45 s.
+fn kill_fight_area(
+    at: Position,
+    within: Option<f32>,
+    around: Option<Position>,
+) -> Option<(Position, f32)> {
+    let middle = around.map_or(at, |middle| Position { z: at.z, ..middle });
+    within.map(|radius_m| (middle, radius_m))
+}
+
 /// Whether a bot at `own` stays where it is for a kill step's fight in `area`: it is in that
 /// area already, within [`FIGHT_AREA_HEIGHT_M`] of its place's height (a fight without one
 /// starts at the step's place).
@@ -1905,7 +2112,94 @@ impl Fight {
 }
 
 impl Player {
+    /// One tick: what came in, what the bot's play does, and the input frame that is due
+    /// ([`Mover`]).
     fn tick(
+        &mut self,
+        client: &mut RepClient,
+        outcome: &RepOutcome,
+        since: Duration,
+    ) -> Result<(), RepError> {
+        self.now = since;
+        let played = self.play_tick(client, outcome, since);
+        self.follow_server(since);
+        if self.teleported_to.is_some() {
+            // The client stands at its loading screen until the server moved it.
+            self.mover.halt();
+        }
+        if let Some(input) = self.mover.frame(since) {
+            send_input(client, &input)?;
+        }
+        if let Some(body) = self.mover.place() {
+            self.watch
+                .walk(self.mover.stuck(), body, self.mover.goal(), since);
+            self.watch.tick(body, since);
+        }
+        self.compare.tick(since);
+        played
+    }
+
+    /// Retail mode: a dead bot asks to respawn after [`RESPAWN_WAIT`], as a player at its
+    /// death screen does, and the server puts it at a respawn point ([`Mover::server_place`]).
+    fn respawn_when_dead(
+        &mut self,
+        client: &mut RepClient,
+        since: Duration,
+    ) -> Result<(), RepError> {
+        if self.game_master || !self.combat.own_dead() {
+            self.dead_since = None;
+            return Ok(());
+        }
+        let died = *self.dead_since.get_or_insert(since);
+        if since.saturating_sub(died) < RESPAWN_WAIT {
+            return Ok(());
+        }
+        self.dead_since = Some(since);
+        self.traveling = None;
+        self.mover.halt();
+        client.send_message(
+            INPUT_CHANNEL,
+            true,
+            REQUEST_RESPAWN_TYPE_INDEX,
+            RequestRespawnMsg::default().encode()?,
+        )
+    }
+
+    /// The bot's body takes what the server said of it: each new own state (a far one moves
+    /// the body, [`Mover::server_place`]), a game master teleport done, and the interaction
+    /// answers (its frames stop sending the interaction).
+    fn follow_server(&mut self, since: Duration) {
+        if let Some(own) = self.world.own_number() {
+            let track = self.world.track(own);
+            if let Some(newest) = track.get(self.own_states..).and_then(<[_]>::last) {
+                let at = Position {
+                    x: newest.x,
+                    y: newest.y,
+                    z: newest.z(),
+                };
+                self.watch
+                    .server_place(at, since, self.mover.ground(), self.mover.sea_level_m());
+                self.compare.got(OWN_MOVE, since);
+                if self
+                    .teleported_to
+                    .is_some_and(|target| target.horizontal_distance(at) <= TELEPORT_SETTLED_M)
+                {
+                    self.teleported_to = None;
+                    self.mover.moved_to(at);
+                } else {
+                    self.mover.server_place(at);
+                }
+            }
+            self.own_states = track.len();
+        }
+        for answer in &self.answers[self.answers_taken..] {
+            self.mover.answered(answer);
+        }
+        self.answers_taken = self.answers.len();
+    }
+
+    /// The play's part of a tick ([`Self::tick`]).
+    fn play_tick(
         &mut self,
         client: &mut RepClient,
         outcome: &RepOutcome,
@@ -1915,12 +2209,24 @@ impl Player {
             // A message that does not decode fails nothing here: the plays read the answers.
             let _ = self.world.read(received);
             let _ = self.combat.read(received);
+            if let Some(type_index) = received.envelope.type_index() {
+                self.compare.got(type_index, since);
+            }
             self.afk_warned |= is_afk_warning(received);
             if let Some(Ok(ServerMessage::LevelInfoChanged(info))) =
                 ServerMessage::from_envelope(&received.envelope)
             {
+                self.ground_level = Some(info.level.folder.to_owned());
                 self.level_entered(info.level.folder);
             }
+        }
+        // The ground of a level it came into loads on its own thread: the mover takes it once it
+        // is there ([`LevelGrounds::of`]).
+        if let Some(level) = self.ground_level.as_deref()
+            && let Some(ground) = self.grounds.of(level)
+        {
+            self.mover.set_ground(ground);
+            self.ground_level = None;
         }
         if let Some(own) = self.combat.time_sync_due() {
             send_time_sync(client, own)?;
@@ -1932,6 +2238,12 @@ impl Player {
         self.heard.extend(heard.into_iter().map(|line| line.body));
         self.read = outcome.messages.len();
         self.answers.extend(self.combat.take_interactions());
+        for (asset, members) in self.combat.take_new_cards() {
+            if self.retail_cards.knows(&asset) {
+                let missing = self.retail_cards.missing(&asset, &members);
+                self.compare.card_missing(&asset, &missing, since);
+            }
+        }
         if let Some(seat) = &self.arena {
             let step = self
                 .running
@@ -1952,7 +2264,7 @@ impl Player {
             return Ok(());
         }
         if std::mem::take(&mut self.afk_warned) {
-            self.step_aside(client)?;
+            self.step_aside();
         }
         if !matches!(
             self.phase,
@@ -1960,8 +2272,43 @@ impl Player {
         ) {
             self.spend_attribute_points(client, own)?;
         }
+        self.respawn_when_dead(client, since)?;
+        if plays_no_step_while_down(self.game_master, self.combat.own_dead(), &self.phase) {
+            self.down_since_plan = true;
+            return Ok(());
+        }
+        if let Some(goal) = self.traveling {
+            // Retail mode walks where the game master mode teleports: the play waits until the
+            // body is there, or its walk is stuck (a finding).
+            if self.mover.stuck() && !self.unstuck_asked {
+                // A player stuck on the way asks the game to free it (the unstuck, 1615), once
+                // for each walk, and walks on from where it lands: runs9 2026-11-30, a body at
+                // 7246.3 5448.6 z 110.3 did not move in any direction.
+                self.unstuck_asked = true;
+                self.unstuck(client, own, since)?;
+                return Ok(());
+            } else if self.mover.stuck() && self.watch.waiting() {
+                // The unstuck's landing has yet to come: a landing farther than the server's
+                // move puts the body there and its walk starts again.
+                return Ok(());
+            } else if self.mover.stuck() {
+                // Stuck within the server's reach of a node (a station, an NPC) is there: the
+                // body cannot stand inside the object it walks to.
+                self.stuck_on_way = self
+                    .mover
+                    .place()
+                    .filter(|at| at.horizontal_distance(goal) > GATHER_REACH_M)
+                    .map(|at| stuck_words(at, goal));
+                self.mover.halt();
+                self.traveling = None;
+            } else if self.mover.arrived() || self.mover.goal() != Some(goal) {
+                self.traveling = None;
+            } else {
+                return Ok(());
+            }
+        }
         let header = FacetHeader::of(CALL_COMPONENT, own);
-        match self.phase.clone() {
+        let played = match self.phase.clone() {
             Phase::Done => Ok(()),
             Phase::Activities => self.activity_tick(client, outcome, own, since),
             Phase::LeaveTutorial => {
@@ -1995,6 +2342,7 @@ impl Player {
                 }
                 None => self.ask(client, own, Ask::State, since),
             },
+            Phase::SimLines(_) if !self.game_master => self.ask(client, own, Ask::State, since),
             Phase::SimLines(index) => match SIM_LINES.get(index) {
                 Some(line) => {
                     self.say(client, own, line)?;
@@ -2058,7 +2406,9 @@ impl Player {
                     (true, Some(_)) => Ok(()),
                 }
             }
-        }
+        };
+        played?;
+        self.quest_needed_help(client, own, since)
     }
 
     /// The quest the bot plays now.
@@ -2104,8 +2454,85 @@ impl Player {
     }
 
     /// Says `line` in area chat.
+    /// Asks the server to free the stuck body (the unstuck): it must land on the body's own track
+    /// ([`Landing::Unstuck`]).
+    fn unstuck(
+        &mut self,
+        client: &mut RepClient,
+        own: u64,
+        since: Duration,
+    ) -> Result<(), RepError> {
+        let track = self.mover.track();
+        let recent = track[track.len().saturating_sub(UNSTUCK_TRACK_PLACES)..].to_vec();
+        self.watch.expect(Landing::Unstuck(recent), since);
+        self.compare.did(ActionKind::Unstuck, since);
+        let call = TravelClientMsg::Unstuck {
+            header: FacetHeader::of(travel_component::UNSTUCK, own),
+        };
+        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())
+    }
+
+    /// Sends game master line `line`. In retail mode a help line after the setup is not sent:
+    /// what needed it stops ([`Self::refused_help`], [`crate::gm_help`]).
     fn say(&mut self, client: &mut RepClient, own: u64, line: &str) -> Result<(), RepError> {
-        say_in_area(client, own, line)
+        if self.note_gm_line(line) {
+            say_in_area(client, own, line)?;
+        }
+        Ok(())
+    }
+
+    /// Notes game master line `line` before it goes out; whether it may go: in retail mode a
+    /// help line after the setup may not ([`Self::refused_help`]).
+    fn note_gm_line(&mut self, line: &str) -> bool {
+        let in_setup = self.in_setup();
+        if !self.game_master && !in_setup && !gives_no_help(line) {
+            self.gm_lines.refused(line);
+            self.refused_help.get_or_insert_with(|| line.to_owned());
+            return false;
+        }
+        self.gm_lines.sent(line, in_setup);
+        true
+    }
+
+    /// In retail mode after the setup the bot walks to `at` where the game master mode
+    /// teleports ([`Self::traveling`]); whether it walks.
+    fn walks_instead_of_teleport(&mut self, at: Position) -> bool {
+        if self.game_master || self.in_setup() {
+            return false;
+        }
+        self.mover.go_to(at, 0.0);
+        self.traveling = Some(at);
+        self.unstuck_asked = false;
+        true
+    }
+
+    /// Whether the bot is in its setup: the tutorial's leave, the setup lines and the setup steps
+    /// of its activity.
+    const fn in_setup(&self) -> bool {
+        self.activity_setup
+            || matches!(
+                self.phase,
+                Phase::LeaveTutorial | Phase::Leaving { .. } | Phase::Setup(_)
+            )
+    }
+
+    /// A help line retail mode did not send stops the quest that needed it as not played.
+    fn quest_needed_help(
+        &mut self,
+        client: &mut RepClient,
+        own: u64,
+        since: Duration,
+    ) -> Result<(), RepError> {
+        let Some(line) = self.refused_help.take() else {
+            return Ok(());
+        };
+        if self.current.is_none() || self.running.is_some() {
+            return Ok(());
+        }
+        self.end_quest(Verdict::NotPlayed(format!(
+            "retail mode: the step needs game master help (`{line}`)"
+        )));
+        self.next_quest(client, own, since)
     }
 
     /// Sends client call `call`.
@@ -2191,6 +2618,19 @@ impl Player {
                 client,
                 &ClientFacetMsg::AcceptObjective { header, objective },
             )?;
+            self.compare.did(ActionKind::QuestTake, since);
+            // The client ends the talk it took the quest in (the retail order, [`Self::talk`]).
+            if let Some(interaction) = self.talk.take() {
+                Self::call(
+                    client,
+                    &ClientFacetMsg::CancelInteraction {
+                        header,
+                        target: [0; nw_messages::wire::RAW_ID_LEN],
+                        target_entity: own,
+                        interaction,
+                    },
+                )?;
+            }
             self.accepted = true;
             self.actions.push("accepted".to_owned());
             self.pause(since, ACTION_PAUSE, Ask::State);
@@ -2207,6 +2647,7 @@ impl Player {
                 client,
                 &ClientFacetMsg::CompleteObjective { header, objective },
             )?;
+            self.compare.did(ActionKind::TurnIn, since);
             self.turned_in = true;
             self.actions.push("turned in".to_owned());
             self.pause(since, ACTION_PAUSE, Ask::State);
@@ -2249,7 +2690,7 @@ impl Player {
             .cloned()
             .collect();
         let Some((task, step)) =
-            picked_step(if fresh.is_empty() { &steps } else { &fresh }).cloned()
+            picked_step(if any_playable(&fresh) { &fresh } else { &steps }).cloned()
         else {
             self.end_quest(Verdict::Broken(format!(
                 "a plan the bot does not read: {}",
@@ -2257,6 +2698,9 @@ impl Player {
             )));
             return self.next_quest(client, own, since);
         };
+        if let Some(why) = self.stuck_on_way.take() {
+            self.actions.push(format!("{task}: {why}"));
+        }
         let task_crc = lowercase_crc32(&task.to_lowercase());
         if !self.quest_tasks.contains(&task_crc) {
             self.quest_tasks.push(task_crc);
@@ -2285,18 +2729,7 @@ impl Player {
         // skins of the cheek step's plan.
         let plan = plan_at_progress(&line, &quest_progress(&self.state_lines));
         let waits = matches!(step, PlanStep::Wait | PlanStep::Await { .. });
-        if self.last_plan.as_deref() == Some(plan.as_str()) && !waits && !fights_on {
-            self.same_plan += 1;
-        } else {
-            if self.last_plan.as_deref() != Some(plan.as_str()) {
-                // The step moved on (a kill counted): its fights start over, and so do its
-                // catches.
-                self.fought = None;
-                self.catches = 0;
-            }
-            self.same_plan = 1;
-            self.last_plan = Some(plan);
-        }
+        self.count_try(plan, waits || fights_on);
         let max_same_plan = max_tries(step_drop_percent(&self.state_lines, &task));
         if self.same_plan > max_same_plan {
             let stop = format!(
@@ -2385,14 +2818,14 @@ impl Player {
                 if let Some(at) = at {
                     self.teleport(client, own, at)?;
                 }
-                self.talk(client, own, &npc)?;
+                self.talk(own, &npc)?;
                 self.actions.push(format!("{task}: talked to {npc}"));
                 self.pause(since, ACTION_PAUSE, Ask::State);
             }
             PlanStep::Topic { topic, talk } => {
                 if let Some((npc, at)) = &talk {
                     self.teleport(client, own, *at)?;
-                    self.talk(client, own, npc)?;
+                    self.talk(own, npc)?;
                 }
                 let finished = ConversationClientMsg::FinishedTopics {
                     header,
@@ -2457,14 +2890,17 @@ impl Player {
                 // `Enc_WorldEvent_09A_S17_WagonAttack` (z 219.4, on the wagon), each of its moves
                 // to the ground was refused (`off_ground`) until 22:10, and the Hercyne it had
                 // hit to 16,690 of 31,098 was never hit again.
-                let area = within.map(|radius_m| (around.unwrap_or(at), radius_m));
+                let area = kill_fight_area(at, within, around);
                 if !stays_in_fight_area(area, levels, self.own_place()) {
                     self.teleport(client, own, at)?;
                 }
                 if let Some(territory) = territory {
                     self.enter(client, header, territory, at)?;
                 }
-                if placed {
+                // The plan's mob is a spawn of the open map: retail mode fights the placed ones
+                // where the map spawns them, as a player does (runs8 2026-11-29: trade:Skinning
+                // stopped at its `!spawn Boar_StarterBeach 1 1`, which retail mode does not send).
+                if placed || !self.game_master {
                     self.actions.push(format!(
                         "{task}: fought the placed {vitals} for {count} kills"
                     ));
@@ -2621,12 +3057,7 @@ impl Player {
                     )));
                     return self.next_quest(client, own, since);
                 }
-                let steps = use_steps(
-                    object,
-                    [at.x, at.y, at.z],
-                    OPEN_STORAGE_KIND,
-                    OPEN_STORAGE_NAME,
-                );
+                let steps = storage_use_steps(object, at);
                 self.gather = Some((
                     format!("{task}: opened and closed storage {object:016x} ({count} left)"),
                     RunningSteps::of(steps),
@@ -2820,7 +3251,14 @@ impl Player {
                 station,
                 ingredients,
                 missing,
+                unpaid_fee,
             } => {
+                if let Some(fee) = unpaid_fee {
+                    self.say(client, own, &format!("!coins {fee}"))?;
+                    self.actions.push(format!(
+                        "{task}: given the {fee} coins of the station fee by a game master"
+                    ));
+                }
                 for (item, count) in &missing {
                     self.say(client, own, &format!("!give {item} {count}"))?;
                     self.actions.push(format!(
@@ -2926,7 +3364,9 @@ impl Player {
                 return self.ask(client, own, Ask::State, since);
             };
             match activity.steps {
-                Ok(steps) => self.running = Some((activity.kind, RunningSteps::of(steps))),
+                Ok(steps) => {
+                    self.running = Some((activity.kind, RunningSteps::of_activity(steps)));
+                }
                 Err(why) => {
                     self.activity_plays.push(QuestPlay {
                         quest: format!("{:?}", activity.kind),
@@ -2943,7 +3383,9 @@ impl Player {
         if self.hunting {
             self.fight(client, own, since)?;
         }
-        match self.steps_tick(client, outcome, own, since, &mut running)? {
+        let verdict = self.steps_tick(client, outcome, own, since, &mut running)?;
+        self.activity_setup = false;
+        match verdict {
             Some(verdict) => self.activity_plays.push(QuestPlay {
                 quest: format!("{kind:?}"),
                 verdict,
@@ -3006,6 +3448,11 @@ impl Player {
                     };
                     return Ok(());
                 }
+                if why.contains(NOT_ENOUGH_MEMBERS) {
+                    self.node_gather = None;
+                    self.end_quest(Verdict::NotPlayed(needs_group(&why)));
+                    return self.next_quest(client, own, since);
+                }
             }
             None => {
                 self.gather = Some((what, running));
@@ -3048,6 +3495,27 @@ impl Player {
             self.nodes = level_nodes(&self.world_nodes, &self.trial_nodes, Some(&mode));
             self.tried_nodes.clear();
             self.in_trial = Some(mode);
+        }
+    }
+
+    /// Counts a play of the step of plan `plan`: the same plan again is one more try, unless the
+    /// step `waits` (a wait, an awaited event, a fight or a fishing that goes on) or the bot was
+    /// down since the last plan ([`Self::down_since_plan`]: it walks again from where it got
+    /// up); then, and for another plan, the count is one. Another plan's fights and catches
+    /// start over.
+    fn count_try(&mut self, plan: String, waits: bool) {
+        let was_down = std::mem::take(&mut self.down_since_plan);
+        if self.last_plan.as_deref() == Some(plan.as_str()) && !waits && !was_down {
+            self.same_plan += 1;
+        } else {
+            if self.last_plan.as_deref() != Some(plan.as_str()) {
+                // The step moved on (a kill counted): its fights start over, and so do its
+                // catches.
+                self.fought = None;
+                self.catches = 0;
+            }
+            self.same_plan = 1;
+            self.last_plan = Some(plan);
         }
     }
 
@@ -3152,16 +3620,6 @@ impl Player {
         fishing: &mut Fishing,
         act: FishAct,
     ) -> Result<(), RepError> {
-        let counter = self.input_counter;
-        let input = |position| match act {
-            FishAct::FishingKey => Some((ClientInputMsg::fishing_key(position, counter), 2)),
-            FishAct::Hold { pressed } => Some((
-                ClientInputMsg::attack_holding(position, counter, pressed),
-                1,
-            )),
-            FishAct::LetGo => Some((ClientInputMsg::attack_letting_go(position, counter), 1)),
-            FishAct::Turn(_) | FishAct::Acknowledge(_) => None,
-        };
         match act {
             FishAct::Turn(radians) => fishing.yaw += radians,
             FishAct::Acknowledge(next_sequence) => {
@@ -3171,11 +3629,13 @@ impl Player {
                 };
                 client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())?;
             }
-            FishAct::FishingKey | FishAct::Hold { .. } | FishAct::LetGo => {
-                if let Some((message, records)) = self.own_input_position().and_then(input) {
-                    self.input_counter = counter.wrapping_add(records);
-                    send_input(client, &message.looking([fishing.yaw, LEVEL_PITCH]))?;
-                }
+            FishAct::FishingKey => {
+                self.mover.look([fishing.yaw, LEVEL_PITCH]);
+                self.mover.press(&[&[FrameKey::FishingToggle], &[]]);
+            }
+            FishAct::Hold { .. } | FishAct::LetGo => {
+                self.mover.look([fishing.yaw, LEVEL_PITCH]);
+                crate::fishing::attack_key(&mut self.mover, act);
             }
         }
         Ok(())
@@ -3235,7 +3695,6 @@ impl Player {
     /// returns the id, whose answer the step waits for.
     fn interact(
         &mut self,
-        client: &mut RepClient,
         own: u64,
         request: InteractionRequest,
         name: &[u8],
@@ -3250,13 +3709,16 @@ impl Player {
             },
             ..request
         };
-        if let Some(position) = self.own_input_position() {
-            let body = Bit8::of_interaction(request, name)?;
-            send_input(
-                client,
-                &ClientInputMsg::position(position).interacting(body),
-            )?;
-        }
+        // A gather goes in every input until it ends (3746); another interaction until its
+        // answer (3743).
+        let end = if request.gatherable.is_some() {
+            self.compare.did(ActionKind::Gather, self.now);
+            InteractionEnd::End
+        } else {
+            InteractionEnd::Answer
+        };
+        self.mover
+            .interact(Bit8::of_interaction(request, name)?, end);
         Ok(self.interaction)
     }
 
@@ -3272,6 +3734,10 @@ impl Player {
         let Some(step) = running.steps.get(running.step) else {
             return Ok(Some(Verdict::Completed));
         };
+        if let Some(why) = self.stuck_on_way.take() {
+            return Ok(Some(Verdict::Broken(format!("{}: {why}", step.what))));
+        }
+        self.activity_setup = running.in_setup();
         if running
             .last_act
             .is_some_and(|last| since.saturating_sub(last) < ACT_GAP)
@@ -3286,7 +3752,15 @@ impl Player {
                 self.heard.len(),
             );
             match act {
-                Act::Gm(line) => self.say(client, own, line)?,
+                Act::Gm(line) => {
+                    self.say(client, own, line)?;
+                    if let Some(line) = self.refused_help.take() {
+                        return Ok(Some(Verdict::NotPlayed(format!(
+                            "{}: retail mode: the step needs game master help (`{line}`)",
+                            step.what
+                        ))));
+                    }
+                }
                 Act::PvpFlagOn => {
                     let shown = self
                         .lines
@@ -3303,13 +3777,7 @@ impl Player {
                         )?;
                     }
                 }
-                Act::SummonKey => {
-                    if let Some(position) = self.own_input_position() {
-                        let counter = self.input_counter;
-                        self.input_counter = counter.wrapping_add(ATTACK_RECORDS);
-                        send_input(client, &ClientInputMsg::summon_mount(position, counter))?;
-                    }
-                }
+                Act::SummonKey => self.mover.press(&[&[FrameKey::SummonMount], &[]]),
                 Act::OpenBagItem(item_index) => {
                     if let Some((bag_slot, instance)) = self.combat.bag_slot_of(*item_index) {
                         Self::call(
@@ -3347,11 +3815,43 @@ impl Player {
                 }
                 Act::Call(make) => {
                     let (type_index, body) = make(own)?;
+                    if type_index == FAST_TRAVEL_LANDMARK_TYPE_INDEX {
+                        self.compare.did(ActionKind::FastTravel, since);
+                    }
                     client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
                 }
                 Act::Interact { request, name } => {
-                    running.interaction = Some(self.interact(client, own, *request, name)?);
+                    running.interaction = Some(self.interact(own, *request, name)?);
                 }
+                Act::WalkBy([east_m, north_m]) => {
+                    if let Some(at) = self.own_place() {
+                        let goal = Position {
+                            x: at.x + east_m,
+                            y: at.y + north_m,
+                            z: at.z,
+                        };
+                        self.mover.go_to(goal, 0.0);
+                        self.traveling = Some(goal);
+                        self.unstuck_asked = false;
+                    }
+                }
+                Act::DoorPass { door, frame } => {
+                    let Some(at) = self.own_place() else {
+                        return Ok(None);
+                    };
+                    let request = InteractionRequest {
+                        target: *door,
+                        target_entity: facet_of_raw_id(door),
+                        interaction: 0,
+                        kind: DOOR_PASS_KIND,
+                        gatherable: None,
+                    };
+                    self.watch
+                        .expect(Landing::Door(frame.other_side(at)), since);
+                    self.compare.did(ActionKind::Door, since);
+                    running.interaction = Some(self.interact(own, request, &[])?);
+                }
+                Act::Unstuck => self.unstuck(client, own, since)?,
                 Act::InteractCard { assets, kind } => {
                     // The card may come a few bundles after the teleport: wait for it.
                     let Some(target) = self.combat.card_of(assets) else {
@@ -3364,7 +3864,7 @@ impl Player {
                         kind: *kind,
                         gatherable: None,
                     };
-                    running.interaction = Some(self.interact(client, own, request, &[])?);
+                    running.interaction = Some(self.interact(own, request, &[])?);
                 }
                 Act::InviteGroup(seat) => {
                     let Some(members) = seat.members_ready() else {
@@ -3404,9 +3904,8 @@ impl Player {
                     seat,
                     east_m,
                     north_m,
-                    records,
                 } => {
-                    if !self.walk(client, seat, [*east_m, *north_m], records, since)? {
+                    if !self.walk(seat, [*east_m, *north_m]) {
                         return Ok(None);
                     }
                 }
@@ -3485,7 +3984,7 @@ impl Player {
                     let Some(request) = request(&self.sight(outcome, own, running)) else {
                         return Ok(None);
                     };
-                    running.interaction = Some(self.interact(client, own, request, &[])?);
+                    running.interaction = Some(self.interact(own, request, &[])?);
                 }
                 Act::Hunt(Some(radius_m)) => {
                     let Some(center) = self.own_place() else {
@@ -3603,6 +4102,7 @@ impl Player {
             Proof::LeaderInside(seat) => seat.leader_inside().then_some(Ok(())),
             Proof::LeaderDone(seat) => seat.leader_done().then_some(Ok(())),
             Proof::Paused => (since.saturating_sub(started) >= step.wait).then_some(Ok(())),
+            Proof::Landed => (!self.watch.waiting()).then_some(Ok(())),
             Proof::Check(check, _) => check(&self.sight(outcome, own, running))
                 .map(|checked| checked.map_err(|why| format!("{}: {why}", step.what))),
             Proof::Noted(check, _) => check(&self.sight(outcome, own, running)).map(|checked| {
@@ -3640,6 +4140,7 @@ impl Player {
                     Proof::LeaderInside(_) => "the leader in the instance".to_owned(),
                     Proof::LeaderDone(_) => "the end of the leader's play".to_owned(),
                     Proof::Paused => "the end of the pause".to_owned(),
+                    Proof::Landed => "the server's move".to_owned(),
                     Proof::Check(_, described) | Proof::Noted(_, described) => described.clone(),
                 };
                 let answered = self.lines[running.marks.lines..].join(" / ");
@@ -3683,55 +4184,37 @@ impl Player {
         }
     }
 
-    /// One frame of the walk to `offset` (east, north) from the first server place of `seat`
-    /// with input records of `records` ([`RecordWalker`]), one every [`SEND_INTERVAL`]; whether
-    /// the bot's own body is there. The server sends no own place for the bot's own moves: the
-    /// bot stands where its own body walked.
-    fn walk(
-        &mut self,
-        client: &mut RepClient,
-        seat: &GroupSeat,
-        offset: [f32; 2],
-        records: &RecordWalk,
-        since: Duration,
-    ) -> Result<bool, RepError> {
+    /// The walk to `offset` (east, north) from the first server place of `seat` ([`Mover`]);
+    /// whether the bot's own body is there.
+    fn walk(&mut self, seat: &GroupSeat, offset: [f32; 2]) -> bool {
         let Some([x, y, z]) = seat.first_place() else {
-            return Ok(true);
+            return true;
         };
-        let walker = self
-            .walker
-            .get_or_insert_with(|| RecordWalker::new(Position { x, y, z }, records.device));
-        let goal = [x + offset[0], y + offset[1]];
-        let at = walker.position();
-        if planar([at.x, at.y, at.z], goal) <= ARRIVED_M {
-            return Ok(true);
-        }
+        let goal = Position {
+            x: x + offset[0],
+            y: y + offset[1],
+            z,
+        };
         if self
-            .last_move
-            .is_some_and(|last| since.saturating_sub(last) < SEND_INTERVAL)
+            .mover
+            .place()
+            .is_some_and(|at| planar([at.x, at.y, at.z], [goal.x, goal.y]) <= ARRIVED_M)
         {
-            return Ok(false);
+            self.mover.halt();
+            return true;
         }
-        self.last_move = Some(since);
-        let input = walker.frame(
-            goal,
-            SEND_INTERVAL.as_secs_f32(),
-            &*records.ground,
-            records.sea_level_m,
-        );
-        self.teleported_to = Some(walker.position());
-        match input {
-            Some(input) => {
-                send_input(client, &input)?;
-                Ok(false)
-            }
-            None => Ok(true),
-        }
+        self.mover.go_to(goal, 0.0);
+        false
     }
 
     /// Moves the bot to `at` with a game master line. It first leaves each area it came into
     /// farther than [`AREA_LEFT_M`] from `at`: a client tells the server the areas it leaves.
+    /// In retail mode after the setup the bot walks there instead ([`Self::traveling`]): a
+    /// player has no teleport.
     fn teleport(&mut self, client: &mut RepClient, own: u64, at: Position) -> Result<(), RepError> {
+        if self.walks_instead_of_teleport(at) {
+            return Ok(());
+        }
         let header = FacetHeader::of(CALL_COMPONENT, own);
         let (left, kept) = self
             .entered_areas
@@ -3742,6 +4225,7 @@ impl Player {
             Self::call(client, &exited(header, territory))?;
         }
         self.teleported_to = Some(at);
+        self.watch.expect(Landing::Teleport(at), self.now);
         self.say(client, own, &teleport_line(at))
     }
 
@@ -3760,27 +4244,19 @@ impl Player {
         Ok(())
     }
 
-    /// Where the bot stands: the place of its last teleport until the server's own state shows
-    /// it there (an input at the old place would move it back), else the place it last saw.
+    /// Where the bot stands: its own body ([`Mover`]), else the place the server last showed.
     fn own_place(&self) -> Option<Position> {
-        let seen = self.world.own_position().map(|own| Position {
-            x: own.x,
-            y: own.y,
-            z: own.z(),
-        });
-        match (self.teleported_to, seen) {
-            (Some(target), Some(seen))
-                if target.horizontal_distance(seen) <= TELEPORT_SETTLED_M =>
-            {
-                Some(seen)
-            }
-            (Some(target), _) => Some(target),
-            (None, seen) => seen,
-        }
+        self.mover.place().or_else(|| {
+            self.world.own_position().map(|own| Position {
+                x: own.x,
+                y: own.y,
+                z: own.z(),
+            })
+        })
     }
 
     /// Talks to NPC `npc` with a talk interaction in the bot's input.
-    fn talk(&mut self, client: &mut RepClient, own: u64, npc: &str) -> Result<(), RepError> {
+    fn talk(&mut self, own: u64, npc: &str) -> Result<(), RepError> {
         self.interaction += 1;
         let request = InteractionRequest {
             target: [0; nw_messages::wire::RAW_ID_LEN],
@@ -3790,42 +4266,31 @@ impl Player {
             gatherable: None,
         };
         let name = format!("{NPC_MARK}{npc}");
-        let Some(position) = self.own_input_position() else {
-            return Ok(());
-        };
-        let body = Bit8::of_interaction(request, name.as_bytes())?;
-        send_input(
-            client,
-            &ClientInputMsg::position(position).interacting(body),
-        )
+        self.talk = Some(self.interaction);
+        self.mover.interact(
+            Bit8::of_interaction(request, name.as_bytes())?,
+            InteractionEnd::Answer,
+        );
+        Ok(())
     }
 
     /// Steps [`AFK_STEP_M`] east of where the bot stands, as a player does at the AFK warning;
     /// a fight walks it back to its mob.
-    fn step_aside(&mut self, client: &mut RepClient) -> Result<(), RepError> {
-        self.step_east(client, AFK_STEP_M)
+    fn step_aside(&mut self) {
+        self.step_east(AFK_STEP_M);
     }
 
-    /// Steps `east_m` metres east (west when below 0) of where the bot stands, in its input.
-    fn step_east(&mut self, client: &mut RepClient, east_m: f32) -> Result<(), RepError> {
-        let Some(own) = self.own_place() else {
-            return Ok(());
-        };
-        let to = Position {
-            x: own.x + east_m,
-            ..own
-        };
-        let Some(position) = InputPosition::from_metres(to.x, to.y, to.z) else {
-            return Ok(());
-        };
-        self.teleported_to = Some(to);
-        send_input(client, &ClientInputMsg::position(position))
-    }
-
-    /// The bot's place as an input position.
-    fn own_input_position(&self) -> Option<InputPosition> {
-        let own = self.own_place()?;
-        InputPosition::from_metres(own.x, own.y, own.z)
+    /// Steps `east_m` metres east (west when below 0) of where the bot stands.
+    fn step_east(&mut self, east_m: f32) {
+        if let Some(own) = self.own_place() {
+            self.mover.go_to(
+                Position {
+                    x: own.x + east_m,
+                    ..own
+                },
+                0.0,
+            );
+        }
     }
 
     /// Notes what the fight did and asks where the quest stands; a fight in which the bot saw
@@ -3905,16 +4370,16 @@ impl Player {
         strike.swings += 1;
         self.last_swing = Some(since);
         let at = self.own_place().unwrap_or(place);
-        let Some(input_at) = InputPosition::from_metres(at.x, at.y, at.z) else {
-            return Ok(());
-        };
-        let yaw = yaw_toward(at, place);
-        let counter = self.input_counter;
-        self.input_counter = counter.wrapping_add(ATTACK_RECORDS);
-        send_input(
-            client,
-            &ClientInputMsg::attack(input_at, counter).looking([yaw, LEVEL_PITCH]),
-        )
+        self.swing([yaw_toward(at, place), LEVEL_PITCH]);
+        Ok(())
+    }
+
+    /// One light attack looking along `view` (yaw, pitch): the bot stands, faces it, and its
+    /// next two records press and let go of the attack key ([`ATTACK_FRAMES`]).
+    fn swing(&mut self, view: [f32; 2]) {
+        self.mover.halt();
+        self.mover.look(view);
+        self.mover.press(&ATTACK_FRAMES);
     }
 
     fn fight(
@@ -3935,7 +4400,8 @@ impl Player {
                 }
                 return Ok(());
             }
-            return self.walk_toward(client, own, place, distance, 0.0, since);
+            self.walk_toward(place, 0.0);
+            return Ok(());
         }
         let area = self.fight.as_ref().and_then(|fight| fight.area);
         let levels = self.fight.as_ref().and_then(|fight| fight.levels);
@@ -4000,7 +4466,7 @@ impl Player {
         if let Some(fight) = &mut self.fight {
             fight.saw_mobs = true;
         }
-        if self.close_and_swing(client, own, mob, since)?
+        if self.close_and_swing(own, mob, since)?
             && let Some(fight) = &mut self.fight
         {
             fight.swings += 1;
@@ -4013,7 +4479,6 @@ impl Player {
     /// [`SWING_INTERVAL`]; whether it swung.
     fn close_and_swing(
         &mut self,
-        client: &mut RepClient,
         own: Position,
         target: nw_messages::WorldPosition,
         since: Duration,
@@ -4025,7 +4490,7 @@ impl Player {
         };
         let distance = planar([own.x, own.y, own.z], [target.x, target.y]);
         if distance > REACH_M {
-            self.walk_toward(client, own, place, distance, STAND_OFF_M, since)?;
+            self.walk_toward(place, STAND_OFF_M);
             return Ok(false);
         }
         if self
@@ -4036,16 +4501,7 @@ impl Player {
         }
         self.last_swing = Some(since);
         let look = look_at_mob(own, place);
-        let Some(camera) = camera_at(look.camera) else {
-            return Ok(false);
-        };
-        let view = [look.yaw, look.pitch];
-        let counter = self.input_counter;
-        self.input_counter = counter.wrapping_add(ATTACK_RECORDS);
-        send_input(
-            client,
-            &ClientInputMsg::attack(camera, counter).looking(view),
-        )?;
+        self.swing([look.yaw, look.pitch]);
         Ok(true)
     }
 
@@ -4165,7 +4621,7 @@ impl Player {
                     },
                 );
             }
-            if self.close_and_swing(client, own, mob, since)?
+            if self.close_and_swing(own, mob, since)?
                 && let Some(target) = self
                     .match_play
                     .as_mut()
@@ -4243,7 +4699,8 @@ impl Player {
                 None => true,
             };
             play.last_wait_step = Some((since, east));
-            return self.step_east(client, if east { AFK_STEP_M } else { -AFK_STEP_M });
+            self.step_east(if east { AFK_STEP_M } else { -AFK_STEP_M });
+            return Ok(());
         }
         play.friends
             .retain(|_, found| since.saturating_sub(*found) < FRIEND_MEMORY);
@@ -4280,7 +4737,7 @@ impl Player {
             play.target = None;
             return Ok(());
         }
-        if self.close_and_swing(client, own, at, since)?
+        if self.close_and_swing(own, at, since)?
             && let Some(target) = self
                 .match_play
                 .as_mut()
@@ -4342,39 +4799,14 @@ impl Player {
                 kind: TRIGGER_KIND,
                 gatherable: None,
             };
-            self.interact(client, own_entity, request, &[])?;
+            self.interact(own_entity, request, &[])?;
         }
         Ok(())
     }
 
-    /// One walking step from `own` toward `place`, `distance` away, to `stop_m` short of it,
-    /// at most one each [`MOVE_INTERVAL`].
-    fn walk_toward(
-        &mut self,
-        client: &mut RepClient,
-        own: Position,
-        place: Position,
-        distance: f32,
-        stop_m: f32,
-        since: Duration,
-    ) -> Result<(), RepError> {
-        if self
-            .last_move
-            .is_some_and(|last| since.saturating_sub(last) < MOVE_INTERVAL)
-        {
-            return Ok(());
-        }
-        self.last_move = Some(since);
-        let length = (SPEED_MPS * MOVE_INTERVAL.as_secs_f32()).min(distance - stop_m);
-        let x = own.x + (place.x - own.x) / distance * length;
-        let y = own.y + (place.y - own.y) / distance * length;
-        let Some(position) = InputPosition::from_metres(x, y, place.z) else {
-            return Ok(());
-        };
-        // The server sends no own place for the bot's own moves: the bot stands where it sent
-        // itself.
-        self.teleported_to = Some(Position { x, y, z: place.z });
-        send_input(client, &ClientInputMsg::position(position))
+    /// The bot walks toward `place`, to `stop_m` short of it ([`Mover`]).
+    fn walk_toward(&mut self, place: Position, stop_m: f32) {
+        self.mover.go_to(place, stop_m);
     }
 
     fn end_quest(&mut self, verdict: Verdict) {
@@ -4526,6 +4958,44 @@ pub struct PlayData {
     /// Where the bot puts its attribute points, in order: each attribute and the points it
     /// takes at most above its base ([`attribute_plan`]).
     pub attribute_plan: Arc<[(u32, u32)]>,
+    /// How its body walks: the device and the grounds of the levels.
+    pub walking: Walking,
+    /// Retail's spawn group members of the slices of the content's retail tables: the cards the
+    /// bot sees are checked against them ([`crate::retail_compare`]).
+    pub retail_cards: Arc<RetailCards>,
+}
+
+/// How a bot's body walks ([`Mover`]): its input device, the grounds of the levels it comes
+/// into and the level it starts on.
+#[derive(Clone)]
+pub struct Walking {
+    /// The device whose input it sends.
+    pub device: InputDevice,
+    /// The grounds of the levels.
+    pub grounds: Arc<LevelGrounds>,
+    /// The level it logs in on.
+    pub level: String,
+}
+
+impl Walking {
+    /// The mover of a bot at its login, over the ground of its first level
+    /// ([`nw_sim_core::NoGround`] when it does not load: the server's corrections then
+    /// hold the body).
+    fn mover(&self) -> Mover {
+        Mover::new(self.device, self.grounds.or_none(&self.level))
+    }
+}
+
+/// Whether a bot plays no quest step this tick: a retail mode bot that is `down` (its own vitals
+/// at no health: at death's door or dead) waits until it gets up or respawns, as a player there
+/// does nothing (run 13, 2026-11-30: the soldier went down at 11:20:21 at 9283.9 3890.4 and the
+/// mystic at 11:46:18 at 9297.7 3892.3; standing there, each tried
+/// `99A_MSQ_12_01a_cinematicTrigger` and `99B_MSQ_02_IGCTriggerArea_GalahadCamp` three times,
+/// 5 s apart, and gave both quests up as broken). The count of tries starts again once it is up
+/// ([`Player::count_try`]). The game master mode keeps its bot up by its
+/// lines, and the activities wait in their own steps (a match's dead bot waits for its round).
+fn plays_no_step_while_down(game_master: bool, down: bool, phase: &Phase) -> bool {
+    !game_master && down && !matches!(phase, Phase::Activities | Phase::Done)
 }
 
 /// The attributes a soldier bot spends its points on, in order: the soldier's weapons scale
@@ -4582,6 +5052,8 @@ impl Player {
             achievements,
             arena,
             attribute_plan,
+            walking,
+            retail_cards,
         } = data;
         Self {
             world: WorldView::default(),
@@ -4593,7 +5065,7 @@ impl Player {
             heard: Vec::new(),
             phase: Phase::LeaveTutorial,
             setup_lines: if game_master_setup {
-                setup_lines(&settings.gm_start)
+                setup_lines(&settings.gm_start, settings.game_master)
             } else {
                 Vec::new()
             },
@@ -4614,12 +5086,11 @@ impl Player {
             rounds: 0,
             last_plan: None,
             same_plan: 0,
+            down_since_plan: false,
             actions: Vec::new(),
             plays: Vec::new(),
             last_swing: None,
-            last_move: None,
             last_chase: None,
-            input_counter: FIRST_INPUT_COUNTER,
             interaction: 0,
             activities: activities.into(),
             activities_first,
@@ -4645,13 +5116,30 @@ impl Player {
             activity_plays: Vec::new(),
             answers: Vec::new(),
             teleported_to: None,
+            mover: walking.mover(),
+            grounds: Arc::clone(&walking.grounds),
+            own_states: 0,
+            answers_taken: 0,
+            game_master: settings.game_master,
+            gm_lines: GmLines::default(),
+            refused_help: None,
+            activity_setup: false,
+            ground_level: None,
+            unstuck_asked: false,
+            stuck_on_way: None,
+            traveling: None,
+            dead_since: None,
+            watch: Watch::default(),
+            compare: Compare::default(),
+            retail_cards,
+            talk: None,
+            now: Duration::ZERO,
             entered_areas: Vec::new(),
             state_lines: Vec::new(),
             fight: None,
             strike: None,
             fought: None,
             swung_at: Vec::new(),
-            walker: None,
             courses,
             mount_reward_box,
             riding: false,
@@ -4736,6 +5224,10 @@ pub async fn run_play(
         outcome,
         quests: player.plays,
         activities: player.activity_plays,
+        findings: player.watch.take(),
+        gm_lines: player.gm_lines,
+        game_master: player.game_master,
+        retail: player.compare,
     })
 }
 
@@ -4793,6 +5285,76 @@ mod tests {
     use super::*;
 
     const OWN: u64 = 7;
+
+    /// An arena's `!god off` and the invitee's meeting are the duel's setup; its invite is not,
+    /// nor a game master line after it.
+    #[test]
+    fn an_activity_s_leading_game_master_lines_and_teleports_are_its_setup() {
+        use crate::activity::{gm_done, step};
+        let wait = Duration::from_secs(1);
+        let steps = vec![
+            gm_done("!god off".to_owned()),
+            step(
+                "meet",
+                vec![Act::Teleport([1.0, 2.0, 3.0]), Act::Pause(wait)],
+                Proof::Sent,
+                wait,
+            ),
+            step("wait for the other bot", Vec::new(), Proof::Sent, wait),
+            gm_done("!heal".to_owned()),
+        ];
+        assert_eq!(setup_steps(&steps), 2);
+        let mut running = RunningSteps::of_activity(steps);
+        assert!(running.in_setup());
+        running.next_step();
+        assert!(running.in_setup());
+        running.next_step();
+        assert!(!running.in_setup());
+        let quest_step = RunningSteps::of(vec![gm_done("!give 2hPickT5 1".to_owned())]);
+        assert!(!quest_step.in_setup(), "a quest step's line is help");
+    }
+
+    /// A plan whose only fresh step is a stop plays the steps it tried again: the stuck vine
+    /// of runs8 beside its hidden sibling.
+    #[test]
+    fn a_stop_beside_a_tried_gather_is_no_step_to_play() {
+        let stop = (
+            "hidden".to_owned(),
+            PlanStep::Broken("no place of the level carries POI tag T".to_owned()),
+        );
+        assert!(!any_playable(std::slice::from_ref(&stop)));
+        assert!(any_playable(&[stop, ("wait".to_owned(), PlanStep::Wait)]));
+        assert!(!any_playable(&[]));
+    }
+
+    #[test]
+    fn a_quest_whose_instance_needs_a_group_is_not_played_by_a_lone_bot() {
+        let why =
+            "activate game mode DungeonShatterMtn00: the activation answered NotEnoughMembers";
+        assert!(why.contains(NOT_ENOUGH_MEMBERS));
+        assert!(needs_group(why).starts_with(why));
+        assert!(needs_group(why).contains("MinGroupSize"));
+    }
+
+    #[test]
+    fn a_stuck_walk_says_where_it_stopped_and_how_far_short() {
+        let words = stuck_words(
+            Position {
+                x: 7293.78,
+                y: 3736.39,
+                z: 108.29,
+            },
+            Position {
+                x: 8480.6,
+                y: 3529.5,
+                z: 130.4,
+            },
+        );
+        assert_eq!(
+            words,
+            "the walk got stuck at 7293.8 3736.4 108.3, 1204.7 m short of 8480.6 3529.5 130.4"
+        );
+    }
 
     #[test]
     fn a_step_keeps_its_first_marks_while_an_act_waits_and_the_next_step_marks_again() {
@@ -4909,6 +5471,7 @@ mod tests {
             hold: Duration::ZERO,
             registration_timeout: Duration::ZERO,
             mutation: None,
+            game_master: true,
         };
         let data = PlayData {
             activities: Vec::new(),
@@ -4928,8 +5491,77 @@ mod tests {
             achievements: Arc::default(),
             arena: None,
             attribute_plan: Arc::from(Vec::new()),
+            walking: flat_walking(),
+            retail_cards: Arc::default(),
         };
         Player::new(&settings, data)
+    }
+
+    /// A retail bot ([`PlaySettings::game_master`] off) past its setup, on flat ground.
+    fn retail_player() -> Player {
+        let mut player = bare_player(&["Quest"]);
+        player.game_master = false;
+        player.phase = Phase::Done;
+        player.mover.server_place(Position {
+            x: 100.0,
+            y: 100.0,
+            z: FLAT_GROUND_M,
+        });
+        player
+    }
+
+    #[test]
+    fn a_retail_bot_sends_no_help_line_after_its_setup_and_asks_freely() {
+        let mut player = retail_player();
+        assert!(player.note_gm_line("!queststate Quest"), "an ask goes");
+        assert!(!player.note_gm_line("!give 2hPickT5 1"), "no item mid-run");
+        assert!(!player.note_gm_line("!god on"));
+        assert_eq!(player.refused_help.as_deref(), Some("!give 2hPickT5 1"));
+        assert_eq!(player.gm_lines.help_after_setup(), 0);
+        player.phase = Phase::Setup(0);
+        assert!(player.note_gm_line("!level 65"), "the setup may help");
+        let mut old = bare_player(&["Quest"]);
+        old.phase = Phase::Done;
+        assert!(
+            old.note_gm_line("!give 2hPickT5 1"),
+            "the game master mode helps"
+        );
+        assert_eq!(old.gm_lines.help_after_setup(), 1);
+    }
+
+    #[test]
+    fn a_retail_bot_walks_where_the_game_master_bot_teleports() {
+        let far = Position {
+            x: 400.0,
+            y: 100.0,
+            z: FLAT_GROUND_M,
+        };
+        let mut player = retail_player();
+        assert!(player.walks_instead_of_teleport(far));
+        assert_eq!(player.traveling, Some(far));
+        assert_eq!(player.mover.goal(), Some(far));
+        let mut old = bare_player(&["Quest"]);
+        old.phase = Phase::Done;
+        assert!(
+            !old.walks_instead_of_teleport(far),
+            "the game master bot teleports"
+        );
+    }
+
+    /// The test level of [`flat_walking`].
+    const FLAT_LEVEL: &str = "flat_test_level";
+    /// The flat ground's height, m.
+    const FLAT_GROUND_M: f32 = 10.0;
+
+    /// A keyboard bot over flat ground.
+    fn flat_walking() -> Walking {
+        let ground: Arc<dyn nw_sim_core::Ground + Send + Sync> =
+            Arc::new(nw_sim_core::test_support::FlatGround(FLAT_GROUND_M));
+        Walking {
+            device: InputDevice::Keys,
+            grounds: Arc::new(LevelGrounds::of_one(FLAT_LEVEL, (ground, 0.0))),
+            level: FLAT_LEVEL.to_owned(),
+        }
     }
 
     /// The test bots' instance level and its game mode.
@@ -5027,6 +5659,35 @@ mod tests {
         assert!(!player.take_entrance_retry(BUSY), "past the limit");
     }
 
+    /// A retail mode bot that is down plays no quest step, and the count of tries starts again
+    /// at the plan after it got up; a game master bot, the activities and a bot that is up play
+    /// on.
+    #[test]
+    fn a_down_bot_plays_no_step_and_its_next_plan_is_no_new_try() {
+        const PLAN: &str = "plan 99A_MSQ_12_01a_cinematicTrigger go 8920.0 4267.4 139.1";
+        let quest = Phase::Pause {
+            until: Duration::ZERO,
+            then: Ask::Plan,
+        };
+        assert!(plays_no_step_while_down(false, true, &quest));
+        assert!(!plays_no_step_while_down(true, true, &quest), "game master");
+        assert!(!plays_no_step_while_down(false, false, &quest), "up");
+        assert!(!plays_no_step_while_down(false, true, &Phase::Activities));
+        let mut player = retail_player();
+        player.count_try(PLAN.to_owned(), false);
+        player.count_try(PLAN.to_owned(), false);
+        assert_eq!(player.same_plan, 2, "the same plan again is a try");
+        player.down_since_plan = true;
+        player.count_try(PLAN.to_owned(), false);
+        assert_eq!(
+            player.same_plan, 1,
+            "the count starts again after it was down"
+        );
+        assert!(!player.down_since_plan);
+        player.count_try(PLAN.to_owned(), false);
+        assert_eq!(player.same_plan, 2);
+    }
+
     #[test]
     fn the_next_quest_tries_every_node_again() {
         // Live 2026-11-22 19:00-19:02: one run played `C10A_Q3_Revelation`, then
@@ -5106,12 +5767,23 @@ mod tests {
 
     #[test]
     fn the_setup_starts_each_gm_started_quest_after_the_bot_s_own_lines() {
-        let lines = setup_lines(&["12A_MSQ_09_ReturnRegent".to_owned()]);
+        let lines = setup_lines(&["12A_MSQ_09_ReturnRegent".to_owned()], true);
         let own_lines = SIM_LINES.len() + SAVED_SETUP_LINES.len();
         assert_eq!(&lines[..SIM_LINES.len()], SIM_LINES);
         assert_eq!(&lines[SIM_LINES.len()..own_lines], SAVED_SETUP_LINES);
         assert_eq!(lines[own_lines..], ["!quest 12A_MSQ_09_ReturnRegent"]);
-        assert_eq!(setup_lines(&[]).len(), own_lines);
+        assert_eq!(setup_lines(&[], true).len(), own_lines);
+        assert_eq!(
+            setup_lines(&[], false),
+            SAVED_SETUP_LINES,
+            "a retail bot takes real damage: no god mode, no heal"
+        );
+        let lines = setup_lines(&["!schedule Admiral2 2".to_owned()], true);
+        assert_eq!(
+            lines[own_lines..],
+            ["!schedule Admiral2 2"],
+            "a game master line goes as it is"
+        );
     }
 
     #[test]
@@ -5570,7 +6242,25 @@ mod tests {
                 station,
                 ingredients: vec![("PorkT1".to_owned(), 1), ("TimberT1".to_owned(), 2)],
                 missing: vec![("TimberT1".to_owned(), 2)],
+                unpaid_fee: None,
             })
+        );
+        let with_fee = plan_step(
+            &format!(
+                "plan c craft IngotT2 at 7000.0 3000.0 40.0 station {STATION} with OreT1 4 fee 1"
+            ),
+            header(),
+        )
+        .map(|(_, step)| step);
+        assert!(
+            matches!(
+                with_fee,
+                Some(PlanStep::Craft {
+                    unpaid_fee: Some(1),
+                    ..
+                })
+            ),
+            "{with_fee:?}"
         );
         assert_eq!(
             plan_step(
@@ -5653,6 +6343,23 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn a_storage_use_names_the_capital_id_as_retail() {
+        const PLAN_OBJECT: u64 = 0xe0f2_6061_7543_bb90;
+        const RETAIL_FACET: u64 = 0xe0f2_6061_7543_bb93;
+        let at = Position {
+            x: 7348.9,
+            y: 3740.3,
+            z: 0.0,
+        };
+        let steps = storage_use_steps(PLAN_OBJECT, at);
+        assert!(matches!(
+            steps[0].acts.last(),
+            Some(Act::Interact { request, .. })
+                if request.target_entity == RETAIL_FACET && request.target == [0; nw_messages::wire::RAW_ID_LEN]
+        ));
     }
 
     #[test]
@@ -6364,6 +7071,73 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_around_a_volume_middle_fights_on_the_floor_of_the_mob() {
+        // The game VM's `!questplan` answers of 2026-11-29 14:30:17Z and 14:31:03Z
+        // (`1625_0100_brimstoneundersiege`), the place the bot stood at and the mobs at the
+        // planned places.
+        const PLANS: [&str; 2] = [
+            "plan 1625_0100_d_02_02_GameEvent_DefendEncounter kill Legion_AxeThrower_M-F_62_Spawn 1 \
+             at 7458.3 7101.8 199.4 placed within 50.0 around 7497.8 7116.5 187.6",
+            "plan 1625_0100_d_02_02_GameEvent_DefendEncounter kill Legion_Sagittarii_62_Spawn 1 \
+             at 7454.6 7098.4 197.9 placed within 50.0 around 7497.8 7116.5 187.6",
+        ];
+        const MOB: u64 = 1;
+        let from = [7466.8, 7107.4, 195.3];
+        for line in PLANS {
+            let Some((
+                _,
+                PlanStep::Kill {
+                    at,
+                    within,
+                    around,
+                    levels,
+                    ..
+                },
+            )) = plan_step(line, header())
+            else {
+                panic!("a kill step: {line}");
+            };
+            let middle = around.expect("a volume middle");
+            assert!(
+                !on_area_floor(within.map(|radius_m| (middle, radius_m)), levels, at.z),
+                "the cause: the mob is off the floor of the volume middle"
+            );
+            let area = kill_fight_area(at, within, around);
+            assert_eq!(area, Some((Position { z: at.z, ..middle }, 50.0)));
+            let mob = nw_messages::WorldPosition::from_metres(at.x, at.y, at.z).expect("place");
+            assert_eq!(
+                fight_target(
+                    &[(MOB, mob)],
+                    |_| None,
+                    |_| false,
+                    (area, levels),
+                    None,
+                    from
+                )
+                .map(|(entity, _)| entity),
+                Some(MOB),
+                "{line}"
+            );
+            assert!(stays_in_fight_area(
+                area,
+                levels,
+                Some(Position {
+                    x: from[0],
+                    y: from[1],
+                    z: from[2]
+                })
+            ));
+        }
+        let at = Position {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        assert_eq!(kill_fight_area(at, None, None), None, "no radius, no area");
+        assert_eq!(kill_fight_area(at, Some(9.0), None), Some((at, 9.0)));
+    }
+
+    #[test]
     fn a_fight_whose_hits_land_and_whose_mob_lives_goes_on() {
         // More rounds than the four extensions of the first fight rule (105 s): the Cutlass
         // Keys admiral takes some 13 minutes of the bot's hits.
@@ -6553,6 +7327,10 @@ mod tests {
         let report = PlayReport {
             outcome: RepOutcome::default(),
             activities: Vec::new(),
+            findings: Vec::new(),
+            gm_lines: GmLines::default(),
+            game_master: true,
+            retail: Compare::default(),
             quests: vec![
                 QuestPlay {
                     quest: "A".to_owned(),

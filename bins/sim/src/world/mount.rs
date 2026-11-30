@@ -1333,6 +1333,7 @@ mod tests {
     use nw_content::mounts::{MountMovement, SurfaceSpeeds};
 
     use super::*;
+    use crate::world::gear::ItemReason;
 
     /// `Mount_MTX_5_lion_basic`.
     const LION_BASIC: u32 = 0x0c13_84ae;
@@ -2070,9 +2071,9 @@ mod tests {
                 .expect("gear");
             gear.renew(
                 kits.item(GRUEL).expect("gruel"),
-                RATIONS,
-                slot::QUICK_SLOTS[2],
+                (RATIONS, slot::QUICK_SLOTS[2]),
                 0,
+                ItemReason::GmGive,
             );
             world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
             world.start_quest(PLAYER, FOOD_QUEST, NOW).expect("start");

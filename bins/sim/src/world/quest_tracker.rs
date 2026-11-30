@@ -379,6 +379,14 @@ impl QuestTracker {
             .extend(std::iter::repeat_n(without, ABANDON_REPEATS));
     }
 
+    /// Takes objective `objective` (its id) off the finished list, for a GM reset: the lists sent
+    /// from now on do not name it as finished. The client keeps the finished entry it had until
+    /// its next login.
+    pub(super) fn forget(&mut self, objective: &str) {
+        let instance = instance_of(objective, self.player);
+        self.completed.retain(|done| *done != instance);
+    }
+
     /// The next state to send, one per bundle.
     pub(super) fn take_change(&mut self) -> Option<ObjectivesState> {
         self.pending.pop_front()

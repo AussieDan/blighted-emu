@@ -37,6 +37,7 @@ use nw_messages::{
 };
 use uuid::Uuid;
 
+use super::gear::ItemReason;
 use super::{Player, SimWorld, send_now};
 
 /// How often a player's held items are scanned for new skins (an engine timing, not a game
@@ -663,7 +664,7 @@ impl SimWorld {
             // Retail `Hive_Dye` 232.245 s: the dye stacks and the slots they left empty went
             // out with a craft's sync reason.
             for (bag_slot, quantity) in takes {
-                gear.take_from_slot_as(bag_slot, quantity, SYNC_CRAFT_USED);
+                gear.take_from_slot_as(bag_slot, (quantity, SYNC_CRAFT_USED), ItemReason::Use);
             }
         }
         let mut messages = Vec::new();
@@ -806,7 +807,7 @@ mod tests {
             join(&mut world, 1, 0.0);
             let kits = kits();
             let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-            assert!(gear.add(kits.item(FLINT).expect("flint"), FLINTS));
+            assert!(gear.add(kits.item(FLINT).expect("flint"), FLINTS, ItemReason::GmGive));
             let entity = world.by_connection[&connection(1)];
             world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
             world

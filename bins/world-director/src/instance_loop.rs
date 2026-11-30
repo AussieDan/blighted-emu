@@ -367,7 +367,15 @@ impl InstanceLoop {
             }
         };
         link.instances.sync(running.into_iter());
+        let late = link.instances.late_members(&wars, |instance| {
+            self.instances
+                .get(&instance)
+                .map(|open| open.members.clone())
+        });
         let openings = link.instances.due(&wars, &link.forts, unix_ms());
+        for (instance, character) in late {
+            self.admit_late_member(instance, character);
+        }
         for opening in openings {
             self.open_war(opening, sims);
         }
@@ -418,6 +426,19 @@ impl InstanceLoop {
                     ok,
                 })
                 .await;
+        });
+    }
+
+    /// `character` came onto the roster of the war that `instance` runs after its opening: the
+    /// instance takes it too, as the open-world sim invites every player of the roster.
+    fn admit_late_member(&mut self, instance: Uuid, character: Uuid) {
+        let Some(open) = self.instances.add_member(instance, character) else {
+            return;
+        };
+        tracing::info!(%instance, %character, "war roster member admitted after the opening");
+        let (bus, world_id, events) = (self.bus.clone(), self.world_id, self.events.clone());
+        tokio::spawn(async move {
+            admit_on_sim(&bus, world_id, &events, &open, character).await;
         });
     }
 
@@ -573,29 +594,13 @@ impl InstanceLoop {
                 let (bus, world_id, events) =
                     (self.bus.clone(), self.world_id, self.events.clone());
                 tokio::spawn(async move {
-                    let command = InstanceCommand::Admit {
-                        instance: open.id,
-                        character,
-                    };
-                    let reply = match bus
-                        .publish(subject::sim_instance(world_id, &open.sim.id), &command)
-                        .await
-                    {
-                        Ok(()) => granted(&open, false),
-                        Err(error) => {
-                            tracing::warn!(%error, instance = %open.id, %character, "instance member not sent");
-                            // The loop may have stopped; then the member no longer matters.
-                            let _ = events
-                                .send(InstanceEvent::AdmitFailed {
-                                    instance: open.id,
-                                    character,
-                                })
-                                .await;
-                            // Inferred: the sim never heard of the member, so the entrance
-                            // answers as for a failed opening (`EntranceActivationFailure`).
-                            InstanceReply::Refused {
-                                reason: InstanceRefusal::OpenFailed,
-                            }
+                    let reply = if admit_on_sim(&bus, world_id, &events, &open, character).await {
+                        granted(&open, false)
+                    } else {
+                        // Inferred: the sim never heard of the member, so the entrance answers
+                        // as for a failed opening (`EntranceActivationFailure`).
+                        InstanceReply::Refused {
+                            reason: InstanceRefusal::OpenFailed,
                         }
                     };
                     answer(&bus, &request, &reply).await;
@@ -842,6 +847,38 @@ fn running(free: Vec<SimSlot>, stopped: &HashSet<BusId>) -> Vec<SimSlot> {
 }
 
 /// Asks the sim of `open` to run it (within `timeout`); whether it does.
+/// Tells the sim of `open` that `character` may enter it; whether the command went out. A command
+/// that did not go out takes the member off the instance again ([`InstanceEvent::AdmitFailed`]).
+async fn admit_on_sim(
+    bus: &Bus,
+    world_id: Uuid,
+    events: &mpsc::Sender<InstanceEvent>,
+    open: &OpenInstance,
+    character: Uuid,
+) -> bool {
+    let command = InstanceCommand::Admit {
+        instance: open.id,
+        character,
+    };
+    match bus
+        .publish(subject::sim_instance(world_id, &open.sim.id), &command)
+        .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, instance = %open.id, %character, "instance member not sent");
+            // The loop may have stopped; then the member no longer matters.
+            let _ = events
+                .send(InstanceEvent::AdmitFailed {
+                    instance: open.id,
+                    character,
+                })
+                .await;
+            false
+        }
+    }
+}
+
 async fn open_on_sim(
     bus: &Bus,
     world_id: Uuid,

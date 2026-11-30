@@ -20,6 +20,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::character_save::{CharacterSave, save_characters_in};
 use crate::error::DbError;
 use crate::items::{SavedItemRolls, dye_column};
 
@@ -474,8 +475,8 @@ pub struct TradeSide {
     pub character: Uuid,
     /// Coins it gave, hundredths.
     pub coins: u64,
-    /// Items it gave: id and quantity.
-    pub items: Vec<(String, u32)>,
+    /// Items it gave: id, quantity and the stack's own values.
+    pub items: Vec<(String, u32, SavedItemRolls)>,
 }
 
 /// The columns of an order row.
@@ -681,20 +682,30 @@ async fn audit(
     other: Option<Uuid>,
     order: Option<Uuid>,
     coins: i64,
-    item: Option<(&str, i32)>,
+    item: Option<(&str, i32, &SavedItemRolls)>,
 ) -> Result<(), DbError> {
+    let rolls = item.map(|(_, _, rolls)| rolls.clone()).unwrap_or_default();
+    let (gear_score, durability) = rolls.numbers();
     sqlx::query(
         "INSERT INTO economy_audit \
-         (kind, character_id, other_character_id, contract_id, coins, item_id, quantity) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         (kind, character_id, other_character_id, contract_id, coins, item_id, quantity, \
+          gear_score, durability, perks, bound, dye, appearance, skin_dye) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(kind)
     .bind(character)
     .bind(other)
     .bind(order)
     .bind(coins)
-    .bind(item.map(|(item, _)| item))
-    .bind(item.map_or(0, |(_, quantity)| quantity))
+    .bind(item.map(|(item, _, _)| item))
+    .bind(item.map_or(0, |(_, quantity, _)| quantity))
+    .bind(gear_score)
+    .bind(durability)
+    .bind(&rolls.perks)
+    .bind(rolls.bound)
+    .bind(dye_column(rolls.dye))
+    .bind(i64::from(rolls.appearance))
+    .bind(dye_column(rolls.skin_dye))
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -786,7 +797,9 @@ fn order_units(order: &Order, units: u32) -> Result<(u64, Option<(String, u32)>)
 }
 
 /// Posts `order`. The sim took the items of a sell order, or the price of a buy order, and the
-/// posting fee from the creator before.
+/// posting fee from the creator before; `creator` is the creator's whole state after that take,
+/// stored in the post's transaction ([`CharacterSave`]), so the take and the order are stored
+/// together or not at all.
 ///
 /// # Errors
 ///
@@ -795,13 +808,15 @@ fn order_units(order: &Order, units: u32) -> Result<(u64, Option<(String, u32)>)
 pub async fn post_order(
     world: &PgPool,
     order: &NewOrder,
+    creator: Option<&CharacterSave>,
 ) -> Result<Result<Order, OrderRefusal>, DbError> {
-    with_retries!(try_post_order(world, order))
+    with_retries!(try_post_order(world, order, creator))
 }
 
 async fn try_post_order(
     world: &PgPool,
     order: &NewOrder,
+    creator: Option<&CharacterSave>,
 ) -> Result<Result<Order, OrderRefusal>, DbError> {
     let mut transaction = serializable(world).await?;
     let open: i64 = sqlx::query_scalar(
@@ -870,11 +885,16 @@ async fn try_post_order(
         None,
         Some(order.id),
         -signed(paid, "coins")?,
-        items
-            .as_ref()
-            .map(|(item, quantity)| (item.as_str(), -i32::try_from(*quantity).unwrap_or(i32::MAX))),
+        items.as_ref().map(|(item, quantity)| {
+            (
+                item.as_str(),
+                -i32::try_from(*quantity).unwrap_or(i32::MAX),
+                &order.item.rolls,
+            )
+        }),
     )
     .await?;
+    save_characters_in(&mut transaction, creator.map_or(&[], std::slice::from_ref)).await?;
     transaction.commit().await?;
     Ok(Ok(posted))
 }
@@ -887,7 +907,9 @@ async fn try_post_order(
 /// buyer and the seller to a buy order paid 2.35 % for one character and 5 % for the other, 4 of
 /// 4; each sell order's creator got 95 %, 2 of 2). What each side gets waits as deliveries
 /// ([`take_deliveries`]). The buyer of a sell order gets the order's stack; the creator of a buy
-/// order gets the stack the seller gave, with its own values `given`.
+/// order gets the stack the seller gave, with its own values `given`. `completer_save` is the
+/// completer's whole state after it paid or gave, stored in the completion's transaction
+/// ([`CharacterSave`]).
 ///
 /// # Errors
 ///
@@ -904,7 +926,7 @@ pub async fn complete_order(
     units: u32,
     completer_rate: f64,
     request: Uuid,
-    given: &SavedItemRolls,
+    (given, completer_save): (&SavedItemRolls, Option<&CharacterSave>),
     now_ms: u64,
 ) -> Result<Result<Completed, OrderRefusal>, DbError> {
     with_retries!(try_complete_order(
@@ -914,7 +936,7 @@ pub async fn complete_order(
         units,
         completer_rate,
         request,
-        given,
+        (given, completer_save),
         now_ms
     ))
 }
@@ -927,7 +949,7 @@ async fn try_complete_order(
     units: u32,
     completer_rate: f64,
     request: Uuid,
-    given: &SavedItemRolls,
+    (given, completer_save): (&SavedItemRolls, Option<&CharacterSave>),
     now_ms: u64,
 ) -> Result<Result<Completed, OrderRefusal>, DbError> {
     let mut transaction = serializable(world).await?;
@@ -1033,9 +1055,9 @@ async fn try_complete_order(
     };
     deliver(&mut transaction, &creator_gets).await?;
     deliver(&mut transaction, &completer_gets).await?;
-    let completer_items = match stored.kind {
-        OrderKind::Sell => signed_units,
-        OrderKind::Buy => -signed_units,
+    let (completer_items, completer_rolls) = match stored.kind {
+        OrderKind::Sell => (signed_units, stored.item.stack_rolls()),
+        OrderKind::Buy => (-signed_units, given.clone()),
     };
     audit(
         &mut transaction,
@@ -1044,7 +1066,12 @@ async fn try_complete_order(
         Some(stored.creator),
         Some(order),
         completer_coins,
-        Some((item.0.as_str(), completer_items)),
+        Some((item.0.as_str(), completer_items, &completer_rolls)),
+    )
+    .await?;
+    save_characters_in(
+        &mut transaction,
+        completer_save.map_or(&[], std::slice::from_ref),
     )
     .await?;
     transaction.commit().await?;
@@ -1376,7 +1403,11 @@ async fn try_take_deliveries(
             delivery.order,
             signed(delivery.coins, "coins")?,
             delivery.item.as_ref().map(|(item, quantity)| {
-                (item.as_str(), i32::try_from(*quantity).unwrap_or(i32::MAX))
+                (
+                    item.as_str(),
+                    i32::try_from(*quantity).unwrap_or(i32::MAX),
+                    &delivery.rolls,
+                )
             }),
         )
         .await?;
@@ -1404,7 +1435,11 @@ pub async fn return_deliveries(world: &PgPool, deliveries: &[Delivery]) -> Resul
             delivery.order,
             -signed(delivery.coins, "coins")?,
             delivery.item.as_ref().map(|(item, quantity)| {
-                (item.as_str(), -i32::try_from(*quantity).unwrap_or(i32::MAX))
+                (
+                    item.as_str(),
+                    -i32::try_from(*quantity).unwrap_or(i32::MAX),
+                    &delivery.rolls,
+                )
             }),
         )
         .await?;
@@ -1430,17 +1465,22 @@ pub async fn owe_deliveries(world: &PgPool, deliveries: &[Delivery]) -> Result<(
     Ok(())
 }
 
-/// Writes the audit rows of one player trade: what each side gave the other.
+/// Writes one player trade in one transaction: the whole state of both characters after it
+/// (`saves`, [`CharacterSave`]) and the audit rows of what each side gave the other. Before,
+/// the two characters' saves and the audit were three transactions: a sim that stopped between
+/// them could lose or double the stacks.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Database`] when PostgreSQL fails (no row is stored).
+/// Returns [`DbError::Database`] when PostgreSQL fails (no row is stored) and
+/// [`DbError::NoSuchCharacter`] for a save of a character the world does not have.
 pub async fn record_trade(
     world: &PgPool,
-    first: &TradeSide,
-    second: &TradeSide,
+    (first, second): (&TradeSide, &TradeSide),
+    saves: &[CharacterSave],
 ) -> Result<(), DbError> {
     let mut transaction = world.begin().await?;
+    save_characters_in(&mut transaction, saves).await?;
     for (giver, taker) in [(first, second), (second, first)] {
         audit(
             &mut transaction,
@@ -1452,7 +1492,7 @@ pub async fn record_trade(
             None,
         )
         .await?;
-        for (item, quantity) in &giver.items {
+        for (item, quantity, rolls) in &giver.items {
             audit(
                 &mut transaction,
                 AUDIT_TRADE,
@@ -1460,7 +1500,7 @@ pub async fn record_trade(
                 Some(taker.character),
                 None,
                 0,
-                Some((item.as_str(), -int(*quantity, "quantity")?)),
+                Some((item.as_str(), -int(*quantity, "quantity")?, rolls)),
             )
             .await?;
         }
@@ -1655,7 +1695,7 @@ mod infra_tests {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let seller = character(pool, "Seller").await;
             let buyer = character(pool, "Buyer").await;
-            let posted = post_order(pool, &order(OrderKind::Sell, seller, 2))
+            let posted = post_order(pool, &order(OrderKind::Sell, seller, 2), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -1684,7 +1724,7 @@ mod infra_tests {
                 2,
                 RATE,
                 Uuid::new_v4(),
-                &SavedItemRolls::default(),
+                (&SavedItemRolls::default(), None),
                 NOW_MS,
             )
             .await
@@ -1699,7 +1739,7 @@ mod infra_tests {
                 1,
                 RATE,
                 Uuid::new_v4(),
-                &SavedItemRolls::default(),
+                (&SavedItemRolls::default(), None),
                 NOW_MS,
             )
             .await
@@ -1758,7 +1798,7 @@ mod infra_tests {
                 gear_score: None,
                 ..posted_rolls.clone()
             };
-            let posted = post_order(pool, &sell)
+            let posted = post_order(pool, &sell, None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -1769,14 +1809,14 @@ mod infra_tests {
                 1,
                 RATE,
                 Uuid::new_v4(),
-                &given,
+                (&given, None),
                 NOW_MS,
             )
             .await
             .expect("complete")
             .expect("completed");
             let buyer_gets = take_deliveries(pool, &[buyer]).await.expect("take");
-            let buy = post_order(pool, &order(OrderKind::Buy, buyer, 1))
+            let buy = post_order(pool, &order(OrderKind::Buy, buyer, 1), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -1787,7 +1827,7 @@ mod infra_tests {
                 1,
                 RATE,
                 Uuid::new_v4(),
-                &given,
+                (&given, None),
                 NOW_MS,
             )
             .await
@@ -1800,6 +1840,7 @@ mod infra_tests {
                     id: Uuid::new_v4(),
                     ..sell.clone()
                 },
+                None,
             )
             .await
             .expect("post")
@@ -1886,7 +1927,7 @@ mod infra_tests {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let seller = character(pool, "Seller").await;
             let buyer = character(pool, "Buyer").await;
-            let posted = post_order(pool, &order(OrderKind::Sell, seller, STACK))
+            let posted = post_order(pool, &order(OrderKind::Sell, seller, STACK), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -1897,7 +1938,7 @@ mod infra_tests {
                 FIRST_BUY,
                 BUYER_RATE,
                 Uuid::new_v4(),
-                &SavedItemRolls::default(),
+                (&SavedItemRolls::default(), None),
                 NOW_MS,
             )
             .await
@@ -1919,7 +1960,7 @@ mod infra_tests {
                 STACK - FIRST_BUY,
                 BUYER_RATE,
                 Uuid::new_v4(),
-                &SavedItemRolls::default(),
+                (&SavedItemRolls::default(), None),
                 NOW_MS,
             )
             .await
@@ -1994,7 +2035,7 @@ mod infra_tests {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let creator = character(pool, "Wanting").await;
             let seller = character(pool, "Having").await;
-            let buy = post_order(pool, &order(OrderKind::Buy, creator, STACK))
+            let buy = post_order(pool, &order(OrderKind::Buy, creator, STACK), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -2006,7 +2047,7 @@ mod infra_tests {
                     units,
                     RATE,
                     Uuid::new_v4(),
-                    &SavedItemRolls::default(),
+                    (&SavedItemRolls::default(), None),
                     NOW_MS,
                 )
                 .await
@@ -2015,7 +2056,7 @@ mod infra_tests {
             }
             let creator_gets = take_deliveries(pool, &[creator]).await.expect("take");
             let seller_gets = take_deliveries(pool, &[seller]).await.expect("take");
-            let sell = post_order(pool, &order(OrderKind::Sell, creator, STACK))
+            let sell = post_order(pool, &order(OrderKind::Sell, creator, STACK), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -2026,7 +2067,7 @@ mod infra_tests {
                 FIRST_SALE,
                 RATE,
                 Uuid::new_v4(),
-                &SavedItemRolls::default(),
+                (&SavedItemRolls::default(), None),
                 NOW_MS,
             )
             .await
@@ -2066,7 +2107,7 @@ mod infra_tests {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let creator = character(pool, "Creator").await;
             let other = character(pool, "Other").await;
-            let buy = post_order(pool, &order(OrderKind::Buy, creator, 3))
+            let buy = post_order(pool, &order(OrderKind::Buy, creator, 3), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -2078,7 +2119,7 @@ mod infra_tests {
                 .expect("cancel")
                 .expect("canceled");
             let refund = take_deliveries(pool, &[creator]).await.expect("take");
-            post_order(pool, &order(OrderKind::Sell, creator, 4))
+            post_order(pool, &order(OrderKind::Sell, creator, 4), None)
                 .await
                 .expect("post")
                 .expect("posted");
@@ -2104,13 +2145,13 @@ mod infra_tests {
             let creator = character(pool, "Busy").await;
             let mut first = order(OrderKind::Sell, creator, 1);
             first.max_open = 1;
-            post_order(pool, &first)
+            post_order(pool, &first, None)
                 .await
                 .expect("post")
                 .expect("posted");
             let mut second = order(OrderKind::Sell, creator, 1);
             second.max_open = 1;
-            post_order(pool, &second).await.expect("post")
+            post_order(pool, &second, None).await.expect("post")
         })
         .await;
         assert_eq!(refused, Err(OrderRefusal::TooManyOrders));
@@ -2161,6 +2202,180 @@ mod infra_tests {
             results.4,
             Some(None),
             "a released first purchase leaves no row"
+        );
+    }
+
+    /// The whole state of `character` with `coins` and one `quantity` stack of `item` in bag
+    /// slot 0, taken at `taken_at_ms`.
+    fn state(
+        character: Uuid,
+        coins: u64,
+        item: &str,
+        quantity: u32,
+        taken_at_ms: u64,
+    ) -> CharacterSave {
+        CharacterSave {
+            character,
+            items: vec![crate::SavedItem {
+                item_id: item.to_owned(),
+                quantity,
+                place: crate::SavedPlace::Bag(0),
+                instance: None,
+                locked: false,
+                rolls: SavedItemRolls::default(),
+            }],
+            inventory: crate::SavedInventory::default(),
+            progression: crate::SavedProgression {
+                coins,
+                ..crate::SavedProgression::default()
+            },
+            taken_at_ms,
+        }
+    }
+
+    /// The coins and the first stack of `character` as stored.
+    async fn stored(pool: &PgPool, character: Uuid) -> (u64, Option<(String, u32)>) {
+        let coins = crate::character_progression(pool, character)
+            .await
+            .expect("progression")
+            .map_or(0, |progression| progression.coins);
+        let item = crate::character_items(pool, character)
+            .await
+            .expect("items")
+            .and_then(|items| items.into_iter().next())
+            .map(|item| (item.item_id, item.quantity));
+        (coins, item)
+    }
+
+    /// Anti-cheat notes 2026-11-28: a player trade stores both characters with its audit rows
+    /// in one transaction; a state taken before the stored one changes nothing.
+    #[tokio::test]
+    async fn a_trade_stores_both_characters_with_its_audit_in_one_transaction() {
+        const GIVEN: u64 = 500;
+        const ORE: &str = "IronOreT1";
+        let rolled = SavedItemRolls {
+            gear_score: Some(500),
+            perks: Some(vec!["PerkID_Test".to_owned()]),
+            ..SavedItemRolls::default()
+        };
+        let (first, second, audits, stale, audited) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let giver = character(pool, "Giver").await;
+            let taker = character(pool, "Taker").await;
+            let gives = TradeSide {
+                character: giver,
+                coins: GIVEN,
+                items: Vec::new(),
+            };
+            let takes = TradeSide {
+                character: taker,
+                coins: 0,
+                items: vec![(ORE.to_owned(), 3, rolled.clone())],
+            };
+            record_trade(
+                pool,
+                (&gives, &takes),
+                &[
+                    state(giver, PRICE - GIVEN, ORE, 3, NOW_MS),
+                    state(taker, GIVEN, "WoodT1", 1, NOW_MS),
+                ],
+            )
+            .await
+            .expect("trade");
+            let audits: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM economy_audit WHERE kind = $1")
+                    .bind(AUDIT_TRADE)
+                    .fetch_one(pool)
+                    .await
+                    .expect("audits");
+            let first = stored(pool, giver).await;
+            let second = stored(pool, taker).await;
+            record_trade(
+                pool,
+                (&gives, &takes),
+                &[state(giver, PRICE, ORE, 9, NOW_MS - 1)],
+            )
+            .await
+            .expect("older trade");
+            let audited: Vec<SavedItemRolls> = crate::economy_rows(pool, taker, None, 10)
+                .await
+                .expect("rows")
+                .into_iter()
+                .filter(|row| row.item.as_deref() == Some(ORE))
+                .map(|row| row.rolls)
+                .collect();
+            (first, second, audits, stored(pool, giver).await, audited)
+        })
+        .await;
+        assert_eq!(
+            audited,
+            [rolled.clone(), rolled],
+            "each audit row of the stack keeps its own values (migration 0053)"
+        );
+        assert_eq!(first, (PRICE - GIVEN, Some((ORE.to_owned(), 3))));
+        assert_eq!(second, (GIVEN, Some(("WoodT1".to_owned(), 1))));
+        assert_eq!(
+            audits, 3,
+            "the coins of one side, the coins and the stack of the other"
+        );
+        assert_eq!(stale, first, "an older state changes nothing");
+    }
+
+    /// A completion stores the completer's state after its payment in the completion's
+    /// transaction; a refused completion stores none of it.
+    #[tokio::test]
+    async fn a_completion_stores_the_completer_with_the_order_and_a_refusal_stores_nothing() {
+        let (paid, refused) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let seller = character(pool, "Seller").await;
+            let buyer = character(pool, "Buyer").await;
+            let posted = post_order(
+                pool,
+                &order(OrderKind::Sell, seller, 1),
+                Some(&state(seller, 0, "WoodT1", 1, NOW_MS)),
+            )
+            .await
+            .expect("post")
+            .expect("posted");
+            let after_payment = state(buyer, PRICE, "WoodT1", 1, NOW_MS);
+            complete_order(
+                pool,
+                posted.id,
+                buyer,
+                1,
+                RATE,
+                Uuid::new_v4(),
+                (&SavedItemRolls::default(), Some(&after_payment)),
+                NOW_MS,
+            )
+            .await
+            .expect("complete")
+            .expect("completed");
+            let paid = stored(pool, buyer).await;
+            let own = complete_order(
+                pool,
+                posted.id,
+                seller,
+                1,
+                RATE,
+                Uuid::new_v4(),
+                (
+                    &SavedItemRolls::default(),
+                    Some(&state(seller, PRICE * 2, "WoodT1", 7, NOW_MS + 1)),
+                ),
+                NOW_MS + 1,
+            )
+            .await
+            .expect("complete");
+            assert!(own.is_err(), "the order is done");
+            (paid, stored(pool, seller).await)
+        })
+        .await;
+        assert_eq!(paid, (PRICE, Some(("WoodT1".to_owned(), 1))));
+        assert_eq!(
+            refused,
+            (0, Some(("WoodT1".to_owned(), 1))),
+            "the post's state"
         );
     }
 }

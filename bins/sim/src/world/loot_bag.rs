@@ -41,7 +41,7 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
-use super::gear::{BagEntry, unix_ns};
+use super::gear::{BagEntry, ItemReason, unix_ns};
 use super::slots::Slot;
 use super::statics::interactor_target;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
@@ -1036,6 +1036,31 @@ impl SimWorld {
         }
     }
 
+    /// The loot tags of the territories player `number` is in (their `LootTags`; an area the
+    /// client named counts as its territory), which a kill's loot roll holds. Observed: Valoth's
+    /// boots (`CRX_MB_Boots_TempestPriest`) are a bucket item of tags `FTUE_TempestPriest` and
+    /// `Monarchs` (or `Windsward`), all of which a roll must hold; the retail kill dropped them
+    /// (`own/Valoth Retail Fight`, video 82 s), so its roll held one of those two; only the
+    /// `LootTags` of territory 12 (`Monarchs`) and 6 (`Windsward`) name them. Before, no kill
+    /// roll held a territory's tag, and no Valoth dropped his boots.
+    pub(super) fn territory_loot_tags(&mut self, number: u64) -> Vec<String> {
+        let Some(player) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<Player>(entity))
+        else {
+            return Vec::new();
+        };
+        let mut ids = player.territories.clone();
+        ids.extend(
+            super::player_territories(&self.content, &player.territories)
+                .into_iter()
+                .filter_map(|territory| u16::try_from(territory).ok()),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        self.content.fishing.territory_tags(&ids)
+    }
+
     /// Mob `mob` drops player `killer`'s loot bag at its corpse at `now_ms`: the roll of its
     /// loot table at its type's `LootDropChance` ([`nw_content::loot::MobLoot`]; every kill of
     /// a mob type with a table drops a bag, loot note) for the player, less the items its loot
@@ -1062,8 +1087,10 @@ impl SimWorld {
         let rolled = match drop {
             Some(drop) => {
                 let reached = self.reached_loot_limits(killer);
-                // A mutated instance adds its loot tags and its injected creature tables.
-                let tags = self.mutation_loot_tags(&drop.tags);
+                // A mutated instance adds its loot tags and its injected creature tables; the
+                // killer's territories add theirs.
+                let mut tags = self.mutation_loot_tags(&drop.tags);
+                tags.extend(self.territory_loot_tags(killer));
                 // The killer's held effects add their luck (`GlobalRollMod`) and loot tags.
                 let bonuses = self.loot_bonuses(killer, &tags, None);
                 let context = LootContext {
@@ -1224,7 +1251,7 @@ impl SimWorld {
             taken,
             storage_emptied(version),
         ]);
-        self.give_drops(number, items, SYNC_MOVED, now_ms);
+        self.give_drops(number, items, (SYNC_MOVED, ItemReason::Loot), now_ms);
     }
 
     /// The loot tracker entries whose reset time came at server time `server_ms` leave their
@@ -1271,6 +1298,32 @@ mod tests {
 
     fn pork() -> Vec<(String, u32)> {
         vec![("PorkT1".to_owned(), 2)]
+    }
+
+    /// A kill's roll holds the loot tags of the killer's territories: in Monarch's Bluffs
+    /// (territory 12), `Monarchs`, which Valoth's boots need; outside every territory, none.
+    #[test]
+    fn a_kill_roll_holds_the_killer_s_territory_tags() {
+        use crate::world::tests::{
+            NOW as WORLD_NOW, SERVER_TIME, admit_at, table, world_with_spawns,
+        };
+        const PLAYER: u64 = 1;
+        const MONARCHS_BLUFFS: u16 = 12;
+        let bundle = nw_content::bundle::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("bundle");
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(crate::player_content::PlayerContent {
+            fishing: nw_content::fishing::FishingRules::from_tables(&bundle.tables),
+            ..(*world.content).clone()
+        });
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world
+            .admit(&admit_at(PLAYER, 100.0, true), WORLD_NOW, SERVER_TIME)
+            .expect("admit");
+        assert!(world.territory_loot_tags(PLAYER).is_empty(), "no territory");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.territory_changed(entity, MONARCHS_BLUFFS, true);
+        assert_eq!(world.territory_loot_tags(PLAYER), ["Monarchs"]);
     }
 
     fn encoded(group: BundleGroup) -> Vec<u8> {

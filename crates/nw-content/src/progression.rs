@@ -44,7 +44,25 @@ pub enum MasteryKind {
     /// the balance, at most its rank 0 `MaximumInfluence` (Observed, content bundle 25810808:
     /// 2,500 for `AzothCurrency`), and no gain ranks it up.
     Currency,
+    /// A faction's reputation (`ProgressionType` `FactionReputation`, `AutoRankUp` false): its
+    /// points never start again at a rank, a gain stops at the `MaximumInfluence` of the rank it
+    /// has, and only a quest's `ProgressionReward` raises its rank. Observed, retail
+    /// `98_c_01_theapostate`: `Covenant` stood at rank 0 with 3,000 points until the quest end
+    /// at 932.816 s set rank 1 with the points unchanged; `98_c_01b_fenredemption`: rank 1 from
+    /// 5,047 points to 11,000 and no further, then rank 2 at 914.735 s; `98_c_02_soulsalvation`:
+    /// rank 2 with 26,000 points (the rank table's 3,000, 11,000 and 26,000). A faction's
+    /// tokens (`ProgressionType` `FactionCurrency`) are held the same way: the balance stops at
+    /// the cap of the token rank, which the trial quest's `ProgressionReward` gives (Observed,
+    /// the same captures: `CovenantTokens` rank 0 stood at 15,000, went to rank 1 with 16,642
+    /// at 932.816 s, stood at 30,000 at rank 1 and at 45,000 at rank 2).
+    Reputation,
 }
+
+/// The `ProgressionType` values of a faction's reputation and of its tokens
+/// ([`MasteryKind::Reputation`]).
+const FACTION_PROGRESSION_TYPES: [&str; 2] = ["FactionReputation", "FactionCurrency"];
+/// What a rank of a reputation holds besides its points up to the cap: the value 0.
+const REPUTATION_RANK_START: u32 = 1;
 
 /// The categorical progression of the azoth balance (`CategoricalProgressionData`, rank table
 /// `AzothCurrency`; retail newchar 2026-09-18 added it to the type-911 list with rank 0 and 0
@@ -132,6 +150,11 @@ impl Mastery {
         if self.kind == MasteryKind::Currency {
             return (0, u64::from(experience.min(self.cap(0))));
         }
+        if self.kind == MasteryKind::Reputation {
+            let rank = self.reputation_rank(experience);
+            let points = experience - self.experience_for_rank(rank);
+            return (rank, u64::from(points.min(self.cap(rank))));
+        }
         let mut left = experience;
         for rank in 0..self.max_rank {
             let cap = self.cap(rank);
@@ -146,14 +169,105 @@ impl Mastery {
     /// The total experience at which `rank` starts; the top rank's for a higher one.
     pub fn experience_for_rank(&self, rank: u16) -> u32 {
         (0..rank.min(self.max_rank))
-            .map(|below| self.cap(below))
+            .map(|below| self.rank_span(below))
             .fold(0, u32::saturating_add)
+    }
+
+    /// The share of the total experience that rank `rank` takes: its cap, and for a reputation
+    /// one more, since a reputation keeps every value from 0 to its cap in a rank.
+    fn rank_span(&self, rank: u16) -> u32 {
+        let cap = self.cap(rank);
+        if self.kind == MasteryKind::Reputation {
+            cap.saturating_add(REPUTATION_RANK_START)
+        } else {
+            cap
+        }
+    }
+
+    /// The rank of a reputation's total of `experience`.
+    fn reputation_rank(&self, experience: u32) -> u16 {
+        (0..self.max_rank)
+            .rev()
+            .find(|rank| experience >= self.experience_for_rank(rank + 1))
+            .map_or(0, |rank| rank + 1)
+    }
+
+    /// The total experience after a gain of `amount` on a total of `experience`: a reputation
+    /// stops at the cap of the rank it has; any other progression at its top
+    /// ([`Self::max_experience`]).
+    pub fn gained(&self, experience: u32, amount: u32) -> u32 {
+        let top = if self.kind == MasteryKind::Reputation {
+            let rank = self.reputation_rank(experience);
+            self.experience_for_rank(rank)
+                .saturating_add(self.cap(rank))
+        } else {
+            self.max_experience()
+        };
+        experience.saturating_add(amount).min(top)
+    }
+
+    /// The total experience of a total of `experience` after a quest's `ProgressionReward`
+    /// (`<id> <rank>`) set rank `rank`: a reputation takes the rank and keeps its points
+    /// (Observed, retail `98_c_01_theapostate` 932.816 s: the reputation's points stayed 3,000
+    /// at its new rank 1); a currency has no rank; any other progression starts the rank when
+    /// it is below it.
+    pub fn at_rank(&self, experience: u32, rank: u16) -> u32 {
+        match self.kind {
+            MasteryKind::Reputation => {
+                let rank = rank.min(self.max_rank);
+                let held = self.checked_points(experience);
+                self.experience_for_rank(rank)
+                    .saturating_add(held.min(self.cap(rank)))
+            }
+            MasteryKind::Currency => experience,
+            _ => experience.max(self.experience_for_rank(rank)),
+        }
+    }
+
+    /// The total experience of a total of `experience` whose points are set to `points` (a
+    /// balance after a payment): a reputation keeps its rank and holds at most its cap; for any
+    /// other progression the points are the total.
+    pub fn with_points(&self, experience: u32, points: u32) -> u32 {
+        if self.kind == MasteryKind::Reputation {
+            let rank = self.reputation_rank(experience);
+            self.experience_for_rank(rank)
+                .saturating_add(points.min(self.cap(rank)))
+        } else {
+            points
+        }
+    }
+
+    /// The lowest rank at which a reputation can hold `points` points (its cap is not below
+    /// them), the top rank when none can; 0 for any other progression, whose points do not
+    /// depend on a rank given from outside.
+    pub fn rank_holding(&self, points: u32) -> u16 {
+        if self.kind != MasteryKind::Reputation {
+            return 0;
+        }
+        (0..self.max_rank)
+            .find(|rank| self.cap(*rank) >= points)
+            .unwrap_or(self.max_rank)
+    }
+
+    /// The points a `TaskHaveLevel` step with `ShouldCheckPoints` reads of a total of
+    /// `experience`: a reputation's points (its rank is no part of them), else the total.
+    pub fn checked_points(&self, experience: u32) -> u32 {
+        if self.kind == MasteryKind::Reputation {
+            u32::try_from(self.rank_of(experience).1).unwrap_or(u32::MAX)
+        } else {
+            experience
+        }
     }
 
     /// The total experience at the top rank: more gives nothing. A currency's is its cap.
     pub fn max_experience(&self) -> u32 {
         if self.kind == MasteryKind::Currency {
             return self.cap(0);
+        }
+        if self.kind == MasteryKind::Reputation {
+            return self
+                .experience_for_rank(self.max_rank)
+                .saturating_add(self.cap(self.max_rank));
         }
         self.experience_for_rank(self.max_rank)
     }
@@ -290,6 +404,7 @@ impl Progression {
         }
         .with_tradeskills(tradeskill_sources(tables))
         .with_progressions(progression_sources(tables))
+        .with_reputations(reputation_sources(tables))
         .with_respec_costs(respec_costs)
         .with_rank_rewards(rank_reward_sources(tables))
         .with_camp_tier_levels(camp_tier_levels(tables))
@@ -380,6 +495,27 @@ impl Progression {
             })
             .collect();
         self.others = others;
+        self
+    }
+
+    /// This progression with the faction reputations `reputations` (`CategoricalProgressionId`,
+    /// top rank) among its other progressions ([`MasteryKind::Reputation`]); an id that
+    /// [`Self::with_progressions`] did not take is left out.
+    #[must_use]
+    pub fn with_reputations(
+        mut self,
+        reputations: impl IntoIterator<Item = (String, i64)>,
+    ) -> Self {
+        for (id, top_rank) in reputations {
+            if let Some(mastery) = self
+                .others
+                .iter_mut()
+                .find(|mastery| mastery.id.eq_ignore_ascii_case(&id))
+            {
+                mastery.kind = MasteryKind::Reputation;
+                mastery.max_rank = u16::try_from(top_rank.max(0)).unwrap_or(u16::MAX);
+            }
+        }
         self
     }
 
@@ -664,6 +800,30 @@ fn rank_reward_sources(tables: &Tables) -> Vec<(String, i64, i64)> {
         .collect()
 }
 
+/// The faction reputations and token currencies ([`FACTION_PROGRESSION_TYPES`]) with their top
+/// rank: the highest of `MaxLevel` and `Expansion01MaxLevel` (content bundle 25810808: 4 and 5,
+/// and the last rank quest `98_C_0405_RankUp` gives `Covenant 5`).
+fn reputation_sources(tables: &Tables) -> Vec<(String, i64)> {
+    tables
+        .categorical_progression_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter(|row| {
+            row.progression_type.as_deref().is_some_and(|kind| {
+                FACTION_PROGRESSION_TYPES
+                    .iter()
+                    .any(|faction| faction.eq_ignore_ascii_case(kind))
+            })
+        })
+        .map(|row| {
+            let top_rank = row
+                .max_level
+                .max(row.expansion01_max_level.unwrap_or_default());
+            (row.categorical_progression_id.clone(), top_rank)
+        })
+        .collect()
+}
+
 /// The rank tables of the other categorical progressions: the `CategoricalProgressionRankData`
 /// tables other than `WeaponMastery`, and the season pass levels (`SeasonPassRankData`: level,
 /// `MaximumInfluence`). The `SeasonPass` progression names `SeasonPass_Season1`; every season's
@@ -917,6 +1077,99 @@ pub(crate) mod tests {
             assert_eq!(progression.camp_tiers_at(level), tiers, "level {level}");
         }
         assert_eq!(Progression::default().camp_tiers_at(64), 0, "no milestones");
+    }
+
+    #[test]
+    fn a_reputation_stops_at_its_rank_s_cap_and_keeps_its_points_at_a_rank_reward() {
+        // Content bundle 25810808, rank table `ExplorerGuild` of `Covenant`.
+        const COVENANT: &str = "Covenant";
+        const CAPS: [(i64, i64); 6] = [
+            (0, 3_000),
+            (1, 11_000),
+            (2, 26_000),
+            (3, 49_000),
+            (4, 85_000),
+            (5, 85_000),
+        ];
+        const TOP_RANK: i64 = 5;
+        let progression = progression()
+            .with_progressions([ProgressionSource {
+                id: COVENANT.to_owned(),
+                max_level: 4,
+                auto_rank_up: false,
+                ranks: CAPS.to_vec(),
+            }])
+            .with_reputations([(COVENANT.to_owned(), TOP_RANK), ("Unknown".to_owned(), 1)]);
+        let covenant = progression.categorical(COVENANT).expect("reputation");
+        assert_eq!(covenant.kind, MasteryKind::Reputation);
+        assert_eq!(covenant.max_rank, 5);
+        // Retail `98_c_01_theapostate`: 2,047 points gained 2,572 and stood at 3,000, rank 0.
+        let capped = covenant.gained(2_047, 2_572);
+        assert_eq!(covenant.rank_of(capped), (0, 3_000));
+        assert_eq!(covenant.checked_points(capped), 3_000);
+        assert_eq!(
+            covenant.gained(capped, 500),
+            capped,
+            "no gain above the cap"
+        );
+        // The quest end set rank 1 and left the points.
+        let ranked = covenant.at_rank(capped, 1);
+        assert_eq!(covenant.rank_of(ranked), (1, 3_000));
+        // Retail `98_c_01b_fenredemption`: 5,047, 7,619, 10,191, then 11,000 and no more.
+        let mut total = covenant.gained(ranked, 2_047);
+        for expected in [7_619, 10_191, 11_000, 11_000] {
+            total = covenant.gained(total, 2_572);
+            assert_eq!(covenant.rank_of(total), (1, expected));
+        }
+        assert_eq!(covenant.checked_points(total), 11_000);
+        let third = covenant.at_rank(total, 2);
+        assert_eq!(covenant.rank_of(third), (2, 11_000));
+        assert_eq!(covenant.rank_of(covenant.experience_for_rank(2)), (2, 0));
+        let top = covenant.max_experience();
+        assert_eq!(covenant.rank_of(top), (5, 85_000));
+        assert_eq!(covenant.at_rank(0, 9), covenant.experience_for_rank(5));
+        // A payment of 1,000 from the balance of rank 1 keeps the rank.
+        let paid = covenant.with_points(total, 10_000);
+        assert_eq!(covenant.rank_of(paid), (1, 10_000));
+        assert_eq!(covenant.with_points(total, u32::MAX), total, "the cap");
+        assert_eq!(covenant.rank_holding(3_000), 0);
+        assert_eq!(covenant.rank_holding(11_000), 1);
+        assert_eq!(covenant.rank_holding(u32::MAX), 5);
+    }
+
+    #[test]
+    fn a_rank_reward_leaves_a_currency_and_starts_a_ranked_progression_s_rank() {
+        const HELD: u32 = 1_600;
+        const IN_RANK_TWO: u32 = 350;
+        let progression = progression().with_progressions([
+            ProgressionSource {
+                id: AZOTH_PROGRESSION.to_owned(),
+                max_level: 0,
+                auto_rank_up: false,
+                ranks: vec![(0, AZOTH_CAP)],
+            },
+            ProgressionSource {
+                id: "Camping".to_owned(),
+                max_level: CAMPING_TOP,
+                auto_rank_up: true,
+                ranks: CAMPING_CAPS.to_vec(),
+            },
+        ]);
+        let azoth = progression.categorical(AZOTH_PROGRESSION).expect("azoth");
+        assert_eq!(azoth.at_rank(HELD, 1), HELD);
+        assert_eq!(azoth.gained(HELD, 1_500), 2_500, "the cap");
+        assert_eq!(azoth.checked_points(HELD), HELD);
+        let camping = progression.categorical("Camping").expect("camping");
+        assert_eq!(camping.at_rank(0, 2), camping.experience_for_rank(2));
+        assert_eq!(camping.rank_of(IN_RANK_TWO).0, 2);
+        assert_eq!(
+            camping.at_rank(IN_RANK_TWO, 1),
+            IN_RANK_TWO,
+            "a higher rank stays"
+        );
+        assert_eq!(camping.gained(0, 150), 150);
+        assert_eq!(camping.rank_holding(150), 0);
+        assert_eq!(azoth.with_points(HELD, 100), 100);
     }
 
     #[test]

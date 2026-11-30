@@ -9,6 +9,7 @@
 //! or play stops the walk of its quest with the reason.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nw_bus::{
     Admit, BusId, ConnectionRef, PlayerInventory, PlayerProgression, PlayerQuests, Point,
@@ -22,6 +23,7 @@ use nw_world::dungeon_scripts::{OPEN_WORLD_LEVEL, TargetSlice};
 use nw_world::records::VitalsSpawn;
 use uuid::Uuid;
 
+use super::gear::ItemReason;
 use super::{OWN_CARD_DELAY_MS, Placement, Player, SimWorld};
 use crate::objectives::{Event, FishCaught, FishingStep, QuestDrop, TaskKind, kills_count};
 use crate::player_content::requirement_met;
@@ -39,6 +41,8 @@ const MAX_ROUNDS: u32 = 400;
 const IDLE_ROUNDS: u32 = 2;
 /// How far the walk goes from an area it must leave.
 const LEAVE_DISTANCE_M: f32 = 500.0;
+/// The hours the walk opens a closed schedule for: longer than the walk of every quest.
+const WALK_SCHEDULE_HOURS: u64 = 24 * 365;
 /// The name mark before an NPC id in a talk (`@12_JeongIseul`).
 const NPC_MARK: &str = "@";
 /// The length and weight of a fish the walk catches above a catch task's least values.
@@ -62,8 +66,8 @@ const CUTSCENE: &str = "cutscene";
 const SCREEN: &str = "screen";
 const FACTION: &str = "faction";
 /// The words of a `!questplan` line: `plan <task> <what>`.
-const PLAN_LINE: &str = "plan";
-const PLAN_WAIT: &str = "wait";
+pub(super) const PLAN_LINE: &str = "plan";
+pub(super) const PLAN_WAIT: &str = "wait";
 /// The plan word of [`StepPlan::AwaitStart`].
 const PLAN_AWAIT: &str = "await";
 const PLAN_STOP: &str = "stop";
@@ -159,6 +163,8 @@ const SOURCE_ROLL_SHIFT: u32 = 33;
 const PLAN_CRAFT_WITH: &str = "with";
 /// The word before each ingredient of a craft plan that the bag lacks.
 const PLAN_CRAFT_GIVE: &str = "give";
+/// The word before the station fee of a craft plan whose wallet holds less.
+const PLAN_CRAFT_FEE: &str = "fee";
 const PLAN_NOT_RUNNING: &str = "not running";
 
 /// `bytes` as lowercase hex, as a plan line writes an id.
@@ -186,6 +192,10 @@ pub struct QuestGuide {
     pub success_events: std::collections::HashSet<String>,
     /// Every vitals spawn of the level, also the encounter spawns the open map does not run.
     pub all_spawns: Vec<VitalsSpawn>,
+    /// The vitals spawns of the level of each instance game mode, by lowercase `GameModeID`:
+    /// only the quest walk fills it ([`crate::quest_walk::walk`]), a serving sim leaves it
+    /// empty.
+    pub instance_spawns: HashMap<String, Vec<VitalsSpawn>>,
     /// Where a character stands when no NPC gives a place.
     pub start: Position,
 }
@@ -200,6 +210,7 @@ impl Default for QuestGuide {
             achievement_sources: HashMap::new(),
             success_events: std::collections::HashSet::new(),
             all_spawns: Vec::new(),
+            instance_spawns: HashMap::new(),
             start: Position {
                 x: 0.0,
                 y: 0.0,
@@ -229,6 +240,10 @@ pub enum Outcome {
     NotWalked,
     /// The quest did not start.
     NotStarted,
+    /// A step of a board mission cannot end, and nothing in the game data gives the mission
+    /// to a player: no `MissionData` row names it, no NPC offers it, and it is no pushed
+    /// quest, quest end reward or tracked objective.
+    NotOffered,
 }
 
 /// The walk of one quest.
@@ -431,9 +446,24 @@ impl SimWorld {
             notes: Vec::new(),
         };
         self.walk_quest_with(level, number, &connection, &mut walk, now_ms);
+        if walk.outcome == Outcome::Broken && !self.walk_offered(level, quest) {
+            walk.outcome = Outcome::NotOffered;
+        }
         self.leave(&connection);
         self.quests.remove(&number);
         walk
+    }
+
+    /// Whether the game data gives quest `quest` to a player: an NPC's conversation offers it,
+    /// or it is no board mission without a start
+    /// ([`crate::player_content::QuestBook::mission_without_start`]); what starts a quest of
+    /// another type can be outside the tables (the faction pick starts the first rank quest).
+    fn walk_offered(&self, level: &QuestGuide, quest: &str) -> bool {
+        level
+            .givers
+            .get(&quest.to_lowercase())
+            .is_some_and(|givers| !givers.is_empty())
+            || !self.content.quests.mission_without_start(quest)
     }
 
     fn walk_quest_with(
@@ -451,6 +481,17 @@ impl SimWorld {
         };
         let id = def.id.clone();
         let lower = id.to_lowercase();
+        // A quest of a closed schedule (a season event's) is not given to a player now: the
+        // walk opens the schedule on its sim, as a game master does with `!schedule`.
+        if let Some(schedule) = def.schedule.as_deref()
+            && !self.schedule_admits(schedule, self.unix_now_ms())
+        {
+            let unix_ms = self.unix_now_ms();
+            self.open_schedule(schedule, WALK_SCHEDULE_HOURS, unix_ms);
+            walk.notes.push(format!(
+                "its schedule {schedule} is closed: opened for the walk (a game master opens it with !schedule {schedule} <hours>)"
+            ));
+        }
         let givers = level.givers.get(&lower).cloned().unwrap_or_default();
         let giver = givers
             .iter()
@@ -555,6 +596,10 @@ impl SimWorld {
                 .map_or(level.start, |body| body.motion.position());
             for step in &steps {
                 let plan = self.walk_plan(level, step, at);
+                let plan = match (&plan, self.walk_other_game_mode(level, step)) {
+                    (StepPlan::Stop(Outcome::Broken | Outcome::NeedsLook, _), Some(stop)) => stop,
+                    _ => plan,
+                };
                 match self.walk_act(level, number, connection, plan, *now_ms) {
                     Play::Done(note) => {
                         if let Some(note) = note {
@@ -581,19 +626,33 @@ impl SimWorld {
                 continue;
             }
             stops.sort_by_key(|(outcome, _, _)| *outcome);
+            // A step that counts only in another game mode did not progress by the walk's
+            // event in this sim.
+            let in_game_mode = || {
+                steps
+                    .iter()
+                    .find_map(|step| match self.walk_other_game_mode(level, step)? {
+                        StepPlan::Stop(outcome, reason) => {
+                            Some((outcome, Self::stop_text(step, &reason)))
+                        }
+                        _ => None,
+                    })
+            };
             let (outcome, stop) = match stops.first() {
                 Some((outcome, step, reason)) => (*outcome, Self::stop_text(step, reason)),
-                None => (
-                    Outcome::Broken,
-                    format!(
-                        "no step progresses after the walk did what each asks: {}",
-                        steps
-                            .iter()
-                            .map(|step| format!("{} ({})", step.task, step.kind.name()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                ),
+                None => in_game_mode().unwrap_or_else(|| {
+                    (
+                        Outcome::Broken,
+                        format!(
+                            "no step progresses after the walk did what each asks: {}",
+                            steps
+                                .iter()
+                                .map(|step| format!("{} ({})", step.task, step.kind.name()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    )
+                }),
             };
             walk.outcome = outcome;
             walk.stop = Some(stop);
@@ -601,6 +660,72 @@ impl SimWorld {
         }
         walk.outcome = Outcome::Broken;
         walk.stop = Some(format!("still running after {MAX_ROUNDS} rounds"));
+    }
+
+    /// The stop of `step` when it counts only in an instance game mode this sim does not run
+    /// (its row's `GameModeID`): the walk does not run game modes. A kill step whose mob
+    /// neither the level of that game mode spawns ([`QuestGuide::instance_spawns`]) nor an
+    /// encounter of its script is broken. `None` for a step without a game mode, with one the
+    /// content does not know, or with the one this sim runs.
+    fn walk_other_game_mode(&self, level: &QuestGuide, step: &WaitingStep) -> Option<StepPlan> {
+        let mode = step.game_mode.as_deref()?;
+        let found = self.content.instances.by_id(mode)?;
+        let inside = self
+            .instance_run
+            .as_ref()
+            .is_some_and(|run| run.game_mode().eq_ignore_ascii_case(mode));
+        if inside {
+            return None;
+        }
+        if let TaskKind::KillContribution { enemy, .. } = &step.kind {
+            let Some(spawns) = level.instance_spawns.get(&found.id.to_lowercase()) else {
+                return Some(StepPlan::Stop(
+                    Outcome::Broken,
+                    format!(
+                        "the content has no level {} of game mode {mode}",
+                        found.map.folder
+                    ),
+                ));
+            };
+            let spawned = spawns.iter().any(|spawn| self.walk_counts(spawn, enemy))
+                || self
+                    .content
+                    .dungeon_scripts
+                    .game_mode(&found.id)
+                    .is_some_and(|script| self.encounter_spawn_in(script, enemy).is_some());
+            if !spawned {
+                return Some(StepPlan::Stop(
+                    Outcome::Broken,
+                    format!(
+                        "no mob that counts as {enemy} spawns in level {} of game mode {mode}",
+                        found.map.folder
+                    ),
+                ));
+            }
+        }
+        Some(StepPlan::Stop(
+            Outcome::NotWalked,
+            format!("needs a run of game mode {mode} (an expedition, a raid or an arena)"),
+        ))
+    }
+
+    /// Gives walk character `number` the rank at which progression `id` can hold `points`
+    /// points ([`nw_content::progression::Mastery::rank_holding`]): a faction's reputation
+    /// stops at the cap of its rank, and the rank quests before this one give that rank to a
+    /// player (`98_C_0102_RankUp` asks for 11,000 `Covenant` points, which rank 1 of
+    /// `9804_C_0001_RankUp` holds).
+    fn walk_reach_rank(&mut self, number: u64, id: &str, points: u32) {
+        let content = Arc::clone(&self.content);
+        let Some(mastery) = content.progression.categorical(id) else {
+            return;
+        };
+        let rank = mastery.rank_holding(points);
+        if let Some(entity) = self.player_by_number(number)
+            && let Some(mut player) = self.world.get_mut::<Player>(entity)
+        {
+            let ranked = mastery.at_rank(player.masteries.experience(mastery), rank);
+            player.masteries.set(mastery, ranked);
+        }
     }
 
     /// The stop text of `step` for `reason`.
@@ -963,6 +1088,8 @@ pub(crate) enum FlowEvent {
     },
     /// The player died.
     Died,
+    /// The player's faction took a faction control point of this territory with the player.
+    ControlPointTaken(u32),
 }
 
 /// How an encounter that waits for its start object is started
@@ -1108,13 +1235,15 @@ pub(crate) enum StepPlan {
     /// of `12_boarfeast_05_01` opens the level
     /// campfire `@ui_watcherscampfire` (3743), crafts with the pork it carries (2997), and closes
     /// the screen (2999) and the interaction (2473) after the progress (2993). A `!questplan`
-    /// answer gives it in place of `event`, the plan the walk plays.
+    /// answer gives it in place of `event`, the plan the walk plays. `unpaid_fee`: the
+    /// station fee when the wallet holds less ([`SimWorld::unpaid_fee`]).
     Craft {
         recipe: String,
         station: [u8; nw_messages::wire::RAW_ID_LEN],
         at: Position,
         ingredients: Vec<(String, u32)>,
         missing: Vec<(String, u32)>,
+        unpaid_fee: Option<u32>,
         event: Box<StepPlan>,
     },
     /// Gather `count` nodes of gatherable `gatherable`, whose gather fires the step's game event
@@ -1693,6 +1822,15 @@ impl SimWorld {
                 format!("owns {houses} houses: the walk does not buy houses"),
             ),
             TaskKind::Die { count } => event(FlowEvent::Died, *count),
+            TaskKind::ControlPoint { territory, count } => {
+                match self.control_point_territory(*territory) {
+                    Some(taken) => event(FlowEvent::ControlPointTaken(taken), *count),
+                    None => broken(format!(
+                        "no faction control point in territory {}",
+                        territory.unwrap_or_default()
+                    )),
+                }
+            }
             TaskKind::NotRun(kind) => broken(format!("the server does not run step kind {kind}")),
         }
     }
@@ -1706,7 +1844,7 @@ impl SimWorld {
             .iter()
             .find(|volume| tags.iter().any(|tag| volume.tag.eq_ignore_ascii_case(tag)))
         {
-            let [x, y, z] = nw_world::collision::transform_point(&volume.place, [0.0; 3]);
+            let [x, y, z] = volume.centre();
             return StepPlan::Go {
                 at: Position { x, y, z },
                 territory: None,
@@ -1864,20 +2002,38 @@ impl SimWorld {
             .map(|(vitals, at, _)| (vitals, at))
     }
 
-    /// The open world encounter of slice `slice`, when this sim runs the open world's
-    /// encounters and no instance: only an open world encounter resets when its players leave
-    /// its volume ([`super::dungeon_script::volume_radius_m`]).
+    /// The open world encounter of slice `slice` nearest to `near`, when this sim runs the open
+    /// world's encounters and no instance: only an open world encounter resets when its players
+    /// leave its volume ([`super::dungeon_script::volume_radius_m`]).
     fn open_world_encounter_of_slice(
         &self,
         slice: &str,
+        near: Position,
     ) -> Option<&nw_world::dungeon_scripts::Encounter> {
         if self.dungeon_run.is_some() {
             return None;
         }
+        self.script_encounter_near(slice, near)
+    }
+
+    /// The encounter of slice `slice` of this sim's script nearest to `near`: one slice can stand
+    /// at many places (live 2026-11-29 11:00Z, VM: the plan of the Brightwood copy of
+    /// `WorldBoss_SpawnGroup_*_Admiral2` named the fight area of its Ebonscale copy, 2,400 m away,
+    /// and the bots there saw no mob in it).
+    fn script_encounter_near(
+        &self,
+        slice: &str,
+        near: Position,
+    ) -> Option<&nw_world::dungeon_scripts::Encounter> {
         self.encounter_script()?
             .encounters
             .iter()
-            .find(|encounter| encounter.slice == slice)
+            .filter(|encounter| encounter.slice == slice)
+            .min_by(|a, b| {
+                position_of(a.position)
+                    .horizontal_distance(near)
+                    .total_cmp(&position_of(b.position).horizontal_distance(near))
+            })
     }
 
     /// The places where the encounter of slice `slice` spawns pickups taken by touch and its
@@ -1885,11 +2041,8 @@ impl SimWorld {
     /// the fight walks onto them. Live 2026-11-24 07:52-08:07Z: the bot stood at Medusa's spawn,
     /// 31 m from the `Wave 0 - Setup` trigger at 8644.3 1406.0, which never fired, so Medusa
     /// never came.
-    fn touch_points(&self, slice: &str) -> Vec<Position> {
-        let Some(encounter) = self
-            .encounter_script()
-            .and_then(|script| script.encounters.iter().find(|known| known.slice == slice))
-        else {
+    fn touch_points(&self, slice: &str, near: Position) -> Vec<Position> {
+        let Some(encounter) = self.script_encounter_near(slice, near) else {
             return Vec::new();
         };
         let mut places: Vec<[f32; 3]> = Vec::new();
@@ -1969,6 +2122,13 @@ impl SimWorld {
                 at,
                 event: Box::new(plan),
             };
+        }
+        // An instance's boss that fell ends its encounter by itself: the player waits for the
+        // step's event. Bug in the bot plan (test of the real `QuestLiang` script): for 1 s after
+        // Liang's death the plan was the kill of Liang at his spawn, and a bot that asked then
+        // fought 45 s with no mob (game VM 2026-11-29 ~13:50Z, Inferred to be that window).
+        if self.boss_fell(index, encounter) {
+            return StepPlan::Wait;
         }
         // While a wave of it lives, the fight takes that wave's mob where it stands (live
         // 2026-11-24 05:24-05:39Z: a major breach's later waves are impalers, heavies and an
@@ -2497,6 +2657,25 @@ impl SimWorld {
         }) {
             return Some(ItemSource::said(format!("the loot of {vitals_id}")));
         }
+        // The game event of a placed gatherable gives it (`17_CQ_SoulFragment` of
+        // `Quest_42000` is the `ItemReward` of the 100 `Gather_LostMemory_NN` events of the
+        // `Dunwood_LostMemory_NN` objects).
+        if let Some(gatherable) = content.gatherables.iter().find(|gatherable| {
+            gatherable
+                .game_event
+                .as_deref()
+                .and_then(|event| content.rewards.item_of(event))
+                .is_some_and(|given| given.eq_ignore_ascii_case(item))
+                && content
+                    .gather_points
+                    .first(lowercase_crc32(&gatherable.id))
+                    .is_some()
+        }) {
+            return Some(ItemSource::gathered(
+                format!("the reward of the gather of {}", gatherable.id),
+                &gatherable.id,
+            ));
+        }
         if let Some(recipe) = content.recipes.making(item) {
             return Some(ItemSource::said(format!("crafted with {}", recipe.id)));
         }
@@ -2610,7 +2789,12 @@ impl SimWorld {
                 source,
                 ..
             } => {
-                self.give_loot(number, vec![(item.clone(), count)], now_ms);
+                self.give_loot(
+                    number,
+                    vec![(item.clone(), count)],
+                    ItemReason::GmGive,
+                    now_ms,
+                );
                 if gathered {
                     self.quest_event(
                         number,
@@ -2638,6 +2822,7 @@ impl SimWorld {
             }
             StepPlan::Progression { id, target, points } => {
                 if points {
+                    self.walk_reach_rank(number, &id, target);
                     self.give_mastery_experience(number, &id, target);
                 } else {
                     self.set_mastery_rank(
@@ -2688,7 +2873,12 @@ impl SimWorld {
     /// makes of it, and names what it played.
     fn walk_flow(&mut self, number: u64, flow: &FlowEvent, count: u32, now_ms: u64) -> String {
         if let FlowEvent::Equipped(item) | FlowEvent::Used(item) = flow {
-            self.give_loot(number, vec![(item.clone(), count)], now_ms);
+            self.give_loot(
+                number,
+                vec![(item.clone(), count)],
+                ItemReason::GmGive,
+                now_ms,
+            );
         }
         if let FlowEvent::Song { at, .. } = flow {
             self.walk_go(number, *at, now_ms);
@@ -2734,6 +2924,9 @@ impl SimWorld {
                     sections: *sections,
                 },
                 FlowEvent::Died => Event::Died,
+                FlowEvent::ControlPointTaken(territory) => Event::ControlPointTaken {
+                    territory: *territory,
+                },
             };
             self.quest_event(number, event, now_ms);
         }
@@ -2746,6 +2939,9 @@ impl SimWorld {
     pub(crate) fn quest_plan_lines(&mut self, number: u64, objective: &str) -> Vec<String> {
         if let Some(mode) = super::run_plan::run_mode(objective) {
             return self.run_plan_lines(number, mode);
+        }
+        if let Some(name) = super::boss_plan::boss_encounter(objective) {
+            return self.boss_plan_lines(number, name, self.unix_now_ms());
         }
         if let Some(skill) = super::trade_plan::trade_skill(objective) {
             return self.trade_plan_lines(number, skill);
@@ -3168,6 +3364,7 @@ impl SimWorld {
             at: station.position,
             ingredients,
             missing,
+            unpaid_fee: entity.and_then(|entity| self.unpaid_fee(entity, recipe)),
             event: Box::new(plan),
         }
     }
@@ -3709,7 +3906,9 @@ impl SimWorld {
                 );
                 let within = encounter
                     .as_deref()
-                    .and_then(|slice| self.open_world_encounter_of_slice(slice))
+                    .and_then(|slice| {
+                        self.open_world_encounter_of_slice(slice, position_of(spawn.position))
+                    })
                     .map(|encounter| {
                         let levels = super::dungeon_script::volume_levels(encounter)
                             .map(|(low, high)| format!(" {PLAN_LEVELS} {low:.1} {high:.1}"))
@@ -3723,7 +3922,7 @@ impl SimWorld {
                     .unwrap_or_default();
                 let touches: String = encounter
                     .as_deref()
-                    .map(|slice| self.touch_points(slice))
+                    .map(|slice| self.touch_points(slice, position_of(spawn.position)))
                     .unwrap_or_default()
                     .iter()
                     .map(|place| format!(" {PLAN_TOUCH} {}", at(place)))
@@ -3833,6 +4032,7 @@ impl SimWorld {
                 at: place,
                 ingredients,
                 missing,
+                unpaid_fee,
                 ..
             } => {
                 let words = |word: &str, items: &[(String, u32)]| {
@@ -3841,8 +4041,11 @@ impl SimWorld {
                         .map(|(item, quantity)| format!(" {word} {item} {quantity}"))
                         .collect::<String>()
                 };
+                let fee = unpaid_fee
+                    .map(|fee| format!(" {PLAN_CRAFT_FEE} {fee}"))
+                    .unwrap_or_default();
                 format!(
-                    "{PLAN_CRAFT} {recipe} at {} station {}{}{}",
+                    "{PLAN_CRAFT} {recipe} at {} station {}{}{}{fee}",
                     at(place),
                     hex(station),
                     words(PLAN_CRAFT_WITH, ingredients),
@@ -4009,6 +4212,17 @@ mod tests {
     /// `12A_MSQ_24_DefeatGawain_Enter_GawainTrial`: `QuestGawain`, entered from afar).
     const TRIAL_QUEST: &str = "walk_trial";
     const LOOT_QUEST: &str = "walk_loot";
+    /// Quests whose kill step counts only in the trial's game mode (retail
+    /// `FM_04_EXP_01a_leg_A_task`: `GameModeID` `DungeonShatteredObelisk`): a mob only the
+    /// trial's level has, and one the open world has too.
+    const MODE_WYRM: &str = "walk_mode_wyrm";
+    const MODE_BOAR: &str = "walk_mode_boar";
+    /// A quest of a season event's schedule that has no window (retail `0424_2022_WC_01`:
+    /// `EventWinter`, with `ShouldResetInProgressQuestOnScheduleEnd`).
+    const EVENT_QUEST: &str = "walk_event";
+    const EVENT_SCHEDULE: &str = "EventWinter";
+    const WYRM: &str = "Wyrm";
+    const WYRM_MOB: &str = "Test_Wyrm";
     /// A lore note whose row names its achievement, which is no `Lore_unlock_` and its title
     /// (retail: the plaque `@99A_MSQ_SoulwardenIntro_Title_01_01` of
     /// `99A_MSQ_01_LearnSoulwardens` unlocks `Lore_unlock_99A_MSQ_SoulwardenIntro_01_01`).
@@ -4042,12 +4256,15 @@ mod tests {
     /// the server does not run, one whose item drops from a quest object and one whose boars
     /// count only by their spawn group.
     fn walk_world() -> (SimWorld, QuestGuide) {
+        // `NO_NPC` is a board mission that no mission row names.
         let objective = |id: &str, root: &str, turn_in: Option<&str>| ObjectiveRow {
             id: id.to_owned(),
             root: root.to_owned(),
             turn_in: turn_in.map(str::to_owned),
+            kind: if id == NO_NPC { "Mission" } else { "" }.to_owned(),
             ..ObjectiveRow::default()
         };
+        let trial_mode = super::super::instances::tests::trial().id;
         let quests = QuestBook::build(
             [
                 objective(GOOD, "g_root", Some(NPC)),
@@ -4067,6 +4284,13 @@ mod tests {
                 objective(LORE_QUEST, "l_root", None),
                 objective(TRIAL_QUEST, "t_root", None),
                 objective(LOOT_QUEST, "k_root", None),
+                objective(MODE_WYRM, "y_root", None),
+                objective(MODE_BOAR, "x_root", None),
+                ObjectiveRow {
+                    schedule: Some(EVENT_SCHEDULE.to_owned()),
+                    resets_at_schedule_end: true,
+                    ..objective(EVENT_QUEST, "b_root", None)
+                },
             ],
             TaskBook::new(vec![
                 task(
@@ -4166,6 +4390,20 @@ mod tests {
                     item_drop_vc: Some(TEST_MOB.to_owned()),
                     ..task("m_get", "TaskGatherItems", &[])
                 },
+                task("y_root", "ConsecutiveTaskContainer", &["y_kill"]),
+                TaskRow {
+                    kill_enemy_type: Some(WYRM.to_owned()),
+                    target_qty: Some(1),
+                    game_mode_id: Some(trial_mode.clone()),
+                    ..task("y_kill", "TaskKillContribution", &[])
+                },
+                task("x_root", "ConsecutiveTaskContainer", &["x_kill"]),
+                TaskRow {
+                    kill_enemy_type: Some("Boar".to_owned()),
+                    target_qty: Some(1),
+                    game_mode_id: Some(trial_mode),
+                    ..task("x_kill", "TaskKillContribution", &[])
+                },
                 task("w_root", "ConsecutiveTaskContainer", &["w_kill"]),
                 TaskRow {
                     kill_enemy_type: Some(DEN_GROUP.to_owned()),
@@ -4191,6 +4429,7 @@ mod tests {
             achievement_sources: HashMap::new(),
             success_events: std::collections::HashSet::new(),
             all_spawns: Vec::new(),
+            instance_spawns: HashMap::new(),
             start: at(CELL_M / 2.0),
         };
         let world = SimWorld::new(
@@ -4201,7 +4440,10 @@ mod tests {
             combat,
             Arc::new(PlayerContent {
                 quests,
-                kill_types: KillTypes::build([(TEST_MOB.to_owned(), "Boar,Hostile".to_owned())]),
+                kill_types: KillTypes::build([
+                    (TEST_MOB.to_owned(), "Boar,Hostile".to_owned()),
+                    (WYRM_MOB.to_owned(), format!("{WYRM},Hostile")),
+                ]),
                 poi_tags: PoiTags::build([(u32::from(CAMP_TERRITORY), CAMP.to_owned())]),
                 gather_points: PlacedPoints::of([
                     (lowercase_crc32(ORB_OBJECT), at(CELL_M / 2.0 + 20.0)),
@@ -4306,7 +4548,11 @@ mod tests {
             "{no_mob:?}"
         );
         let no_npc = world.walk_quest(&level, &gateway(), 3, NO_NPC, &mut now);
-        assert_eq!(no_npc.outcome, Outcome::Broken);
+        assert_eq!(
+            no_npc.outcome,
+            Outcome::NotOffered,
+            "its step cannot end and no board gives the mission to a player"
+        );
         assert!(
             no_npc
                 .stop
@@ -4356,6 +4602,110 @@ mod tests {
         let unknown = world.walk_quest(&level, &gateway(), 5, "no_such_quest", &mut now);
         assert_eq!(unknown.outcome, Outcome::NotStarted);
         assert_eq!(world.players(), 0, "each walk character left");
+    }
+
+    #[test]
+    fn a_quest_of_a_closed_schedule_is_refused_and_the_walk_opens_the_schedule_for_it() {
+        const PLAYER: u64 = 1;
+        const WALKER: u64 = 2;
+        let (mut world, level) = walk_world();
+        let mut content = (*world.content).clone();
+        let event_row = nw_content::generated::ScheduleData {
+            comments: None,
+            end_date: None,
+            end_weekday: None,
+            main_menu_coat_override: None,
+            main_menu_override: None,
+            schedule_id: EVENT_SCHEDULE.to_owned(),
+            scheduled_quest_description: None,
+            start_date: None,
+            start_weekday: None,
+            utc: Some(true),
+        };
+        content.schedules = nw_content::schedules::Schedules::build([&event_row], &[]);
+        world.content = Arc::new(content);
+        world
+            .admit(
+                &super::super::tests::admit_at(PLAYER, CELL_M / 2.0, true),
+                NOW,
+                NOW,
+            )
+            .expect("admit");
+        assert_eq!(
+            world.accept_quest(PLAYER, EVENT_QUEST, None, NOW),
+            Err(super::super::QuestRefusal::ScheduleClosed)
+        );
+        // A quest that runs when its schedule closes leaves the journal.
+        world.start_quest(PLAYER, EVENT_QUEST, NOW).expect("start");
+        world.tick(NOW + 50, NOW + 50).expect("tick");
+        assert!(
+            world.quests_of_player(PLAYER).is_empty(),
+            "reset at the end"
+        );
+        let mut now = NOW + 100;
+        let event = world.walk_quest(&level, &gateway(), WALKER, EVENT_QUEST, &mut now);
+        assert_eq!(event.outcome, Outcome::Completed, "{event:?}");
+        assert!(
+            event
+                .notes
+                .iter()
+                .any(|note| note.contains("schedule EventWinter is closed")),
+            "{event:?}"
+        );
+        assert_eq!(world.accept_quest(PLAYER, EVENT_QUEST, None, now), Ok(()));
+    }
+
+    #[test]
+    fn a_kill_step_of_a_game_mode_the_sim_does_not_run_is_checked_against_that_mode_s_level() {
+        let (mut world, mut level) = walk_world();
+        let mode = super::super::instances::tests::trial().id.to_lowercase();
+        let mut now = NOW;
+        let no_level = world.walk_quest(&level, &gateway(), 1, MODE_WYRM, &mut now);
+        assert_eq!(no_level.outcome, Outcome::Broken, "{no_level:?}");
+        assert!(
+            no_level
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains("the content has no level")),
+            "{no_level:?}"
+        );
+        level.instance_spawns.insert(mode.clone(), Vec::new());
+        let no_mob = world.walk_quest(&level, &gateway(), 2, MODE_WYRM, &mut now);
+        assert_eq!(no_mob.outcome, Outcome::Broken, "{no_mob:?}");
+        assert!(
+            no_mob
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains("no mob that counts as Wyrm spawns in level")),
+            "{no_mob:?}"
+        );
+        level.instance_spawns.insert(
+            mode,
+            vec![
+                test_spawn(0.0),
+                VitalsSpawn {
+                    vitals_id: lowercase_crc32(WYRM_MOB),
+                    ..test_spawn(0.0)
+                },
+            ],
+        );
+        let wyrm = world.walk_quest(&level, &gateway(), 3, MODE_WYRM, &mut now);
+        assert_eq!(wyrm.outcome, Outcome::NotWalked, "{wyrm:?}");
+        assert!(
+            wyrm.stop.as_deref().is_some_and(
+                |stop| stop.contains("y_kill") && stop.contains("needs a run of game mode")
+            ),
+            "{wyrm:?}"
+        );
+        // The open world's boar does not count for a step of the trial's game mode.
+        let boar = world.walk_quest(&level, &gateway(), 4, MODE_BOAR, &mut now);
+        assert_eq!(boar.outcome, Outcome::NotWalked, "{boar:?}");
+        assert!(
+            boar.stop.as_deref().is_some_and(
+                |stop| stop.contains("x_kill") && stop.contains("needs a run of game mode")
+            ),
+            "{boar:?}"
+        );
     }
 
     #[test]
@@ -5900,11 +6250,11 @@ mod tests {
             place[axis][3] = *value;
         }
         let mut content = (*world.content).clone();
-        content.quest_volumes = vec![nw_world::collision::QuestVolume {
+        content.set_quest_volumes(vec![nw_world::collision::QuestVolume {
             tag: DOOR_TAG.to_owned(),
             shape: nw_world::collision::Geometry::Sphere { radius: 5.0 },
             place,
-        }];
+        }]);
         world.content = Arc::new(content);
         let go_x = |leave: bool| {
             let step = WaitingStep {
@@ -6822,7 +7172,12 @@ mod tests {
         world
             .world
             .get_mut::<Player>(entity)
-            .and_then(|mut player| player.gear.as_mut().map(|gear| gear.add(&flute, 1)))
+            .and_then(|mut player| {
+                player
+                    .gear
+                    .as_mut()
+                    .map(|gear| gear.add(&flute, 1, ItemReason::GmGive))
+            })
             .expect("gear");
         assert!(
             matches!(plan(&world), StepPlan::Equip { slot, .. } if slot == FLUTE_SLOT),
@@ -6835,7 +7190,7 @@ mod tests {
                 player
                     .gear
                     .as_mut()
-                    .map(|gear| gear.renew(&flute, 1, FLUTE_SLOT, 0))
+                    .map(|gear| gear.renew(&flute, (1, FLUTE_SLOT), 0, ItemReason::GmGive))
             })
             .expect("gear");
         assert_eq!(
@@ -6870,7 +7225,12 @@ mod tests {
         world
             .world
             .get_mut::<Player>(entity)
-            .and_then(|mut player| player.gear.as_mut().map(|gear| gear.add(&elixir, 1)))
+            .and_then(|mut player| {
+                player
+                    .gear
+                    .as_mut()
+                    .map(|gear| gear.add(&elixir, 1, ItemReason::GmGive))
+            })
             .expect("gear");
         let bag_slot = world
             .world
@@ -6993,6 +7353,33 @@ mod tests {
     /// Live 2026-11-22 07:05:31: the plan sent the bot to `DyePlantViolet` for `WoodT1`, a
     /// table that holds wood its rolls never gave; the plan names the gatherable whose rolls give
     /// the item, of those a player gathers without a rank or an item first.
+    /// Content bundle 25810808: `17_CQ_SoulFragment` (`Quest_42000_Task_1`) is the `ItemReward`
+    /// of the game event of each `Dunwood_LostMemory_NN` object.
+    #[test]
+    fn an_item_that_a_gatherable_s_game_event_gives_is_gathered_from_that_gatherable() {
+        const FRAGMENT: &str = "Walk_Fragment";
+        let (mut world, level) = walk_world();
+        assert!(
+            world
+                .walk_item_source(&level, FRAGMENT, None, false)
+                .is_none()
+        );
+        let mut content = (*world.content).clone();
+        content.rewards = nw_content::rewards::Rewards::build([(
+            RESCUE_EVENT.to_owned(),
+            nw_content::rewards::Reward {
+                item: Some((FRAGMENT.to_owned(), 1)),
+                ..nw_content::rewards::Reward::default()
+            },
+        )]);
+        world.content = Arc::new(content);
+        let source = world
+            .walk_item_source(&level, FRAGMENT, None, false)
+            .expect("source");
+        assert_eq!(source.node.as_deref(), Some(RESCUE_GATHERABLE));
+        assert!(source.said.contains("the reward of the gather of"));
+    }
+
     #[test]
     fn an_item_is_gathered_from_the_gatherable_whose_rolls_give_it() {
         use nw_content::loot::{LootRow, LootSource, LootTables};
@@ -7139,7 +7526,12 @@ mod tests {
         world
             .world
             .get_mut::<super::super::Player>(entity)
-            .and_then(|mut player| player.gear.as_mut().map(|gear| gear.add(&pork, 1)))
+            .and_then(|mut player| {
+                player
+                    .gear
+                    .as_mut()
+                    .map(|gear| gear.add(&pork, 1, ItemReason::GmGive))
+            })
             .expect("gear");
         let crafted = || StepPlan::Event(FlowEvent::Crafted(RECIPE.to_owned()), 1);
         let plan = world.craft_for_event(Some(entity), at(CELL_M / 2.0), crafted());

@@ -409,7 +409,15 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
     }
 
     fn drop_peer(&mut self, address: SocketAddr, error: &PeerError) {
-        tracing::debug!(%error, %address, "connection dropped");
+        // A datagram the gateway cannot read ends a connection with no word to the client: the
+        // client sees only its frames go unacked (VM 2026-11-30: 21 such drops, and bots that
+        // ended with "reliable frame sent 10 times without an ack"). It is logged so the reason
+        // of each one shows.
+        if error.is_malformed() {
+            tracing::warn!(%error, %address, "connection dropped: a datagram did not read");
+        } else {
+            tracing::debug!(%error, %address, "connection dropped");
+        }
         metrics::counter!(METRIC_DROPPED, REASON_LABEL => error.reason()).increment(1);
         self.remove_peer(address);
     }

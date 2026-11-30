@@ -90,6 +90,7 @@ use super::camps::APPLY_ALL_RESOURCES_KIND;
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
+use super::gear::ItemReason;
 use super::outpost_rush::NO_TEAM;
 use super::outpost_rush_doors::{layout_placement, retail_half_yaw, team_ownership_on};
 use super::siege_areas::{SiegeUses, apply_ownership_change};
@@ -951,7 +952,7 @@ impl SimWorld {
         let mut taken_any = false;
         for (slot, item, left) in needed {
             let quantity = gear.bag_count(&item).min(left);
-            if quantity > 0 && gear.take_as(&item, quantity, SYNC_CRAFT_USED) {
+            if quantity > 0 && gear.take_as(&item, (quantity, SYNC_CRAFT_USED), ItemReason::Pvp) {
                 set.structures[index].committed[slot] += quantity;
                 set.deposits.push((pending.number, item.clone(), quantity));
                 taken_any = true;

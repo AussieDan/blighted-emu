@@ -16,7 +16,7 @@ use nw_content::instances::{InstanceCatalog, InstanceKind};
 use nw_content::leaderboards::{RotationCalendar, RotationSettings};
 use nw_content::resets::ResetClock;
 use nw_messages::LevelSpec;
-use nw_sim_core::{CellBounds, MoveLimits, MoveLimitsError, TICKS_PER_SECOND};
+use nw_sim_core::{CellBounds, MoveLimits, MoveLimitsError, StartBeach, TICKS_PER_SECOND};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -268,6 +268,34 @@ pub struct SimConfig {
     /// tests it); `false` turns it off.
     #[serde(default = "default_mob_walk_map")]
     pub mob_walk_map: bool,
+    /// The beach a new character goes to after the tutorial (a tutorial sim reads it). Left
+    /// out, each character gets a random one.
+    #[serde(default)]
+    pub start_beach: StartBeachChoice,
+}
+
+/// The beach a new character goes to after the tutorial (`start_beach`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartBeachChoice {
+    /// One of the beaches, each with the same chance.
+    #[default]
+    Random,
+    /// The beach south of Monarch's Bluffs.
+    MonarchsBluffs,
+    /// The beach south of Windsward.
+    Windsward,
+}
+
+impl StartBeachChoice {
+    /// The one beach of the choice; `None`: a random one.
+    pub const fn beach(self) -> Option<StartBeach> {
+        match self {
+            Self::Random => None,
+            Self::MonarchsBluffs => Some(StartBeach::MonarchsBluffs),
+            Self::Windsward => Some(StartBeach::Windsward),
+        }
+    }
 }
 
 /// A game mode that players enter by the matchmaking queue (`closed_queues`).
@@ -565,6 +593,7 @@ impl SimConfig {
             instance_request_timeout_ms: self.instance_request_timeout_ms,
             max_gm_spawn: self.admin.max_gm_spawn,
             closed_queues: ClosedQueues::of(&self.closed_queues),
+            start_beach: self.start_beach.beach(),
             world_id: self.world_id,
         })
     }
@@ -721,6 +750,27 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).expect("clean");
         assert!(loaded.is_err());
         assert!(same_loaded.is_ok(), "the copy without the key loads");
+    }
+
+    /// The committed config names no start beach (a random one), and an operator can name one.
+    #[test]
+    fn the_start_beach_is_random_unless_the_config_names_one() {
+        assert_eq!(committed().start_beach.beach(), None);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let text = std::fs::read_to_string(path).expect("committed config");
+        let dir = std::env::temp_dir().join(format!("sim-config-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let named = dir.join("sim.toml");
+        std::fs::write(&named, format!("start_beach = \"windsward\"\n{text}")).expect("write");
+        let loaded = load_sim_config(&named);
+        std::fs::remove_dir_all(&dir).expect("clean");
+        assert_eq!(
+            loaded
+                .expect("config with a start beach")
+                .start_beach
+                .beach(),
+            Some(StartBeach::Windsward)
+        );
     }
 
     /// The committed config leaves the walk map on, and an operator can turn it off.

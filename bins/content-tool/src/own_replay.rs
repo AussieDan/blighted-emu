@@ -450,8 +450,9 @@ pub fn attack_starts<'a>(
         let to = from + records[from..].partition_point(|(time_ms, ..)| *time_ms == message_ms);
         let (fire, stance) = stance_at(message_ms);
         let mut first = None;
-        for ((_, record, _), &record_ms) in records[from..to].iter().zip(&times[from..to]) {
-            let attack = keys.read(fire, stance, record, record_ms, first.is_none());
+        for ((_, record, view), &record_ms) in records[from..to].iter().zip(&times[from..to]) {
+            let share = sim::world::record_share(view.frame_s());
+            let attack = keys.read(fire, stance, record, (record_ms, share), first.is_none());
             first = first.or(attack);
         }
         let newest_ms = times[to - 1];

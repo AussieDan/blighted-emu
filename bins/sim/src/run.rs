@@ -36,6 +36,7 @@ use nw_world::claim_plots::ClaimPlots;
 use nw_world::collision::{LevelCollision, QueryFilter};
 use nw_world::collision_index::{CollisionIndex, NavMarkIndex};
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
+use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
@@ -174,7 +175,6 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
     log_memory("world file and level collision");
     let deferred = level_collision.deferred.clone();
-    let quest_volumes = level_collision.volumes.clone();
     // The mobs' solids are the level's but the bodies that block only players, plus the bodies
     // that block only mobs. A level with neither has one set of solids: the mobs then use the
     // players' index, not a second copy of it (the open world's 2,146,861 bodies held about
@@ -302,7 +302,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             CreatureAnimations::default()
         }
     };
-    let (mob_looks, look_assets, slice_vitals) = match MobPrefabs::load(&layout) {
+    let (mob_looks, look_assets, slice_vitals, standing) = match MobPrefabs::load(&layout) {
         Ok(prefabs) => {
             let (looks, skipped) = MobLooks::of(&prefabs);
             let looks = looks
@@ -327,15 +327,27 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             (
                 looks,
                 assets,
+                // A summon of an object's slice spawns no mob.
                 prefabs
                     .iter()
+                    .filter(|(_, prefab)| !prefab.is_object())
                     .map(|((vitals_id, asset), _)| (asset, vitals_id))
                     .collect::<SliceVitals>(),
+                prefabs
+                    .iter()
+                    .filter(|(_, prefab)| prefab.stands())
+                    .map(|((_, asset), _)| asset)
+                    .collect::<Vec<_>>(),
             )
         }
         Err(error) => {
             tracing::warn!(%error, "no mob prefab table: mobs are not shown to clients");
-            (MobLooks::default(), LookAssets::new(), SliceVitals::new())
+            (
+                MobLooks::default(),
+                LookAssets::new(),
+                SliceVitals::new(),
+                Vec::new(),
+            )
         }
     };
     let dungeon_scripts = match DungeonScripts::load(&layout) {
@@ -377,7 +389,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             MobAi::new(AiData::default(), config.mob_ai, look_assets)
         }
     }
-    .with_slice_vitals(slice_vitals);
+    .with_slice_vitals(slice_vitals)
+    .with_standing(standing);
     log_memory("AI data");
     let tutorial_level = match FtueLevel::load(&layout) {
         Ok(level) => {
@@ -579,6 +592,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             nw_content::level_doors::LevelDoors::default()
         }
     };
+    content.level_door_frames =
+        crate::world::door_frames::DoorFrames::of_level(&content.level_doors, &world_file.capitals);
     content.war_forts = match nw_content::war_forts::WarForts::load(&layout) {
         Ok(forts) => {
             tracing::info!(forts = forts.len(), "war forts");
@@ -693,9 +708,21 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         assets = content.asset_solids.solid_assets(),
         "tutorial asset entities with solids"
     );
-    content.quest_volumes = quest_volumes;
+    match LevelQuestVolumes::load(&layout, &config.level) {
+        Ok(file) => {
+            tracing::info!(
+                volumes = file.volumes.len(),
+                unread = file.unread.len(),
+                "level quest volumes"
+            );
+            content.set_quest_volumes(file.volumes);
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "no quest volumes: each trigger area waits around its location"
+        ),
+    }
     content.quest_guide = crate::quest_walk::quest_guide(&world_file, &bundle.tables, &content);
-    tracing::info!(volumes = content.quest_volumes.len(), "level quest volumes");
     log_memory("player content");
     let content = Arc::new(content);
     tracing::info!(

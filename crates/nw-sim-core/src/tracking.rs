@@ -99,8 +99,8 @@ use nw_content::player_attacks::AttackMotion;
 
 use crate::camera_check::{CameraBody, CameraCheck, CameraView, MAX_BOOM_M, MOUNTED_CAMERA_LAG_S};
 use crate::character::{
-    Character, CharacterInput, MountPaces, Posture, SPRINT_SPEED_MPS, swim_floor_at, wall_between,
-    yaw_axes,
+    Character, CharacterInput, Intent, MountPaces, Posture, SPRINT_SPEED_MPS, swim_floor_at,
+    wall_between, yaw_axes,
 };
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
@@ -240,6 +240,13 @@ pub const PAD_FOLLOW_SHARE: f32 = 0.25;
 pub const ATTACK_REWIND_RECORDS: usize = 8;
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
+/// How long after its press a dodge press let go before its attack's cancel window still waits
+/// for it, ms. Observed, dodge study 2026-11-29 (284 retail ledgers, retail's own slayer states):
+/// of the 1,070 dodge presses in an attack, a hit reaction or a roll whose own roll came late, 947
+/// rolled after the key was let go (a median 359 ms after the press); in 348 of them that came
+/// before the next press, the roll came 171 to 585 ms after the press (5th to 95th percentile),
+/// 653 ms at the 99th, 883 ms at most. The client's own buffer time is Unknown.
+pub const DODGE_BUFFER_MS: u64 = 700;
 
 /// The fastest a walking body comes down, m/s: a sprint down the steepest walkable slope. A
 /// camera that sinks faster shows a fall.
@@ -291,6 +298,9 @@ struct AttackPlay {
     /// A hit reaction: it moves the body along its facing, and neither a key nor a dodge or a
     /// block ends it before `keys_from_ms`.
     held: bool,
+    /// The windows a dodge ends it in, ms since its start (`CanDodgeCancel`); `None`: a dodge
+    /// ends it at any time.
+    dodge_windows_ms: Option<Vec<[f32; 2]>>,
 }
 
 impl AttackPlay {
@@ -304,7 +314,19 @@ impl AttackPlay {
             keys_from_ms,
             kept_mps: [0.0; 2],
             held,
+            dodge_windows_ms: None,
         }
+    }
+
+    /// Whether a dodge may end it now (`IfCanDodge`): before its start, in one of its cancel
+    /// windows, or at any time for an action without them.
+    fn dodge_free(&self) -> bool {
+        let at_ms = self.at_ms.max(0.0);
+        self.dodge_windows_ms.as_ref().is_none_or(|windows| {
+            windows
+                .iter()
+                .any(|[from, until]| (*from..*until).contains(&at_ms))
+        })
     }
 }
 
@@ -340,6 +362,10 @@ pub struct TrackedBody {
     unfit_records: u16,
     /// The camera of the record before, when it had one.
     last_camera: Option<Position>,
+    /// The record before held the dodge key.
+    dodge_key: bool,
+    /// Ms since the dodge press that waits for the attack's cancel window, while one waits.
+    dodge_wait_ms: Option<f32>,
 }
 
 impl TrackedBody {
@@ -357,6 +383,8 @@ impl TrackedBody {
             on_lacking_floor: false,
             unfit_records: 0,
             last_camera: None,
+            dodge_key: false,
+            dodge_wait_ms: None,
         }
     }
 
@@ -382,14 +410,17 @@ impl TrackedBody {
     }
 
     /// The server started an attack of motion `motion` `since_ms` ago (below 0: it starts that
-    /// much later), whose movement keys may end it from `keys_from_ms` after its start: its
-    /// animation moves the body from then on. The records the body took since its start are
-    /// taken again with its motion, over `ground` with the sea at `sea_level_m`. Gives where it
+    /// much later), whose movement keys may end it from `keys_from_ms` after its start and a
+    /// dodge in `dodge_windows_ms` (ms since its start, `CanDodgeCancel`; `None`: at any time):
+    /// its animation moves the body from then on. A dodge pressed outside the windows waits for
+    /// the next one while its key is held, and up to [`DODGE_BUFFER_MS`] after the press once
+    /// it is let go; then the body rolls. The records the body took since its start are taken
+    /// again with its motion, over `ground` with the sea at `sea_level_m`. Gives where it
     /// started: where the body stood before the first record taken again, else where it stands.
     pub fn start_attack(
         &mut self,
         motion: Arc<AttackMotion>,
-        keys_from_ms: f32,
+        (keys_from_ms, dodge_windows_ms): (f32, Option<Vec<[f32; 2]>>),
         since_ms: f32,
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
@@ -404,27 +435,27 @@ impl TrackedBody {
             rewind += 1;
         }
         let again: Vec<TakenRecord> = self.taken.drain(self.taken.len() - rewind..).collect();
-        self.attack = Some(AttackPlay::new(
-            motion,
-            keys_from_ms,
-            since_ms - rewound_ms,
-            false,
-        ));
+        self.attack = Some(AttackPlay {
+            dodge_windows_ms,
+            ..AttackPlay::new(motion, keys_from_ms, since_ms - rewound_ms, false)
+        });
+        self.dodge_wait_ms = None;
         let Some(first) = again.first() else {
             return self.character.position();
         };
         let started = first.before;
         self.character.land_at(started);
+        self.dodge_key = first.input.intent.dodge;
         for record in again {
-            let driven = self.attack_motion(record.input, record.velocity);
+            let (driven, input) = self.attack_motion(record.input, record.velocity);
             self.remember(record.input);
             match driven {
                 Some(driven) => {
                     self.character
-                        .step_driven(record.input, driven, ground, sea_level_m);
+                        .step_driven(input, driven, ground, sea_level_m);
                 }
                 None => {
-                    self.character.step(record.input, ground, sea_level_m);
+                    self.character.step(input, ground, sea_level_m);
                 }
             }
         }
@@ -475,23 +506,55 @@ impl TrackedBody {
     }
 
     /// The motion of the attack under way in the record of `input` (m on the ground plane),
-    /// when its animation moves the body; a body of velocity `velocity` that starts it keeps
-    /// what its motion keeps of that. `None` when no attack moves it (a dodge, a block, a
-    /// movement key past its marker or the motion's end ends it).
-    fn attack_motion(&mut self, input: CharacterInput, velocity: [f32; 2]) -> Option<[f32; 2]> {
-        let play = self.attack.as_mut()?;
+    /// when its animation moves the body, and the record's input for the character: with a
+    /// dodge press when a waiting one goes now; a body of velocity `velocity` that starts it
+    /// keeps what its motion keeps of that. `None` when no attack moves it (a dodge in its
+    /// window, a block, a movement key past its marker or the motion's end ends it).
+    fn attack_motion(
+        &mut self,
+        input: CharacterInput,
+        velocity: [f32; 2],
+    ) -> (Option<[f32; 2]>, CharacterInput) {
+        let pressed = input.intent.dodge && !self.dodge_key;
+        self.dodge_key = input.intent.dodge;
+        let Some(play) = self.attack.as_mut() else {
+            self.dodge_wait_ms = None;
+            return (None, input);
+        };
         let CharacterInput { intent, yaw, dt_s } = input;
         let dt_ms = dt_s * MS_PER_SECOND;
+        #[allow(clippy::cast_precision_loss, reason = "a buffer of under a second")]
+        let buffer_ms = DODGE_BUFFER_MS as f32;
+        self.dodge_wait_ms = if pressed {
+            Some(0.0)
+        } else {
+            self.dodge_wait_ms
+                .map(|waited| waited + dt_ms)
+                .filter(|waited| intent.dodge || *waited <= buffer_ms)
+        };
         let free = play.at_ms >= play.keys_from_ms;
         let over = play.at_ms >= play.motion.length_ms() || (free && intent.moves());
-        if ((intent.dodge || intent.block) && (free || !play.held)) || over {
+        let dodges = if play.held {
+            intent.dodge && free
+        } else {
+            self.dodge_wait_ms.is_some() && play.dodge_free()
+        };
+        let blocks = intent.block && (free || !play.held);
+        if dodges || blocks || over {
+            // A hit reaction's dodge goes by its own rule (the sim's breakout:
+            // [`TrackedBody::break_reaction`]); an attack's waiting dodge goes now.
+            let held = play.held;
             self.attack = None;
-            return None;
+            if held {
+                self.dodge_wait_ms = None;
+                return (None, input);
+            }
+            return (None, self.with_waiting_dodge(input));
         }
         let to_ms = play.at_ms + dt_ms;
         if to_ms <= 0.0 {
             play.at_ms = to_ms;
-            return None;
+            return (None, input);
         }
         let forward = *play.forward.get_or_insert_with(|| {
             let forward = yaw_axes(yaw).0;
@@ -523,10 +586,29 @@ impl TrackedBody {
             };
         }
         play.at_ms = to_ms;
-        Some([
-            right[0] * local[0] + forward[0] * local[1],
-            right[1] * local[0] + forward[1] * local[1],
-        ])
+        (
+            Some([
+                right[0] * local[0] + forward[0] * local[1],
+                right[1] * local[0] + forward[1] * local[1],
+            ]),
+            input,
+        )
+    }
+
+    /// `input` with the dodge press of the waiting dodge, when one waits: the character rolls
+    /// in this record ([`Character::forget_dodge_key`]).
+    fn with_waiting_dodge(&mut self, input: CharacterInput) -> CharacterInput {
+        if self.dodge_wait_ms.take().is_none() {
+            return input;
+        }
+        self.character.forget_dodge_key();
+        CharacterInput {
+            intent: Intent {
+                dodge: true,
+                ..input.intent
+            },
+            ..input
+        }
     }
 
     /// Its equip load category changes to `load` ([`Character::set_equip_load`]).
@@ -657,14 +739,15 @@ impl TrackedBody {
             self.character.enter_combat();
         }
         let before = self.character.position();
-        let driven = self.attack_motion(input.character, self.character.velocity());
+        let (driven, character_input) =
+            self.attack_motion(input.character, self.character.velocity());
         self.remember(input.character);
         let moved = match driven {
             Some(driven) => {
                 self.character
-                    .step_driven(input.character, driven, ground, sea_level_m)
+                    .step_driven(character_input, driven, ground, sea_level_m)
             }
-            None => self.character.step(input.character, ground, sea_level_m),
+            None => self.character.step(character_input, ground, sea_level_m),
         };
         let mut position = self.character.position();
         let resting = self.is_resting();
@@ -701,6 +784,11 @@ impl TrackedBody {
         // the body nothing, as a record with no camera.
         let met_floor = view.is_some_and(|view| camera_met_floor(view, ground));
         let view = view.filter(|_| !met_floor);
+        // A jump's records teach the camera check no boom: the check solves the boom from the
+        // server's own motion of the body while the view turns, and in a jump that motion is the
+        // key physics' alone (replay guard, 2026-11-29: a jump's motion that differed changed the
+        // pulled share of a later sword fight on the Linux newchar ship from 0 to 34 %).
+        let learned = self.camera.learning();
         let seen = view.and_then(|view| {
             self.camera.observe(
                 view,
@@ -711,6 +799,9 @@ impl TrackedBody {
                 input.boom_key,
             )
         });
+        if self.character.is_jumping() && !input.boom_key {
+            self.camera.keep_learning(learned);
+        }
         // A camera that has not looked at the body for [`RECOVER_AFTER_RECORDS`] shows where
         // the client is: the body goes there. In an action with no movement key or stick, the
         // first one does (see [`RECOVER_AFTER_RECORDS`]).
@@ -1173,7 +1264,7 @@ mod tests {
         // A quarter turn: the camera looks along -x.
         let yaw = std::f32::consts::FRAC_PI_2;
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), NO_KEYS_MS, 0.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             body.record(keys(0, yaw), &Flat, SEA);
         }
@@ -1195,7 +1286,7 @@ mod tests {
     #[test]
     fn an_attack_goes_along_the_record_s_yaw_whatever_the_keys() {
         let mut back = TrackedBody::new(start());
-        back.start_attack(lunge(), NO_KEYS_MS, 0.0, &Flat, SEA);
+        back.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             back.record(keys(-1, 0.0), &Flat, SEA);
         }
@@ -1210,7 +1301,7 @@ mod tests {
             .with_stick(Some([1.0, 0.0]))
             .toward_stick(0.0);
         let mut pad = TrackedBody::new(start());
-        pad.start_attack(lunge(), NO_KEYS_MS, 0.0, &Flat, SEA);
+        pad.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             let mut record = keys(0, yaw);
             record.character.intent = stick;
@@ -1287,6 +1378,63 @@ mod tests {
     }
 
     #[test]
+    fn a_dodge_pressed_outside_the_attack_s_windows_rolls_at_the_next_with_keyboard_and_controller()
+    {
+        // Dodge study 2026-11-29: 947 retail presses in an attack rolled at its window after the
+        // key was let go. The lunge's cancel windows: its first 50 ms and from 200 ms.
+        const WINDOWS_MS: [[f32; 2]; 2] = [[0.0, 50.0], [200.0, NO_KEYS_MS]];
+        const PRESS_RECORD: usize = 2;
+        const WINDOW_RECORD: usize = 6;
+        let back = |stick: bool, dodge: bool| TrackInput {
+            character: CharacterInput {
+                intent: Intent {
+                    dodge,
+                    ..if stick {
+                        Intent::default().with_stick(Some([0.0, -1.0]))
+                    } else {
+                        Intent::of_keys(false, true, false, false)
+                    }
+                },
+                yaw: 0.0,
+                dt_s: DT,
+            },
+            ..keys(0, 0.0)
+        };
+        for stick in [false, true] {
+            let mut body = TrackedBody::new(start());
+            body.start_attack(
+                lunge(),
+                (NO_KEYS_MS, Some(WINDOWS_MS.to_vec())),
+                0.0,
+                &Flat,
+                SEA,
+            );
+            let mut ys = Vec::new();
+            for record in 0..LUNGE_RECORDS {
+                body.record(back(stick, record == PRESS_RECORD), &Flat, SEA);
+                ys.push(body.position().y);
+            }
+            assert!(
+                ys[..WINDOW_RECORD].windows(2).all(|pair| pair[1] > pair[0]),
+                "the attack's motion goes on until the window: {ys:?}"
+            );
+            assert!(
+                ys[WINDOW_RECORD] < ys[WINDOW_RECORD - 1],
+                "the roll at the window, back along the keys: {ys:?}"
+            );
+            let mut free = TrackedBody::new(start());
+            free.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+            for record in 0..=PRESS_RECORD {
+                free.record(back(stick, record == PRESS_RECORD), &Flat, SEA);
+            }
+            assert!(
+                free.position().y < ys[PRESS_RECORD],
+                "an attack without windows rolls at the press"
+            );
+        }
+    }
+
+    #[test]
     fn a_breakout_ends_the_reaction_s_motion_and_not_an_attack_s() {
         let mut reacting = TrackedBody::new(start());
         reacting.start_reaction(lunge(), 200.0);
@@ -1298,7 +1446,7 @@ mod tests {
             "no reaction motion after the breakout"
         );
         let mut attacking = TrackedBody::new(start());
-        attacking.start_attack(lunge(), NO_KEYS_MS, 0.0, &Flat, SEA);
+        attacking.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
         attacking.break_reaction();
         attacking.record(keys(0, 0.0), &Flat, SEA);
         assert_ne!(attacking.position(), start(), "the attack's motion goes on");
@@ -1308,8 +1456,8 @@ mod tests {
     fn a_movement_key_takes_the_body_back_from_the_attack_s_marker_on() {
         let mut keyed = TrackedBody::new(start());
         let mut still = TrackedBody::new(start());
-        keyed.start_attack(lunge(), 100.0, 0.0, &Flat, SEA);
-        still.start_attack(lunge(), 100.0, 0.0, &Flat, SEA);
+        keyed.start_attack(lunge(), (100.0, None), 0.0, &Flat, SEA);
+        still.start_attack(lunge(), (100.0, None), 0.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             keyed.record(keys(1, 0.0), &Flat, SEA);
             still.record(keys(0, 0.0), &Flat, SEA);
@@ -1343,7 +1491,7 @@ mod tests {
             characters: &characters,
         };
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), NO_KEYS_MS, 0.0, &ground, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &ground, SEA);
         for _ in 0..LUNGE_RECORDS {
             body.record(keys(0, 0.0), &ground, SEA);
         }
@@ -1358,7 +1506,7 @@ mod tests {
     fn an_attack_older_than_the_body_s_records_goes_on_from_where_it_is() {
         // Started 200 ms ago, before any record the body took: 0.6 m of its 1 m are behind it.
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), NO_KEYS_MS, 200.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), 200.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             body.record(keys(0, 0.0), &Flat, SEA);
         }
@@ -1372,7 +1520,7 @@ mod tests {
     #[test]
     fn an_attack_that_starts_later_waits_for_its_start() {
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), NO_KEYS_MS, -100.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), -100.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             body.record(keys(0, 0.0), &Flat, SEA);
         }
@@ -1393,9 +1541,9 @@ mod tests {
         for _ in 0..FIRST_STEP_RECORDS {
             late.record(keys(1, 0.0), &Flat, SEA);
         }
-        late.start_attack(lunge(), NO_KEYS_MS, 100.0, &Flat, SEA);
+        late.start_attack(lunge(), (NO_KEYS_MS, None), 100.0, &Flat, SEA);
         let mut early = TrackedBody::new(start());
-        early.start_attack(lunge(), NO_KEYS_MS, 0.0, &Flat, SEA);
+        early.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             early.record(keys(1, 0.0), &Flat, SEA);
         }

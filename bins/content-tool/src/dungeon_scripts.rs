@@ -283,6 +283,8 @@ pub struct DungeonScriptsReport {
     pub open_world_encounters: usize,
     /// Encounters whose spawner entity has spawn rules (an area or a point spawner).
     pub encounters_with_spawner_rules: usize,
+    /// Encounters whose spawner entity has a schedule constraint.
+    pub encounters_with_schedule: usize,
     /// Encounters of an alias spawner (one per alias slice and spawn point), of
     /// [`Self::encounters`].
     pub grouped_encounters: usize,
@@ -390,12 +392,29 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The file names of the open world's named world event spawn groups start and end so (lower
+/// case): `Enc_WorldEvent_LakesideFarm_LostAttack_SpawnGroup`, the Preiddeu Farms defence event
+/// "Sneed's Revenge" (Observed, build 25810808: of the open world's capitals, eight kinds start
+/// with `Enc_WorldEvent_`, and this is the one spawn group among them). Without it the event never
+/// ran, and its spawn group's encounter spawns stood as plain mobs: Farmer Sneed came back at his
+/// spawn 62 s after each kill (game VM 2026-11-29 21:42:20 and 21:43:22), where no retail capture
+/// shows a mob at that spawn. Its capital names it without the slices folder, where the slice
+/// is (`slices/worldevents/monarchsbluffs/lakesidefarm/`).
+const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
+const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
+
 /// Whether the slice at `path` is a spawn group of the open world.
 fn is_spawn_group(path: &str) -> bool {
     let file = file_name(path);
-    SPAWN_GROUP_PREFIXES
-        .iter()
-        .any(|prefix| file.starts_with(prefix))
+    let named_event = file.starts_with(NAMED_EVENT_GROUP_PREFIX)
+        && file.ends_with(NAMED_EVENT_GROUP_SUFFIX)
+        && path
+            .strip_prefix(SLICES_DIR)
+            .is_some_and(|rest| rest.starts_with(PATH_SEPARATOR));
+    named_event
+        || SPAWN_GROUP_PREFIXES
+            .iter()
+            .any(|prefix| file.starts_with(prefix))
 }
 
 /// The pak path of a game mode's `SlicePath` (`Dungeon/LevelScripts/AmrineDungeon`).
@@ -900,7 +919,8 @@ pub struct MobTables {
     /// The vitals row of each creature slice asset of the mob prefab file ([`prefab_mobs`]).
     pub prefabs: HashMap<[u8; ASSET_ID_LEN], String>,
     /// Every creature slice asset of the mob prefab file with the CRC of each vitals row the
-    /// retail captures showed it with ([`MobSources::seen`]).
+    /// retail captures showed it with as a mob, objects left out ([`MobSources::seen`],
+    /// [`nw_content::mob_prefabs::MobPrefab::is_object`]).
     pub seen: HashSet<([u8; ASSET_ID_LEN], u32)>,
 }
 
@@ -927,6 +947,7 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
         prefabs: prefab_mobs(&table, &names),
         seen: table
             .iter()
+            .filter(|(_, prefab)| !prefab.is_object())
             .map(|((vitals, asset), _)| (asset, vitals))
             .collect(),
     }
@@ -1054,6 +1075,10 @@ fn build_encounter(
     let mut encounter = builder.encounter(&entity.name, path, spawned_script, placed)?;
     let bodies = std::mem::take(&mut builder.bodies);
     encounter.spawner = entity.rules;
+    encounter.schedule.clone_from(&entity.schedule);
+    if entity.schedule.is_some() {
+        report.encounters_with_schedule += 1;
+    }
     encounter.rewards = spawned_script.rewards().cloned();
     if entity.rules.is_some() {
         report.encounters_with_spawner_rules += 1;
@@ -1334,6 +1359,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             difficulty: None,
             rewards: None,
             objectives_component: root.objectives_component.map(u64::from),
+            schedule: None,
         })
     }
 
@@ -1405,8 +1431,30 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         if let Some(alias) = alias
             && alias.path.ends_with(ALIAS_SUFFIX)
         {
-            for AliasSlice { slice, percent } in self.alias(&alias.path)? {
-                target.slices.push(self.target_slice(&slice, percent)?);
+            // The creatures of a mixed alias that no capture showed keep their own rows
+            // ([`Self::alias_creature_rows`]): the target of the world boss adds
+            // (`alias_worldboss_admiralbrute_adds01`) names the same four slices as the adds'
+            // area spawner spawns.
+            let entries = self.alias(&alias.path)?;
+            let own_rows = self.alias_creature_rows(&entries)?;
+            for (index, AliasSlice { slice, percent }) in entries.into_iter().enumerate() {
+                let mut entry = self.target_slice(&slice, percent)?;
+                if entry.mob.is_none()
+                    && let Some((variant, _)) = own_rows.as_ref().and_then(|rows| rows.get(index))
+                {
+                    let level = self
+                        .mobs
+                        .levels
+                        .get(&variant.vitals_id.to_lowercase())
+                        .copied()
+                        .unwrap_or_default();
+                    entry.mob = Some(TargetMob {
+                        vitals_id: variant.vitals_id.clone(),
+                        category_id: String::new(),
+                        level,
+                    });
+                }
+                target.slices.push(entry);
             }
         }
         let index = self.targets.len();
@@ -1961,8 +2009,14 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 .filter(|entity| entity.variant.is_some())
                 .collect();
             let members = self.spawner_members(&path, &script, &spawners)?;
+            let mut variant = variant.clone();
+            if variant.vitals_id.is_empty()
+                && let Some(row) = self.spawned_creature_row(&script)?
+            {
+                variant.vitals_id = row;
+            }
             return Ok(SliceMobs {
-                variant: Some(variant.clone()),
+                variant: Some(variant),
                 count: u32::try_from(spawners.len()).unwrap_or(ONE_MOB),
                 by_difficulty: BTreeMap::new(),
                 refill: None,
@@ -2049,6 +2103,16 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     first = Some(mobs);
                 }
             }
+            if first.is_none()
+                && let Some(mixed) = self.alias_creature_rows(&candidates)?
+            {
+                first = mixed.first().map(|(variant, _)| SliceMobs {
+                    variant: Some(variant.clone()),
+                    count: ONE_MOB,
+                    ..SliceMobs::default()
+                });
+                alias_mobs = mixed;
+            }
             if let Some(mobs) = first {
                 found.count += count * mobs.count;
                 found.variant = mobs.variant;
@@ -2063,7 +2127,79 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 found.refill = area.or(mobs.refill);
             }
         }
+        // A creature slice whose own spawners spawn mobs is a body that calls its adds: its mob
+        // is its own row, not the row of the first add. Observed (game paks, build 25810808):
+        // `undead_admiral_brute_worldboss` holds the creature row `WB_Brute_Cutlass_AdmiralBrute`
+        // and spawns `undead_shaman_admiral_worldboss`, whose row is
+        // `WB_Brute_Cutlass_AdmiralBrute_ShamanMinion`; before this the boss slice got the
+        // shaman's row.
+        if found.variant.is_some()
+            && let Some(row) = script.creature_vitals()
+        {
+            return Ok(SliceMobs::one(row, &path));
+        }
         Ok(found)
+    }
+
+    /// The mobs of a spawner's mixed alias `candidates` whose creature slices no capture showed:
+    /// each entry's own creature row with its weight, when the alias has more than one entry,
+    /// every entry is a creature slice of no difficulty and no two have one row; else `None` (one slice with a
+    /// creature row can be a boss's attack object, which is no mob). Observed (game paks, build
+    /// 25810808): the area spawner of `admiral_brute_worldboss_addsintro` names no row and
+    /// spawns the alias `alias_worldboss_admiralbrute_adds01`, whose four creature slices hold
+    /// the rows `WB_Brute_Cutlass_AdmiralBrute_AlligatorMinion`, `..._GrenadierMinion`,
+    /// `..._BloatedCorpseMinion` and `..._SailorSwordMinion`. Bug before: such a spawner slice
+    /// had no mob here and then got a row of a sibling by its name (`..._OfficerMinion`).
+    fn alias_creature_rows(
+        &mut self,
+        candidates: &[AliasSlice],
+    ) -> Result<Option<Vec<(VitalsVariant, u32)>>, DungeonScriptsBuildError> {
+        if candidates.len() <= ONE_MOB as usize {
+            return Ok(None);
+        }
+        let mut rows: Vec<(VitalsVariant, u32)> = Vec::new();
+        for candidate in candidates {
+            let path = self.source.asset_path(&candidate.slice)?;
+            // An alias of one creature per difficulty is no mix (the corrupted breaches).
+            if slice_difficulty(&path).is_some() {
+                return Ok(None);
+            }
+            let script = read_script(&mut *self.source, &path, &mut self.report.missing_slices)?;
+            let Some(row) = script.as_ref().and_then(SliceScript::creature_vitals) else {
+                return Ok(None);
+            };
+            if rows.iter().any(|(known, _)| known.vitals_id == row) {
+                return Ok(None);
+            }
+            rows.push((
+                VitalsVariant {
+                    vitals_id: row.to_owned(),
+                    ..VitalsVariant::default()
+                },
+                candidate.percent,
+            ));
+        }
+        Ok(Some(rows))
+    }
+
+    /// The creature row of the slice that the first spawner of `script` spawns
+    /// ([`Self::spawned_slices`]): a point spawner whose `AIVariantProviderComponent` names no
+    /// row spawns its creature slice with that slice's own row. Observed (game paks, build
+    /// 25810808): `pointspawner_1wp_angryearth_sandworm_00` names no row and spawns
+    /// `slices/characters/sandworm`, whose creature row is `Sandworm`, the row of the retail
+    /// mob of that slice (mob prefab table); the world boss point spawners
+    /// (`pointspawner_1wp_worldboss_admiralbrute`) are the same.
+    fn spawned_creature_row(
+        &mut self,
+        script: &SliceScript,
+    ) -> Result<Option<String>, DungeonScriptsBuildError> {
+        for path in self.spawned_slices(script)? {
+            let spawned = read_script(&mut *self.source, &path, &mut self.report.missing_slices)?;
+            if let Some(row) = spawned.as_ref().and_then(SliceScript::creature_vitals) {
+                return Ok(Some(row.to_owned()));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -3156,6 +3292,45 @@ mod tests {
         let tiered = builder.target_slice(&tiered, 0).expect("tiered");
         assert!(tiered.alias_mobs.is_empty(), "mobs by difficulty roll none");
         assert_eq!(tiered.difficulty_mobs.len(), TIERS.len());
+        // No capture showed the creatures (the world boss adds): a mixed alias still gives each
+        // creature's own row, and an alias by difficulty gives none.
+        let unseen = HashSet::new();
+        let mut report = DungeonScriptsReport::default();
+        let mut builder = EncounterBuilder::new(
+            &mut source,
+            MobSources {
+                levels: &levels,
+                families: &families,
+                prefabs: None,
+                seen: &unseen,
+            },
+            &mut report,
+        );
+        let wave = AssetRef {
+            path: WAVE.to_owned(),
+            guid: [7; ASSET_ID_LEN],
+        };
+        let wave = builder.target_slice(&wave, 0).expect("wave");
+        let rows: Vec<(&str, u32)> = wave
+            .alias_mobs
+            .iter()
+            .map(|entry| (entry.mob.vitals_id.as_str(), entry.percent))
+            .collect();
+        assert_eq!(rows, KINDS.map(|(_, vitals, percent)| (vitals, percent)));
+        assert_eq!(
+            wave.mob.map(|mob| mob.vitals_id).as_deref(),
+            Some(KINDS[0].1)
+        );
+        let tiered = AssetRef {
+            path: TIERED.to_owned(),
+            guid: [8; ASSET_ID_LEN],
+        };
+        let tiered = builder.target_slice(&tiered, 0).expect("tiered");
+        assert!(tiered.alias_mobs.is_empty());
+        assert!(
+            tiered.mob.is_none(),
+            "an unseen creature by difficulty is no mob"
+        );
     }
 
     /// A spawner slice whose point spawners name more than one vitals row keeps each spawner's
@@ -3347,6 +3522,93 @@ mod tests {
             "an unseen creature row leaves the slice's own vitals row"
         );
         assert_eq!(mob(&mut source, &seen, SPEAR, SPEAR_GUID), None);
+    }
+
+    /// The world boss point spawner names no row: it spawns the boss's creature slice with that
+    /// slice's own row; and the boss slice, which spawns its add, keeps its own row
+    /// (`pointspawner_1wp_worldboss_admiralbrute`, `undead_admiral_brute_worldboss` and
+    /// `undead_shaman_admiral_worldboss` of build 25810808).
+    #[test]
+    fn a_spawner_with_no_row_and_a_boss_that_calls_adds_take_the_boss_slice_s_own_row() {
+        const POINT: &str = "slices/characters/test_pointspawner_worldboss.dynamicslice";
+        const BOSS: &str = "slices/characters/test_brute_worldboss.dynamicslice";
+        const ADD: &str = "slices/characters/test_shaman_worldboss.dynamicslice";
+        const POINT_GUID: u8 = 21;
+        const BOSS_GUID: u8 = 22;
+        const ADD_GUID: u8 = 23;
+        const BOSS_ROW: &str = "WB_Brute_Cutlass_AdmiralBrute";
+        const ADD_ROW: &str = "WB_Brute_Cutlass_AdmiralBrute_ShamanMinion";
+        let spawner_of = |guid: u8, path: &str| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        asset("m_sliceAsset", guid, path),
+                        value("m_spawnOnInitialize", &[1]),
+                    ],
+                ),
+                POINT_SPAWNER_TYPE,
+            )
+        };
+        let point = slice(vec![entity(
+            1,
+            "Spawner",
+            vec![
+                typed(
+                    named("element", vec![value("m_vitalsTableRowId", b"")]),
+                    VARIANT_PROVIDER_TYPE,
+                ),
+                spawner_of(BOSS_GUID, BOSS),
+            ],
+        )]);
+        let boss = slice(vec![
+            entity(1, "Creature", vec![creature_vitals(BOSS_ROW)]),
+            entity(2, "AddSpawner", vec![spawner_of(ADD_GUID, ADD)]),
+        ]);
+        let add = slice(vec![entity(
+            1,
+            "Add",
+            vec![typed(
+                named(
+                    "element",
+                    vec![value("m_vitalsTableRowId", ADD_ROW.as_bytes())],
+                ),
+                VARIANT_PROVIDER_TYPE,
+            )],
+        )]);
+        let mut source = Slices(HashMap::from([
+            (POINT.to_owned(), point),
+            (BOSS.to_owned(), boss),
+            (ADD.to_owned(), add),
+        ]));
+        let levels = HashMap::new();
+        let families = HashMap::new();
+        let seen = HashSet::new();
+        let mut report = DungeonScriptsReport::default();
+        let mut builder = EncounterBuilder::new(
+            &mut source,
+            MobSources {
+                levels: &levels,
+                families: &families,
+                prefabs: None,
+                seen: &seen,
+            },
+            &mut report,
+        );
+        let mut row_of = |path: &str, guid: u8| {
+            let slice = AssetRef {
+                path: path.to_owned(),
+                guid: [guid; ASSET_ID_LEN],
+            };
+            builder
+                .target_slice(&slice, 1)
+                .expect("slice")
+                .mob
+                .map(|mob| mob.vitals_id)
+        };
+        assert_eq!(row_of(POINT, POINT_GUID).as_deref(), Some(BOSS_ROW));
+        assert_eq!(row_of(BOSS, BOSS_GUID).as_deref(), Some(BOSS_ROW));
+        assert_eq!(row_of(ADD, ADD_GUID).as_deref(), Some(ADD_ROW));
     }
 
     /// A nested spawner that waits for a trigger is no mob of its slice (the soul harvester's
@@ -3941,6 +4203,21 @@ mod tests {
         let myrkgard =
             "coatgen/827a175a/enc_darkness_major_portal_sm_01_spawn_169199085.dynamicslice";
         assert!(is_darkness_event(myrkgard) && is_spawn_group(myrkgard));
+        assert_eq!(
+            placed_script(
+                "WorldEvents/MonarchsBluffs/LakesideFarm/Enc_WorldEvent_LakesideFarm_LostAttack_SpawnGroup",
+                is_spawn_group
+            )
+            .as_deref(),
+            Some(
+                "slices/worldevents/monarchsbluffs/lakesidefarm/enc_worldevent_lakesidefarm_lostattack_spawngroup.dynamicslice"
+            ),
+            "a named world event's spawn group, in the slices folder"
+        );
+        assert!(
+            !is_spawn_group("coatgen/1/enc_worldevent_sporepuff.dynamicslice"),
+            "a named world event that is no spawn group"
+        );
         assert!(!is_breach_group(myrkgard), "an event is no breach group");
         assert!(!is_darkness_event(
             "coatgen/16c655c7/darkness_spawngroup_minor_master_3023200876.dynamicslice"

@@ -44,6 +44,10 @@ const END_CHEST_PREFIX: &str = "lootlarge";
 const END_CHEST_REACH_M: f32 = 40.0;
 /// The source words of the end chest's plan line.
 const END_CHEST_SOURCE: &str = "the run's end chest";
+/// How far from the end chest's node a player may stand when the plan names the chest's gather,
+/// m (Inferred: within a gather's reach, so the chest is the nearest node of its kind; the other
+/// large containers of a level stand 100 m and more from its end chest).
+const END_CHEST_GO_M: f32 = 5.0;
 /// One kill: the last boss.
 const ONE: u32 = 1;
 
@@ -174,8 +178,10 @@ impl SimWorld {
             let last = self.last_boss_encounter()?;
             return encounters.find(|(_, encounter)| std::ptr::eq(*encounter, last));
         }
+        // An encounter that waits for the one before it in the script's wave order has no mob
+        // yet (the Hatchery's boss comes after its three waves and the Gruntmaster).
         encounters.find(|(index, encounter)| {
-            !run.encounter_done(*index) && boss_spawn(encounter).is_some()
+            !run.encounter_done(*index) && !run.held(*index) && boss_spawn(encounter).is_some()
         })
     }
 
@@ -185,12 +191,29 @@ impl SimWorld {
     /// Goliaths: Horus takes no hits while the Brute stands, and both must fall at once; live
     /// 2026-11-24 05:02:48Z a group fought only the Brute in the `Both` phase).
     pub(super) fn boss_now(&self, index: usize, encounter: &Encounter) -> Option<VitalsSpawn> {
+        self.boss_now_in(self.dungeon_run.as_ref(), index, encounter)
+    }
+
+    /// Whether the boss of the instance's `encounter` (encounter `index` of its run) fell and no
+    /// mob of the encounter stands, while the encounter has yet to end: its end comes without a
+    /// fight. Observed (retail `99f_msq_er_fightliang`): Liang's death sends `Phase4_started`,
+    /// and `Phase 4 Cleanup` (a 1 s wave) ends the encounter.
+    pub(super) fn boss_fell(&self, index: usize, encounter: &Encounter) -> bool {
+        self.dungeon_run.as_ref().is_some_and(|run| {
+            !run.encounter_done(index) && run.fell(index, &boss_targets(encounter))
+        })
+    }
+
+    /// The boss of `encounter` (encounter `index` of `run`, an instance's or the open world's)
+    /// to fight now, as [`Self::boss_now`] says.
+    pub(super) fn boss_now_in(
+        &self,
+        run: Option<&super::dungeon_script::DungeonRun>,
+        index: usize,
+        encounter: &Encounter,
+    ) -> Option<VitalsSpawn> {
         let targets = boss_targets(encounter);
-        let living = self
-            .dungeon_run
-            .as_ref()
-            .map(|run| run.living_mobs_of(index))
-            .unwrap_or_default();
+        let living = run.map(|run| run.living_mobs_of(index)).unwrap_or_default();
         let standing = living
             .iter()
             .filter(|(entity, target)| {
@@ -294,9 +317,28 @@ impl SimWorld {
         vec![format!("{word} {objective}")]
     }
 
+    /// Whether player `number` has not opened the run's end chest and stands farther than
+    /// [`END_CHEST_GO_M`] from its node `at`: the plan takes it there first. Live 2026-11-29
+    /// 08:47Z (VM, Amrine): the bots stood over 100 m from the end chest (node 23, 26 m from the
+    /// last boss's encounter) when the plan named the chest, and each opened the `LootLargeT3`
+    /// nearest to itself (nodes 26, 27, 25 of the same kind, 120 m and more away).
+    fn away_from(&self, number: u64, at: Position) -> bool {
+        !self.opened_end_chest(number)
+            && self
+                .world
+                .iter_entities()
+                .find(|entity| {
+                    entity
+                        .get::<super::Player>()
+                        .is_some_and(|player| player.number == number)
+                })
+                .and_then(|entity| entity.get::<super::Body>())
+                .is_some_and(|body| body.motion.position().horizontal_distance(at) > END_CHEST_GO_M)
+    }
+
     /// The `!questplan` lines of the run of game mode `mode` for player `number`: its entry
-    /// outside the instance, the last boss while the run goes on, then the end chest; a
-    /// catacombs run's own plan ([`Self::catacomb_plan`]).
+    /// outside the instance, the last boss while the run goes on, then the end chest (a walk to
+    /// it first); a catacombs run's own plan ([`Self::catacomb_plan`]).
     pub(crate) fn run_plan_lines(&self, number: u64, mode: &str) -> Vec<String> {
         let plan = if !self.runs_mode(mode) {
             self.trial_into(
@@ -331,6 +373,10 @@ impl SimWorld {
                     ),
                 },
                 (true, true) => match self.end_chest() {
+                    Some((_, at)) if self.away_from(number, at) => StepPlan::Go {
+                        at,
+                        territory: None,
+                    },
                     Some((chest, _)) if !self.opened_end_chest(number) => StepPlan::Item {
                         item: chest.clone(),
                         count: ONE,
@@ -347,7 +393,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nw_world::dungeon_scripts::{Spawn, Stage, StageObjective, Target, TargetMob};
 
     use super::super::expedition_scripts::expedition_script;
@@ -368,6 +414,32 @@ mod tests {
         assert_eq!(last_boss_stem(amrine), Some("dg_enc_windsward_00_boss"));
         let dynasty = expedition_script("DungeonEbonscale00").expect("Dynasty");
         assert_eq!(last_boss_stem(dynasty), Some("dg_enc_ebonscale_00_empress"));
+    }
+
+    /// A player farther than a gather's reach from the end chest walks there first (live Amrine
+    /// 2026-11-29: the bots opened the nearest large chests of the kind, not the end chest).
+    #[test]
+    fn a_player_away_from_the_end_chest_goes_there_first() {
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at};
+        const PLAYER: u64 = 3;
+        let mut world = crate::world::tests::world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let at_player = Position {
+            x: 0.0,
+            y: 10.0,
+            z: 50.0,
+        };
+        let far = Position {
+            x: END_CHEST_GO_M + 1.0,
+            ..at_player
+        };
+        assert!(world.away_from(PLAYER, far));
+        assert!(
+            !world.away_from(PLAYER, at_player),
+            "at the chest: its gather"
+        );
     }
 
     /// A trial's next boss is its first encounter with a tracked boss that is not done.
@@ -450,7 +522,7 @@ mod tests {
 
     /// An encounter whose top stage tracks its second target, the boss, which a child stage
     /// spawns at [`BOSS_AT`] beside an add of the first target.
-    fn boss_encounter() -> Encounter {
+    pub(in crate::world) fn boss_encounter() -> Encounter {
         let mob = |vitals: &str| TargetSlice {
             mob: Some(TargetMob {
                 vitals_id: vitals.to_owned(),

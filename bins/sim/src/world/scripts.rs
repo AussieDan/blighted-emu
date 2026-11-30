@@ -12,6 +12,7 @@ use nw_common::time::unix_ms;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::script::{FALSE, LevelDesign, NEXT, ScriptGraph, ScriptValue, TRUE};
 
+use super::gear::ItemReason;
 use super::{Player, SimWorld};
 use crate::world::Body;
 use nw_sim_core::Position;
@@ -685,7 +686,12 @@ impl SimWorld {
             Block::GiveItem { item, quantity } => {
                 match run.player {
                     Some(number) => {
-                        let given = self.give_loot(number, vec![(item.clone(), *quantity)], now_ms);
+                        let given = self.give_loot(
+                            number,
+                            vec![(item.clone(), *quantity)],
+                            ItemReason::Instance,
+                            now_ms,
+                        );
                         engine.note(run, if given { "" } else { NOT_ALL_GIVEN });
                     }
                     None => engine.note(run, NO_PLAYER),

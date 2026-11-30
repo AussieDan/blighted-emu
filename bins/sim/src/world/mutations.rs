@@ -34,7 +34,9 @@ use nw_messages::{
 };
 use nw_sim_core::Health;
 
+use super::gear::ItemReason;
 use super::quest_objects::grant;
+use super::wallet::CoinReason;
 use super::{Player, SimWorld, unix_ns};
 use nw_content::rewards::Reward;
 
@@ -402,10 +404,13 @@ impl SimWorld {
             if let Some(mut player) = self.world.get_mut::<Player>(entity) {
                 grant(
                     &mut player,
-                    &Reward {
-                        item: None,
-                        ..reward.clone()
-                    },
+                    (
+                        &Reward {
+                            item: None,
+                            ..reward.clone()
+                        },
+                        CoinReason::Expedition,
+                    ),
                     &content.gameplay,
                 );
                 if let Some(slot) = slot {
@@ -414,7 +419,12 @@ impl SimWorld {
             }
             self.push_arena_change(entity);
             if let Some((item, _)) = &reward.item {
-                self.give_loot(number, vec![(item.clone(), ONE)], now_ms);
+                self.give_loot(
+                    number,
+                    vec![(item.clone(), ONE)],
+                    ItemReason::Instance,
+                    now_ms,
+                );
             }
         }
         tracing::info!(game_mode = %context.set.game_mode, difficulty = context.difficulty, "mutated run complete");

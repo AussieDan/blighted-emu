@@ -3067,7 +3067,12 @@ pub(super) mod tests {
         ) -> Option<u64> {
             None
         }
-        fn spawn_object(&mut self, _slice: &str, _at: [f32; 3], _yaw_deg: f32) -> Option<u64> {
+        fn spawn_object(
+            &mut self,
+            _slice: (&str, Option<[u8; nw_world::slice_data::GUID_LEN]>),
+            _at: [f32; 3],
+            _yaw_deg: f32,
+        ) -> Option<u64> {
             None
         }
         fn remove(&mut self, _entity: u64) {}

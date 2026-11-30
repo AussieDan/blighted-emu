@@ -37,7 +37,7 @@ use nw_content::combat::{CombatData, MobGuard};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
     BrainAction, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack, MobState,
-    Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_max_health, walk_within,
+    Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health, walk_within,
 };
 pub use nw_world::records::VitalsSpawn;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -102,6 +102,8 @@ const AGGRO_GRID_DRIFT_M: f32 = 10.0;
 /// 0.2319 against `Attack` 0.25, swarmer 0.3236 against `Attack_Crawler_Swipe` 0.35, Thorpe
 /// 0.2604 against `Attack_Stab_02_P1` 0.28).
 pub const ROW_CARRIES_ATTACK: f64 = 1.0;
+/// The multiple of a mob's base hit before any mutation changes it.
+const PLAIN_DAMAGE_MOD: f64 = 1.0;
 
 /// The entity number of the mob of spawn `index`.
 pub const fn mob_entity(index: u32) -> u64 {
@@ -914,6 +916,9 @@ impl Mobs {
                 if let Some(guard) = kind.guard {
                     mind.set_guard(guard);
                 }
+                if let Some(tier) = kind.difficulty_tier {
+                    mind.set_difficulty_tier(tier);
+                }
                 if let Some(chase_m) = self
                     .ai
                     .chase_fallback(mind.archetype(), kind.creature_type.as_deref())
@@ -930,8 +935,12 @@ impl Mobs {
                 kind.category_health_mod,
             )),
             attack: MobAttack {
-                base_damage: level.base_damage,
-                damage_mod: kind.damage_mod,
+                base_damage: mob_base_hit(
+                    level.base_damage,
+                    kind.damage_mod,
+                    kind.category_damage_mod,
+                ),
+                damage_mod: PLAIN_DAMAGE_MOD,
                 factor: ROW_CARRIES_ATTACK,
             },
             mind,
@@ -4160,6 +4169,68 @@ mod retail_tests {
         assert_eq!(at(&mobs, 0).z, HEIGHT);
     }
 
+    /// A risen of the Preiddeu Farms defence (`Risen_Grunt_15_12MB03`, shown as
+    /// `risen_left_arm`) with an attack objective and no target walks to the objective and
+    /// strikes it: its tree's `Base_ObjectiveBehaviors` plays `Attack_Structure_CAGE_Task`
+    /// within 2.25 m (the grid's `BaseAI_Objectives.actionlist`), whose fragment in
+    /// `npc_risen_anims.adb` holds a `CAGE-Damage` clip of row `Attack_Structure`. Observed
+    /// (shared retail capture of the event, record time 1781615888 s on): the risen of the first
+    /// sub wave spawned 45.9 m from the nearest supply at 585.5 s, and it took its first hit at
+    /// 597.105 s.
+    #[test]
+    fn a_retail_risen_walks_to_its_attack_objective_and_strikes_it() {
+        const ID: &str = "Risen_Grunt_15_12MB03";
+        const LEFT_ARM: &str = "35ffb984091c5b64a2a9b2cd0294c3f2";
+        const STRUCTURE_ROW: &str = "Attack_Structure";
+        const OBJECTIVE: u64 = 1 << 44;
+        const AWAY_M: f32 = 20.0;
+        /// Out of its sight behind it, in the wake radius.
+        const WATCHER_M: f32 = 50.0;
+        const RUN_MS: u64 = 30_000;
+        /// The tree's melee range of the objective, and a body's slack.
+        const STRIKE_M: f32 = 2.25 + 0.5;
+        let mut mobs = retail_mobs(
+            vec![spawn_at(SPAWN_X, ID, TEST_LEVEL)],
+            &[(ID, asset(LEFT_ARM))],
+        );
+        let spawn = at(&mobs, 0);
+        let objective = Position {
+            x: spawn.x + AWAY_M,
+            ..spawn
+        };
+        mobs.tree_mut(mob_entity(0))
+            .expect("a tree")
+            .set_attack_objective(Some((OBJECTIVE, objective)));
+        let watcher = player_at(SPAWN_X - WATCHER_M);
+        let (mut strikes, mut fragments, mut serial) = (Vec::new(), Vec::new(), None);
+        for now in (0..RUN_MS).step_by(TICK_MS as usize) {
+            strikes.extend(mobs.tick(&[watcher], now, &Flat, 1));
+            played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+        }
+        assert_eq!(mobs.target(mob_entity(0)), None, "{fragments:?}");
+        let first = strikes
+            .first()
+            .unwrap_or_else(|| panic!("no strike: {fragments:?}"));
+        assert_eq!(first.target, OBJECTIVE);
+        assert_eq!(
+            first.strike.as_ref().map(|strike| strike.row.as_str()),
+            Some(STRUCTURE_ROW)
+        );
+        assert!(
+            strikes.iter().all(|strike| strike.target == OBJECTIVE),
+            "only the objective"
+        );
+        assert!(
+            at(&mobs, 0).horizontal_distance(objective) <= STRIKE_M,
+            "{:?}",
+            at(&mobs, 0)
+        );
+        assert!(
+            fragments.iter().any(|fragment| fragment == STRUCTURE_ROW),
+            "{fragments:?}"
+        );
+    }
+
     #[test]
     fn the_tutorials_swarmer_and_risen_fight_with_their_trees() {
         const SWARMER_ID: &str = "Corruption_Entity_Crawler_FTUE";
@@ -4250,6 +4321,108 @@ mod retail_tests {
                 .any(|fragment| fragment.starts_with("Attack_Stretch")),
             "{:?}",
             fragments[1]
+        );
+    }
+
+    /// Mobs of the vitals ids `kinds`, each shown with its slice asset, on the retail trees and
+    /// the content's own mob types and levels.
+    fn content_mobs(kinds: &[(&str, [u8; ASSET_ID_LEN])]) -> Mobs {
+        let looks: LookAssets = kinds
+            .iter()
+            .map(|(id, asset)| (lowercase_crc32(id), *asset))
+            .collect();
+        let bundle = nw_content::bundle::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("bundle");
+        let mut combat = test_combat();
+        combat.data = Arc::new(
+            CombatData::from_tables(&bundle.tables, &CombatRows::default()).expect("rows"),
+        );
+        combat.ai = Arc::new(MobAi::new(retail_data(), AiRates::default(), looks));
+        let mut mobs = Mobs::new(Vec::new().into(), &combat);
+        mobs.set_cells(every);
+        mobs
+    }
+
+    /// Valoth, Tempest High Priest, and his swarmer as the retail fights showed them (findings
+    /// `2026-11-30-valoth-retail-fight.md`): level 5, 2340 and 156 health, base hits 178 and 27;
+    /// Valoth stabs (`1H_Knife_Stab_Attack1`, 0.3), slashes twice (`1H_Knife_Slash_Attack1`,
+    /// 0.25, the two hits about 0.5 s apart) and casts his mark (`Cultist_MarkOfCorruption`,
+    /// 0.7, which weakens), and never his `Cultist_CorruptingLight` (his row's difficulty tier 1).
+    #[test]
+    fn valoth_and_his_swarmer_have_their_retail_health_hits_and_attacks() {
+        const VALOTH_ID: &str = "Damned_Cultist_Named_03";
+        const VALOTH_ASSET: &str = "f507b0c320b35746a35ab40b54c43904";
+        const SWARMER_ID: &str = "Corruption_Swarmer_Chaplain_Minion";
+        const LEVEL: u32 = 5;
+        const TABLE: &str = "DamnedCultistDamageTable";
+        const RETAIL_ROWS: [&str; 3] = [
+            "1H_Knife_Stab_Attack1",
+            "1H_Knife_Slash_Attack1",
+            "Cultist_MarkOfCorruption",
+        ];
+        const FIGHT_MS: u64 = 90_000;
+        let mut mobs = content_mobs(&[
+            (VALOTH_ID, asset(VALOTH_ASSET)),
+            (SWARMER_ID, asset(SWARMER)),
+        ]);
+        let spawn = |mobs: &mut Mobs, id: &str| {
+            mobs.spawn_personal(spawn_at(SPAWN_X, id, LEVEL), PLAYER, false, None, None, 0)
+                .expect(id)
+        };
+        let valoth = spawn(&mut mobs, VALOTH_ID);
+        let swarmer = spawn(&mut mobs, SWARMER_ID);
+        let health_and_hit = |mobs: &mut Mobs, mob: u64| {
+            mobs.get_mut(mob)
+                .map(|mob| (mob.health.max(), mob.attack.base_damage))
+        };
+        assert_eq!(health_and_hit(&mut mobs, valoth), Some((2340, 178.0)));
+        assert_eq!(health_and_hit(&mut mobs, swarmer), Some((156, 27.0)));
+        mobs.remove_personal(swarmer);
+        let player = Seen {
+            entity: PLAYER,
+            position: Position {
+                y: super::tests::ROW_Y + 2.0,
+                ..player_at(SPAWN_X).position
+            },
+        };
+        let mut rows: Vec<String> = Vec::new();
+        let mut fragments = Vec::new();
+        let mut serial = None;
+        for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+            for hit in mobs.tick(&[player], now, &Flat, 1) {
+                if let Some(strike) = hit.strike.filter(|_| hit.mob == valoth) {
+                    assert_eq!(strike.table, TABLE);
+                    rows.push(strike.row);
+                }
+            }
+            played(&mobs, valoth, &mut serial, &mut fragments);
+        }
+        for row in RETAIL_ROWS {
+            assert!(rows.iter().any(|own| own == row), "{row}: {rows:?}");
+        }
+        assert!(
+            rows.iter().all(|row| RETAIL_ROWS.contains(&row.as_str())),
+            "{rows:?}"
+        );
+        assert!(
+            !fragments
+                .iter()
+                .any(|fragment| fragment == "Cultist_CorruptingLight"),
+            "{fragments:?}"
+        );
+        // His mark weakens its target for 20 s (retail: `AI_Weaken` from the mark at 58.726 s
+        // to 1796043273.140 s, its second application).
+        const MARK: &str = "Cultist_MarkOfCorruption";
+        const WEAKEN: &str = "AI_Weaken";
+        const WEAKEN_MS: u64 = 20_000;
+        let bundle = nw_content::bundle::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("bundle");
+        let effects = nw_content::status_effects::StatusEffectRules::from_tables(&bundle.tables);
+        let weaken = effects.by_id(WEAKEN).expect(WEAKEN);
+        assert_eq!(weaken.duration_ms, Some(WEAKEN_MS));
+        assert_eq!(
+            effects.on_hit(nw_content::status_effects::RowKey::of(TABLE, MARK)),
+            [weaken.crc]
         );
     }
 
@@ -6051,10 +6224,12 @@ mod retail_tests {
     }
 
     #[test]
-    fn a_mob_in_a_pocket_of_the_walk_map_finds_its_way_home_without_it() {
+    fn the_beach_camp_sailor_under_a_low_roof_finds_its_way_home() {
         // Live 2026-11-26 00:17:08: a sailor of the beach camp gave up a player on a raised
         // object, stood under a low roof 28.5 m from its spawn and reset every 3.5 s for
-        // minutes without a step home (`ResetToHome`, `reachable=false`).
+        // minutes without a step home (`ResetToHome`, `reachable=false`). The map rule refuses
+        // that place (a low roof); the middle of its cell has no floor near the feet, so the map
+        // judges it at the feet, closes it (2026-11-29), and a way search walks out of it.
         const STOOD: Position = Position {
             x: 7161.24,
             y: 3126.70,
@@ -6066,7 +6241,6 @@ mod retail_tests {
             z: 43.21,
         };
         const HOME_M: f32 = 1.0;
-        const OUT_M: f32 = 1.0;
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let level = real_ground();
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
@@ -6074,22 +6248,26 @@ mod retail_tests {
             nw_sim_core::walk_map::MOB_BODY,
             true,
         );
-        // The place is a pocket of the map: the search over the map gives the way without it.
-        let plan = crate::mob_path::find_path(&ground, STOOD, HOME, None, false).expect("a way");
-        assert!(plan.off_map, "the way out of the pocket is off the map");
-        let end = plan.points.last().copied().expect("its end");
-        assert!(
-            !ground.closed_by_walk_map(end) && end.horizontal_distance(STOOD) > OUT_M,
-            "the way ends on the map outside the pocket: {end:?}"
+        assert_eq!(
+            nw_sim_core::walk_map::stands(level.ground(), STOOD, &nw_sim_core::walk_map::MOB_BODY),
+            Err(nw_sim_core::walk_map::Refusal::LowRoof)
         );
-        // From there the map gives the whole way home.
-        let home = crate::mob_path::find_path(&ground, end, HOME, None, false).expect("a way");
+        assert!(ground.closed_by_walk_map(STOOD), "the map closes the place");
+        // The map gives the whole way home, on places it keeps open.
+        let home = crate::mob_path::find_path(&ground, STOOD, HOME, None, false).expect("a way");
         let last = home.points.last().copied().expect("its end");
         assert!(
             home.complete && !home.off_map && last.horizontal_distance(HOME) <= HOME_M,
             "the way home ends {} m from home, complete {}",
             last.horizontal_distance(HOME),
             home.complete
+        );
+        assert!(
+            home.points
+                .iter()
+                .all(|point| !ground.closed_by_walk_map(*point)),
+            "the way stays on the map: {:?}",
+            home.points
         );
     }
 
@@ -6476,4 +6654,170 @@ mod retail_tests {
 
     /// The rows of the scale test start here.
     const ROW_Y_OFFSET: f32 = 1_000.0;
+
+    /// With the walk map on, the pig of the Preiddeu Farms pen never stands with its middle at
+    /// the face of the pen's fence. Live 2026-11-29 21:41:36 to 21:41:58 and 21:43:23 to 21:43:28:
+    /// it stood at (7612.58, 2959.02), (7609.34, 2959.01) and (7610.76, 2959.08), 0 to 0.05 m in
+    /// front of the fence box (top 84.69 m, 1.27 m over the pen's floor), seen half inside the
+    /// fence; the walk map rule refuses those places (a ledge within the body's radius), but the
+    /// middle of their cell is on the fence's top and the map kept the cell open. Retail (a shared
+    /// retail capture of the Sneed's Revenge event, record time 1781616220 s, the mob that appears
+    /// at this pig's spawn): it wandered the pen and left it through the open west gate at
+    /// (7608.93, 2956.91), as ours may.
+    #[test]
+    fn with_the_walk_map_the_preiddeu_farms_pig_stands_off_its_pen_fence() {
+        const PIG_ID: &str = "Pig_Domestic_19";
+        const PIG: &str = "dcede3f23a4a51f09dadec029bfc3cd4";
+        const SPAWN_XY: [f32; 2] = [7613.0, 2953.0];
+        /// The places where the live pig stood in front of the fence.
+        const AT_THE_FENCE: [Position; 4] = [
+            Position {
+                x: 7612.5835,
+                y: 2959.0183,
+                z: 83.6222,
+            },
+            Position {
+                x: 7609.338,
+                y: 2959.0105,
+                z: 83.6222,
+            },
+            Position {
+                x: 7610.76,
+                y: 2959.08,
+                z: 83.6222,
+            },
+            Position {
+                x: 7612.3,
+                y: 2959.05,
+                z: 83.6222,
+            },
+        ];
+        const WANDER_MS: u64 = 600_000;
+        /// The longest crossing of closed places out of the pen's gate, ms (a walk of 1 m).
+        const CROSSING_MS: u64 = 1_000;
+        /// A player this far south of the pen keeps the pig awake and does not come near it.
+        const WATCHER_SOUTH_M: f32 = 30.0;
+        /// The pig wanders at least this far from its spawn in the run.
+        const WANDERS_M: f32 = 1.0;
+        let (mut mobs, level, home) = mob_at_spawn(PIG_ID, PIG, SPAWN_XY);
+        let watcher_y = home.y - WATCHER_SOUTH_M;
+        let watcher = Seen {
+            entity: PLAYER,
+            position: Position {
+                x: home.x,
+                y: watcher_y,
+                z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
+            },
+        };
+        // The map once, over the level's own ground (`real_ground` may hold the map already).
+        let ground = nw_sim_core::walk_map::WalkMapGround::new(
+            level.ground(),
+            nw_sim_core::walk_map::MOB_BODY,
+            true,
+        );
+        for place in AT_THE_FENCE {
+            assert!(
+                ground.closed_by_walk_map(place),
+                "the map closes {place:?} at the fence"
+            );
+        }
+        let entity = mob_entity(0);
+        let mut off_since = None;
+        let mut moved: f32 = 0.0;
+        for now in (0..WANDER_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[watcher], now, &ground, 1);
+            let stands_at = at(&mobs, 0);
+            moved = moved.max(stands_at.horizontal_distance(home));
+            if ground.closed_by_walk_map(stands_at) {
+                let since = *off_since.get_or_insert(now);
+                assert!(
+                    now - since <= CROSSING_MS,
+                    "{since} to {now} ms: mob {entity} stands off the map at {stands_at:?}"
+                );
+            } else {
+                off_since = None;
+            }
+        }
+        assert!(
+            moved > WANDERS_M,
+            "it wanders: {moved} m from its spawn at the most"
+        );
+    }
+
+    /// With the walk map on, the beetles of the Preiddeu Farms gate keep their own body's
+    /// distance from the gate's wall. Live 2026-11-29 21:44:13: a `Withered_Beetle` stood at
+    /// (7659.50, 2986.24), about 0.4 m from the destroyed wall and the gate post, seen half
+    /// inside the wall; the map's body of 0.25 m let it. Retail beetles of this kind keep 0.5 m
+    /// from the nearest solid in 99 % of their places (`mobsteps`, 1,220 ledgers: 1,813 samples
+    /// near a solid, p1 0.50 m), and the map of 0.5 m holds 99 % or more of their moving places
+    /// (`mapcheck`, the walk map's kind table).
+    #[test]
+    fn with_the_walk_map_the_preiddeu_farms_beetle_keeps_its_body_off_the_gate_wall() {
+        const BEETLE_ID: &str = "Withered_Beetle";
+        const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
+        const SPAWN_XY: [f32; 2] = [7657.143, 2977.5625];
+        /// Where the live beetle stood at the wall.
+        const AT_THE_WALL: Position = Position {
+            x: 7659.498,
+            y: 2986.242,
+            z: 86.078,
+        };
+        const BEETLE_RADIUS_M: f32 = 0.5;
+        const WANDER_MS: u64 = 600_000;
+        /// The longest crossing of closed places, ms (a walk of 1 m).
+        const CROSSING_MS: u64 = 1_000;
+        /// A player this far south keeps the beetle awake and out of its sight.
+        const WATCHER_SOUTH_M: f32 = 40.0;
+        const WANDERS_M: f32 = 1.0;
+        let (mut mobs, level, home) = mob_at_spawn(BEETLE_ID, BEETLE, SPAWN_XY);
+        let archetype = mobs
+            .tree(mob_entity(0))
+            .map(TreeMind::archetype)
+            .expect("a tree");
+        assert_eq!(mobs.ai.body_radius_m(archetype), BEETLE_RADIUS_M);
+        // The map once, over the level's own ground (`real_ground` may hold the map already).
+        let ground = nw_sim_core::walk_map::WalkMapGround::new(
+            level.ground(),
+            nw_sim_core::walk_map::MOB_BODY,
+            true,
+        );
+        let beetle_ground = nw_sim_core::walk_map::SizedGround::new(&ground, BEETLE_RADIUS_M);
+        assert!(
+            !ground.closed_by_walk_map(AT_THE_WALL),
+            "a body of 0.25 m fits there"
+        );
+        assert!(
+            beetle_ground.closed_by_walk_map(AT_THE_WALL),
+            "the beetle's body does not"
+        );
+        let watcher_y = home.y - WATCHER_SOUTH_M;
+        let watcher = Seen {
+            entity: PLAYER,
+            position: Position {
+                x: home.x,
+                y: watcher_y,
+                z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
+            },
+        };
+        let mut off_since = None;
+        let mut moved: f32 = 0.0;
+        for now in (0..WANDER_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[watcher], now, &ground, 1);
+            let stands_at = at(&mobs, 0);
+            moved = moved.max(stands_at.horizontal_distance(home));
+            if beetle_ground.closed_by_walk_map(stands_at) {
+                let since = *off_since.get_or_insert(now);
+                assert!(
+                    now - since <= CROSSING_MS,
+                    "{since} to {now} ms: it stands where its body does not fit, {stands_at:?}"
+                );
+            } else {
+                off_since = None;
+            }
+        }
+        assert!(
+            moved > WANDERS_M,
+            "it wanders: {moved} m from its spawn at the most"
+        );
+    }
 }

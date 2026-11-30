@@ -38,7 +38,7 @@
 //!   so the leash takes the branch without a time limit).
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_ai::brain::{
@@ -62,7 +62,7 @@ use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
 use nw_sim_core::character::STEP_UP_M;
 use nw_sim_core::steering::StrafeFacing;
-use nw_sim_core::walk_map::{MOB_BODY, OffMap, RING_STEP_M};
+use nw_sim_core::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
 use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
@@ -162,11 +162,11 @@ const STALL_REACH_M: f32 = FLOOR_STEP_M;
 pub const PATH_ASK_LIFE: std::time::Duration = std::time::Duration::from_millis(PATH_RETRY_MS);
 /// A way serves a goal this near the goal it was searched for, m (our engineering limit: about a
 /// navigation config's pick around its target).
-const PATH_GOAL_SLACK_M: f32 = 3.0;
+pub const PATH_GOAL_SLACK_M: f32 = 3.0;
 /// A place of a way is reached this near, m (our engineering limit: half a floor step; the way
 /// was checked from that place, so a place left farther away can put a corner of a solid on the
 /// line to the next one).
-const WAYPOINT_REACHED_M: f32 = FLOOR_STEP_M * HALF;
+pub const WAYPOINT_REACHED_M: f32 = FLOOR_STEP_M * HALF;
 /// A mob in a fight keeps a place of its way out each this far, for its way home when no search
 /// finds one, m (our engineering limit).
 const TRAIL_STEP_M: f32 = 2.0;
@@ -425,10 +425,15 @@ pub struct MobAi {
     rates: AiRates,
     looks: LookAssets,
     slice_vitals: SliceVitals,
+    /// The creature slice assets whose retail cards stand ([`MobAi::with_standing`]).
+    standing: HashSet<[u8; ASSET_ID_LEN]>,
     /// For each archetype, whether the data gives its chase distance: its slice's
     /// `CombatLeashDistance`, or a literal of its trees' conditions on that key
     /// ([`chase_from_data`]).
     chase_data: Vec<bool>,
+    /// For each archetype, the body radius of its walk map: the smallest of its creature slices'
+    /// ([`nw_sim_core::walk_map::kind_radius_m`]).
+    body_radii: Vec<f32>,
 }
 
 impl MobAi {
@@ -479,14 +484,34 @@ impl MobAi {
             .iter()
             .map(|arch| chase_from_data(runtime.data(), arch, names.combat_leash))
             .collect();
+        let mut body_radii: Vec<Option<f32>> = vec![None; runtime.data().archetypes.len()];
+        for creature in &runtime.data().creatures {
+            if let Some(radius) = body_radii.get_mut(creature.archetype as usize) {
+                let kind = nw_sim_core::walk_map::kind_radius_m(&creature.asset);
+                *radius = Some(radius.map_or(kind, |known| known.min(kind)));
+            }
+        }
         Self {
             runtime,
             names,
             rates,
             looks,
             slice_vitals: SliceVitals::new(),
+            standing: HashSet::new(),
             chase_data,
+            body_radii: body_radii
+                .into_iter()
+                .map(|radius| radius.unwrap_or(MOB_BODY.radius_m))
+                .collect(),
         }
+    }
+
+    /// The body radius of the walk map of a mob of archetype `archetype`, m.
+    pub fn body_radius_m(&self, archetype: u32) -> f32 {
+        self.body_radii
+            .get(archetype as usize)
+            .copied()
+            .unwrap_or(MOB_BODY.radius_m)
     }
 
     /// How far a mob of archetype `archetype` and vitals `CreatureType` `creature_type` chases
@@ -505,6 +530,17 @@ impl MobAi {
     #[must_use]
     pub fn with_slice_vitals(mut self, slice_vitals: SliceVitals) -> Self {
         self.slice_vitals = slice_vitals;
+        self
+    }
+
+    /// The AI whose mobs shown with a slice asset of `standing` run no tree: retail sends such a
+    /// mob with no ALC state, its place in its position state alone, so it neither moves nor
+    /// plays an action (mob prefab table: none of the 287 standing prefabs has an ALC state;
+    /// 4 ever sent a second place). Retail's hits by some of them (a hazard's, a cannon's) come
+    /// from their objects, not from a creature tree.
+    #[must_use]
+    pub fn with_standing(mut self, standing: impl IntoIterator<Item = [u8; ASSET_ID_LEN]>) -> Self {
+        self.standing = standing.into_iter().collect();
         self
     }
 
@@ -535,9 +571,13 @@ impl MobAi {
     }
 
     /// The archetype of a mob of `vitals_id` shown with slice asset `asset`, else with its
-    /// vitals id's look.
+    /// vitals id's look; `None` for a look that stands ([`MobAi::with_standing`]).
     pub fn archetype_for(&self, vitals_id: u32, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<u32> {
-        self.archetype_of(&asset.or_else(|| self.looks.get(&vitals_id).copied())?)
+        let asset = asset.or_else(|| self.looks.get(&vitals_id).copied())?;
+        if self.standing.contains(&asset) {
+            return None;
+        }
+        self.archetype_of(&asset)
     }
 
     /// The data.
@@ -1547,6 +1587,8 @@ pub struct TreeMind {
 #[derive(Debug, Clone)]
 struct MindState {
     archetype: u32,
+    /// The body radius of its walk map ([`MobAi::body_radius_m`]).
+    body_radius_m: f32,
     spawn: Position,
     yaw: f32,
     /// Its facing is its own: it turned or moved since its spawn.
@@ -1633,8 +1675,12 @@ struct MindState {
     /// Its chase distance where the data gives none ([`MobAi::chase_fallback`]): the engine key
     /// `CombatLeashDistance`.
     chase_fallback_m: Option<f32>,
+    /// Its vitals row's difficulty tier ([`TreeMind::set_difficulty_tier`]).
+    difficulty_tier: Option<u32>,
     /// The place it guards ([`SpawnAi::guard_objective`]).
     guard_objective: Option<[f32; 3]>,
+    /// The structure it attacks and its place ([`TreeMind::set_attack_objective`]).
+    attack_objective: Option<(u64, Position)>,
     /// The players it never takes as targets ([`TreeMind::spare`]).
     spared: Vec<u64>,
 }
@@ -1925,7 +1971,14 @@ impl MindState {
             return Some(find_path(around.ground, from, to, max_slope, self.off_map));
         };
         self.pending_path = Some(PendingPath {
-            id: paths.ask(around.entity, from, to, max_slope, self.off_map),
+            id: paths.ask(
+                around.entity,
+                from,
+                to,
+                max_slope,
+                self.body_radius_m,
+                self.off_map,
+            ),
             asked_ms: around.now_ms,
             purpose,
             from,
@@ -2485,11 +2538,13 @@ impl MindState {
                     ranged,
                     open_ms,
                 } => {
-                    let (Some((target, target_at)), Some(table)) = (target, &table) else {
+                    // With no target of its own, its structure attack strikes its objective.
+                    let struck = target.or(self.attack_objective);
+                    let (Some((target, target_at)), Some(table)) = (struck, &table) else {
                         tracing::debug!(
                             mob = entity,
                             attack = ai.name(row),
-                            reason = if target.is_none() {
+                            reason = if struck.is_none() {
                                 "no target"
                             } else {
                                 "no damage table"
@@ -2994,6 +3049,7 @@ impl TreeMind {
             brain,
             state: MindState {
                 archetype,
+                body_radius_m: ai.body_radius_m(archetype),
                 spawn,
                 yaw,
                 turned: false,
@@ -3061,7 +3117,9 @@ impl TreeMind {
                 decision: None,
                 target_reason: None,
                 chase_fallback_m: None,
+                difficulty_tier: None,
                 guard_objective: spawn_ai.and_then(|overrides| overrides.guard_objective),
+                attack_objective: None,
                 spared: Vec::new(),
             },
         })
@@ -3070,6 +3128,20 @@ impl TreeMind {
     /// It chases `chase_m` from its spawn: the chase distance of a mob whose data gives none.
     pub const fn set_chase_fallback(&mut self, chase_m: f32) {
         self.state.chase_fallback_m = Some(chase_m);
+    }
+
+    /// Its trees read `tier` as the engine key `Difficulty_Tier` (its vitals row's
+    /// `DifficultyTierOverride`), over its slice's config.
+    ///
+    /// Observed: Valoth (`Damned_Cultist_Named_03`, override 1) never played
+    /// `Cultist_CorruptingLight` in the retail fights `12-9_demonstorm2` (23 s) and
+    /// `own/Valoth Retail Fight` (34 s: his hits on the player were his knife's thrust and slash
+    /// and his mark, rows of 0.3, 0.25 and 0.7 only); his attack tree plays it only at
+    /// `Difficulty_Tier` 2 or more (`DT2+`), and his slice's config sets `Difficulty_Tier` 3. With
+    /// the slice's tier our Valoth played it every 20 to 25 s. Inferred: the row's override is the
+    /// one value that gives him a tier below 2.
+    pub const fn set_difficulty_tier(&mut self, tier: u32) {
+        self.state.difficulty_tier = Some(tier);
     }
 
     /// Its model is `scale` times the size of its slice's (its vitals row's `CharacterScale`).
@@ -3707,6 +3779,21 @@ impl TreeMind {
         self.state.guard_objective
     }
 
+    /// The structure the mob attacks, with its place: the engine key `Attack_Objective_Pos` and
+    /// the position type `AttackObjectivePosition` of its tree's `Base_ObjectiveBehaviors`
+    /// (with no target, or one it cannot reach, it walks to the place and plays
+    /// `Attack_Structure_CAGE_Task` within 2.25 m of it), and the target of the damage windows
+    /// it opens while it has no target of its own. `None`: it has none.
+    pub fn set_attack_objective(&mut self, objective: Option<(u64, Position)>) {
+        self.state.attack_objective = objective;
+    }
+
+    /// The structure it attacks ([`Self::set_attack_objective`]).
+    #[cfg(test)]
+    pub const fn attack_objective(&self) -> Option<(u64, Position)> {
+        self.state.attack_objective
+    }
+
     /// The mob takes `target` as its target when it has none (group aggro).
     pub fn share_target(&mut self, target: u64) {
         if self.state.target.is_none() {
@@ -3802,6 +3889,12 @@ impl TreeMind {
     /// One step at `around.now_ms` of the mob at `at`: it perceives, its damage windows hit,
     /// and when its tick is due it moves, turns and its tree thinks.
     pub fn step(&mut self, ai: &MobAi, at: &mut Position, around: &Surroundings<'_>) -> Thought {
+        // It walks the walk map of its kind's body.
+        let sized = SizedGround::new(around.ground, self.state.body_radius_m);
+        let around = &Surroundings {
+            ground: &sized,
+            ..*around
+        };
         let now_ms = around.now_ms;
         let mut thought = Thought::default();
         self.state.fit_to_map(around.ground);
@@ -4728,6 +4821,9 @@ impl World for View<'_> {
                 Value::Int(opt_out.round() as i64)
             }
             EngineKey::DifficultyTier => {
+                if let Some(tier) = state.difficulty_tier {
+                    return Some(Value::Int(i64::from(tier)));
+                }
                 let tier = self
                     .ai
                     .config_number(state.archetype, DIFFICULTY_TIER_PARAM)?;
@@ -4737,6 +4833,10 @@ impl World for View<'_> {
             }
             EngineKey::AiOrder => Value::Int(i64::from(state.order?)),
             EngineKey::GuardObjectivePos => Value::Vec3(state.guard_objective?),
+            EngineKey::AttackObjectivePos => {
+                let (_, at) = state.attack_objective?;
+                Value::Vec3([at.x, at.y, at.z])
+            }
             // The engine's leash: the fallback of a mob whose data gives none; else the slice
             // config and the trees' literals hold it.
             EngineKey::CombatLeashDistance => Value::Float(state.chase_fallback_m?),
@@ -4775,11 +4875,11 @@ impl World for View<'_> {
             PositionType::LastDamagePosition => state.last_damage?,
             PositionType::WaypointPosition => state.route.as_ref()?.point()?,
             PositionType::GuardObjectivePosition => return state.guard_objective,
-            // Group, attack objective, nav link and above-start positions: the sim has no such
-            // data (a selected position is a tree fact, read through the blackboard).
+            PositionType::AttackObjectivePosition => state.attack_objective?.1,
+            // Group, nav link and above-start positions: the sim has no such data (a selected
+            // position is a tree fact, read through the blackboard).
             PositionType::SelectedPosition
             | PositionType::GroupCenter
-            | PositionType::AttackObjectivePosition
             | PositionType::AboveStartPosition
             | PositionType::NavLinkEndPosition => return None,
         };

@@ -79,7 +79,7 @@ use nw_world::collision::{
     NavMarkKind, QuestVolume, SliceState, SolidFor, compose, hull_planes, invert, place_of,
 };
 use nw_world::collision_index::CollisionIndex;
-use nw_world::level_script::{DETECTION_OFFSET_NAME, LAYER_ASSIGNMENTS_NAME, TIMELINE_TYPE};
+use nw_world::level_script::{LAYER_ASSIGNMENTS_NAME, TIMELINE_TYPE};
 use nw_world::records::WorldFile;
 use nw_world::slice_data::spawned_gde_id;
 use nw_world::water::WaterMap;
@@ -495,8 +495,6 @@ struct SliceSolids {
     unread_marks: usize,
     /// The slice's variation data component, when it has one.
     variation: Option<Variation>,
-    /// Each quest trigger volume: its tag, its place in the slice and its shape.
-    volumes: Vec<(String, Affine, ShapeSource)>,
 }
 
 /// A slice's `VariationDataComponent`: its variation table and what each column changes.
@@ -534,8 +532,8 @@ struct SliceEntity {
     variation: Option<Variation>,
     /// Its `ObjectiveDetectionVolumeComponent`'s `m_targetTag`.
     volume_tag: Option<String>,
-    /// Its `DetectionVolumeComponent`'s first query shape and offset.
-    detection: Option<(Element, [f32; AXES])>,
+    /// Its `DetectionVolumeComponent`'s first query shape.
+    detection: Option<Element>,
     /// Its engine collider parts.
     engine: EngineCollider,
     /// Its navigation obstacle component.
@@ -611,7 +609,6 @@ struct Names {
     binding_action: u32,
     target_tag: u32,
     detection_shape: u32,
-    detection_offset: u32,
     enabled_initially: u32,
     collision_filter: u32,
     nav_area: u32,
@@ -649,7 +646,6 @@ impl Names {
             binding_action: lowercase_crc32("m_action"),
             target_tag: lowercase_crc32("m_targetTag"),
             detection_shape: lowercase_crc32("m_shape"),
-            detection_offset: DETECTION_OFFSET_NAME,
             enabled_initially: lowercase_crc32("EnabledInitially"),
             collision_filter: lowercase_crc32("CollisionFilter"),
             nav_area: lowercase_crc32("m_navArea"),
@@ -762,15 +758,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .filter(|tag| !tag.is_empty());
         }
         types::DETECTION_VOLUME => {
-            let shape = component
+            entity.detection = component
                 .child(names.detection_shape)
                 .and_then(|shapes| shapes.children.first())
                 .cloned();
-            let offset = component
-                .child(names.detection_offset)
-                .and_then(|offset| offset.as_vec3().ok())
-                .unwrap_or([0.0; AXES]);
-            entity.detection = shape.map(|shape| (shape, offset));
         }
         types::GAME_RIGID_BODY => {
             let Some(config) = component.child(names.configuration) else {
@@ -931,6 +922,16 @@ impl SolidFilters {
     }
 }
 
+/// The spawner of `entity` at `place` in its slice: it spawns as the level loads only when the
+/// entity is active then.
+fn spawn_of(entity: &SliceEntity, place: Affine) -> Option<Spawn> {
+    entity.spawn.map(|(slice, on_initialize)| Spawn {
+        place,
+        slice,
+        on_initialize: on_initialize && !entity.inactive,
+    })
+}
+
 /// The solids and spawns of a slice root, for the filters in `filters`.
 fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceSolids {
     let entities = slice_entities(root, names);
@@ -949,19 +950,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
             solids.variation.clone_from(&entity.variation);
         }
         let place = compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
-        if let (Some(tag), Some((shape, offset))) = (&entity.volume_tag, &entity.detection)
-            && !entity.inactive
-            && let Some(shape) = query_shape(shape, *offset, names)
-        {
-            solids.volumes.push((tag.clone(), place, shape));
-        }
-        if let Some((slice, on_initialize)) = entity.spawn {
-            solids.spawns.push(Spawn {
-                place,
-                slice,
-                on_initialize: on_initialize && !entity.inactive,
-            });
-        }
+        solids.spawns.extend(spawn_of(entity, place));
         let state = if in_group(entity, &parents, DEPLETED_GROUP) {
             Some(SliceState::Depleted)
         } else if in_group(entity, &parents, HEALTHY_GROUP) {
@@ -1516,8 +1505,6 @@ fn flatten_shapes(shape: &Shape, parent: &Affine, out: &mut Vec<(Affine, Geometr
 pub struct CollisionReport {
     /// The level.
     pub level: String,
-    /// Its quest trigger volumes.
-    pub volumes: usize,
     /// The file written.
     pub path: PathBuf,
     /// Its size in bytes.
@@ -1701,9 +1688,186 @@ pub fn build_slices_collision(
     save_collision(&collision, layout, report)
 }
 
+/// Reads each slice of `slices` that `read_by_slice` has not yet with `read`; a slice that the
+/// catalog or the paks do not hold reads as the default.
+fn read_new_slices<T: Default + Send>(
+    index: &PakIndex,
+    catalog: &[u8],
+    slices: impl Iterator<Item = AssetKey>,
+    read_by_slice: &mut HashMap<AssetKey, T>,
+    read: impl Fn(&Element) -> T + Sync,
+) -> Result<(), CollisionError> {
+    let wanted: HashSet<AssetKey> = slices
+        .filter(|slice| !read_by_slice.contains_key(slice))
+        .collect();
+    let paths = paths_of(catalog, &wanted)?;
+    let by_path: HashMap<&String, AssetKey> =
+        paths.iter().map(|(key, path)| (path, *key)).collect();
+    let mut path_list: Vec<String> = by_path.keys().map(|path| (*path).clone()).collect();
+    path_list.sort();
+    for (path, slice) in index.read_each(&path_list, |path, bytes| {
+        stream_of(path, &bytes).map(|root| read(&root))
+    }) {
+        read_by_slice.insert(by_path[&path], slice??);
+    }
+    for slice in wanted {
+        read_by_slice.entry(slice).or_default();
+    }
+    Ok(())
+}
+
+/// The tagged quest volume entities and the spawners of one slice.
+#[derive(Debug, Default)]
+struct SliceVolumes {
+    /// Each active entity with an `ObjectiveDetectionVolumeComponent` tag: the tag, the
+    /// entity's place in the slice, and its detection shape when it is of a kind that is read.
+    tagged: Vec<(String, Affine, Option<DetectionShape>)>,
+    spawns: Vec<Spawn>,
+}
+
+/// The first query shape of a `DetectionVolumeComponent`.
+#[derive(Debug, Clone, PartialEq)]
+struct DetectionShape {
+    geometry: Geometry,
+    /// It is a `QueryShapeAabb`: a box along the world's axes.
+    world_box: bool,
+}
+
+/// The tagged quest volume entities and the spawners of a slice root.
+fn slice_volumes(root: &Element, names: &Names) -> SliceVolumes {
+    let entities = slice_entities(root, names);
+    let origin = slice_origin(&entities);
+    let mut volumes = SliceVolumes::default();
+    for entity in &entities {
+        let place = compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
+        volumes.spawns.extend(spawn_of(entity, place));
+        if let Some(tag) = entity.volume_tag.as_ref().filter(|_| !entity.inactive) {
+            let shape = entity.detection.as_ref().and_then(|shape| {
+                let ShapeSource::Own(geometry, _) = query_shape(shape, [0.0; AXES], names)? else {
+                    return None;
+                };
+                Some(DetectionShape {
+                    geometry,
+                    world_box: shape.type_id == types::QUERY_SHAPE_AABB,
+                })
+            });
+            volumes.tagged.push((tag.clone(), place, shape));
+        }
+    }
+    volumes
+}
+
+/// The quest volume of tag `tag` whose entity stands at `world` (world from the entity's space)
+/// with the detection shape `shape`.
+///
+/// The level data stores the shape's sizes in world metres, with the entity's scale in them
+/// (build 25810808: each sphere's `m_radius` is its engine sphere's `Radius` times the entity's
+/// scale; each `m_aabb` is the half size of the world bounding box of the entity's engine box
+/// or cylinder at the entity's scale and turn). So the volume takes no scale. Observed (1,109
+/// ends of `TaskTriggerArea` steps in 1,220 retail ledgers, the player's own place at the end):
+///
+/// - The volume's centre is the entity's place. The component's `m_center` moves nothing: 29
+///   ends in 5 m high spheres and 3 in a box with an `m_center` came with the player at the
+///   edge of the volume around the entity, 1 to 10 m outside the volume moved by `m_center`.
+/// - A sphere has its stored radius (613 ends: the player within 1 m of the edge at 549).
+/// - An `m_aabb` box lies along the world's axes, and on a turned entity it is the bounding box
+///   of the stored box turned once more with the entity (229 ends on turned entities: the
+///   player was up to 10 m outside the stored box at 96 ends, and within 1 m of the edge of the
+///   turned box's bounding box at 180). 266 ends on entities with no turn agree with both.
+///
+/// Another query shape (`QueryShapeBox`: 11 volumes of the build, none turned or scaled) keeps
+/// the entity's turn (Inferred, as a dungeon detector, [`detector_volume`]).
+fn quest_volume(tag: &str, world: &Affine, shape: &DetectionShape) -> QuestVolume {
+    let turned = without_scale(world);
+    let mut place = turned;
+    let mut geometry = shape.geometry.clone();
+    if let (true, Geometry::Box { half_extents }) = (shape.world_box, &mut geometry) {
+        let stored = *half_extents;
+        for (axis, half) in half_extents.iter_mut().enumerate() {
+            *half = (0..AXES)
+                .map(|column| turned[axis][column].abs() * stored[column])
+                .sum();
+        }
+        place = IDENTITY_AFFINE;
+        for axis in 0..AXES {
+            place[axis][AXES] = world[axis][AXES];
+        }
+    }
+    QuestVolume {
+        tag: tag.to_owned(),
+        shape: geometry,
+        place,
+    }
+}
+
+/// The quest volumes of a level as it loads.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LevelVolumes {
+    /// The volumes, in the order the level places them.
+    pub volumes: Vec<QuestVolume>,
+    /// The tag of each tagged entity with no detection shape of a kind that is read.
+    pub unread: Vec<String>,
+    /// Slice placements read (capitals, chunks and the slices they spawn as the level loads).
+    pub placements: usize,
+    /// Distinct slices read.
+    pub slices: usize,
+}
+
+/// The quest volumes of `level`: the tagged entities of the slices that its capitals and chunk
+/// lists place, and of the slices those spawn as the level loads.
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when the level has no capitals or chunks, or a file cannot be
+/// read.
+pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes, CollisionError> {
+    let catalog = index.read(ASSET_CATALOG_ENTRY)?;
+    let names = Names::new();
+    let mut pending: Vec<(AssetKey, Affine, usize)> = level_placements(index, level)?
+        .pending
+        .into_iter()
+        .map(|placed| (placed.slice, placed.place, 0))
+        .collect();
+    let mut read_by_slice: HashMap<AssetKey, SliceVolumes> = HashMap::new();
+    let mut found = LevelVolumes::default();
+    while !pending.is_empty() {
+        read_new_slices(
+            index,
+            &catalog,
+            pending.iter().map(|(slice, _, _)| *slice),
+            &mut read_by_slice,
+            |root| slice_volumes(root, &names),
+        )?;
+        found.placements += pending.len();
+        for (slice, place, depth) in std::mem::take(&mut pending) {
+            let read = &read_by_slice[&slice];
+            for (tag, in_slice, shape) in &read.tagged {
+                match shape {
+                    Some(shape) => {
+                        let world = compose(&place, in_slice);
+                        found.volumes.push(quest_volume(tag, &world, shape));
+                    }
+                    None => found.unread.push(tag.clone()),
+                }
+            }
+            if depth >= MAX_SPAWN_DEPTH {
+                continue;
+            }
+            pending.extend(
+                read.spawns
+                    .iter()
+                    .filter(|spawn| spawn.on_initialize)
+                    .map(|spawn| (spawn.slice, compose(&place, &spawn.place), depth + 1)),
+            );
+        }
+    }
+    found.slices = read_by_slice.len();
+    Ok(found)
+}
+
 /// The solids of `placements` and of the slices they spawn, with the deferred slices
 /// `deferred_slices` that some of them belong to (more are added for the slices spawners place
-/// later), and the quest volumes of the level as it loads.
+/// later).
 fn collide(
     index: &PakIndex,
     catalog: &[u8],
@@ -1724,28 +1888,14 @@ fn collide(
     let variation_tables = variation_tables(index)?;
     let mut solids_by_slice: HashMap<AssetKey, SliceSolids> = HashMap::new();
     let mut placed_solids: Vec<PlacedSolid> = Vec::new();
-    let mut volumes: Vec<QuestVolume> = Vec::new();
     while !placements.pending.is_empty() {
-        let wanted: HashSet<AssetKey> = placements
-            .pending
-            .iter()
-            .map(|pending| pending.slice)
-            .filter(|slice| !solids_by_slice.contains_key(slice))
-            .collect();
-        let paths = paths_of(catalog, &wanted)?;
-        let by_path: HashMap<&String, AssetKey> =
-            paths.iter().map(|(key, path)| (path, *key)).collect();
-        let mut path_list: Vec<String> = by_path.keys().map(|path| (*path).clone()).collect();
-        path_list.sort();
-        for (path, read) in index.read_each(&path_list, |path, bytes| {
-            stream_of(path, &bytes).map(|root| slice_solids(&root, &names, &filters))
-        }) {
-            let solids = read??;
-            solids_by_slice.insert(by_path[&path], solids);
-        }
-        for slice in wanted {
-            solids_by_slice.entry(slice).or_default();
-        }
+        read_new_slices(
+            index,
+            catalog,
+            placements.pending.iter().map(|pending| pending.slice),
+            &mut solids_by_slice,
+            |root| slice_solids(root, &names, &filters),
+        )?;
         for pending in std::mem::take(&mut placements.pending) {
             let solids = &solids_by_slice[&pending.slice];
             report.unread_entities += solids.unread;
@@ -1839,18 +1989,6 @@ fn collide(
                     None => report.shapeless_entities += 1,
                 }
             }
-            if pending.deferred.is_none() {
-                for (tag, place, shape) in &solids.volumes {
-                    let ShapeSource::Own(shape, local) = shape else {
-                        continue;
-                    };
-                    volumes.push(QuestVolume {
-                        tag: tag.clone(),
-                        shape: shape.clone(),
-                        place: compose(&compose(&pending.place, place), local),
-                    });
-                }
-            }
             if pending.depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
@@ -1887,18 +2025,14 @@ fn collide(
         .iter()
         .filter(|solid| solid.deferred.is_none() && solid.solid_for.any())
         .count();
-    report.volumes = volumes.len();
-    Ok(LevelCollision {
-        volumes,
-        ..place_solids(
-            index,
-            catalog,
-            level,
-            &placed_solids,
-            &deferred_slices,
-            report,
-        )?
-    })
+    place_solids(
+        index,
+        catalog,
+        level,
+        &placed_solids,
+        &deferred_slices,
+        report,
+    )
 }
 
 /// Writes `collision` to its level's file, reloads it and completes `report` with what the
@@ -3389,6 +3523,195 @@ mod tests {
             panic!("{source:?}");
         };
         (geometry, [place[0][3], place[1][3], place[2][3]])
+    }
+
+    /// The id of the top entity of a chunk slice ([`chunk_top`]).
+    const CHUNK_TOP: u64 = 1;
+
+    /// The top entity of a chunk slice, not moved.
+    fn chunk_top() -> Element {
+        tree_entity(
+            CHUNK_TOP,
+            "Chunk",
+            NO_PARENT,
+            UNTURNED,
+            [0.0; 3],
+            Vec::new(),
+        )
+    }
+
+    /// A tagged quest volume entity `id` under the chunk's top entity, with the detection shape
+    /// `shape`.
+    fn tagged_volume(
+        id: u64,
+        tag: &str,
+        columns: [[f32; 3]; 3],
+        translation: [f32; 3],
+        shape: Option<Element>,
+    ) -> Element {
+        tree_entity(
+            id,
+            "Volume",
+            CHUNK_TOP,
+            columns,
+            translation,
+            vec![
+                component(
+                    types::DETECTION_VOLUME,
+                    vec![
+                        vector("m_center", [0.0, 0.0, 5.0]),
+                        list("m_shape", shape.into_iter().collect()),
+                    ],
+                ),
+                component(
+                    types::OBJECTIVE_DETECTION_VOLUME,
+                    vec![list("BaseClass1", vec![string("m_targetTag", tag)])],
+                ),
+            ],
+        )
+    }
+
+    /// World from a chunk at (7904, 2736, 92.304).
+    fn chunk_place() -> Affine {
+        let mut place = IDENTITY_AFFINE;
+        for (axis, value) in [7904.0, 2736.0, 92.304].iter().enumerate() {
+            place[axis][AXES] = *value;
+        }
+        place
+    }
+
+    /// The first volume of `slice` placed by [`chunk_place`].
+    fn placed_volume(slice: &SliceVolumes) -> QuestVolume {
+        let (tag, in_slice, shape) = &slice.tagged[0];
+        quest_volume(
+            tag,
+            &compose(&chunk_place(), in_slice),
+            shape.as_ref().expect("a shape"),
+        )
+    }
+
+    /// The crown chamber's hall volume (`12A_EnterSanctum`): an entity of scale (4, 5, 5) with
+    /// the stored half box (4, 5, 2.5), the engine box (2, 2, 1) at that scale.
+    #[test]
+    fn a_stored_box_takes_no_scale_and_no_centre() {
+        const SCALED: [[f32; 3]; 3] = [[4.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]];
+        let aabb = query(types::QUERY_SHAPE_AABB, &[], &[("m_aabb", [4.0, 5.0, 2.5])]);
+        let slice = slice_volumes(
+            &slice_of(vec![
+                chunk_top(),
+                tagged_volume(
+                    2,
+                    "12A_EnterSanctum",
+                    SCALED,
+                    [11.416, 13.801, 0.21],
+                    Some(aabb),
+                ),
+            ]),
+            &Names::new(),
+        );
+        let volume = placed_volume(&slice);
+        assert_eq!(volume.tag, "12A_EnterSanctum");
+        assert_eq!(
+            volume.shape,
+            Geometry::Box {
+                half_extents: [4.0, 5.0, 2.5]
+            }
+        );
+        let centre = volume.centre();
+        for (found, expected) in centre.iter().zip([7915.416, 2749.801, 92.514]) {
+            assert!((found - expected).abs() < 1e-3, "{centre:?}");
+        }
+        assert!(
+            volume.contains([7919.3, 2749.8, 92.5]),
+            "inside its east face"
+        );
+        assert!(!volume.contains([7919.5, 2749.8, 92.5]), "no second scale");
+        assert!(!volume.contains([7915.4, 2749.8, 95.5]), "not moved up 5 m");
+    }
+
+    /// A stored box on a turned entity is the bounding box of the stored box turned with the
+    /// entity, along the world's axes.
+    #[test]
+    fn a_stored_box_on_a_turned_entity_is_the_bounding_box_of_its_turn() {
+        const EIGHTH_TURN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        const SCALE: f32 = 15.0;
+        let columns = [
+            [EIGHTH_TURN * SCALE, EIGHTH_TURN * SCALE, 0.0],
+            [-EIGHTH_TURN * SCALE, EIGHTH_TURN * SCALE, 0.0],
+            [0.0, 0.0, SCALE],
+        ];
+        let aabb = query(
+            types::QUERY_SHAPE_AABB,
+            &[],
+            &[("m_aabb", [19.0, 19.0, 5.0])],
+        );
+        let slice = slice_volumes(
+            &slice_of(vec![
+                chunk_top(),
+                tagged_volume(2, "Turned", columns, [0.0; 3], Some(aabb)),
+            ]),
+            &Names::new(),
+        );
+        let volume = placed_volume(&slice);
+        let Geometry::Box { half_extents } = volume.shape else {
+            panic!("{:?}", volume.shape);
+        };
+        let expected = 38.0 * EIGHTH_TURN;
+        assert!(
+            (half_extents[0] - expected).abs() < 1e-3,
+            "{half_extents:?}"
+        );
+        assert!(
+            (half_extents[1] - expected).abs() < 1e-3,
+            "{half_extents:?}"
+        );
+        assert!((half_extents[2] - 5.0).abs() < 1e-3, "{half_extents:?}");
+        assert_eq!(volume.place, chunk_place(), "along the world's axes");
+    }
+
+    /// A stored sphere keeps its radius on a scaled entity (`12A_GraceHelp_Trigger`: the engine
+    /// sphere of 8 m at scale 2 is stored as 16 m).
+    #[test]
+    fn a_stored_sphere_keeps_its_radius() {
+        const DOUBLE: [[f32; 3]; 3] = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]];
+        let sphere = query(types::QUERY_SHAPE_SPHERE, &[("m_radius", 16.0)], &[]);
+        let slice = slice_volumes(
+            &slice_of(vec![
+                chunk_top(),
+                tagged_volume(
+                    2,
+                    "12A_GraceHelp_Trigger",
+                    DOUBLE,
+                    [8.0, 14.0, 0.0],
+                    Some(sphere),
+                ),
+            ]),
+            &Names::new(),
+        );
+        let volume = placed_volume(&slice);
+        assert_eq!(volume.shape, Geometry::Sphere { radius: 16.0 });
+        assert!(volume.contains([7927.9, 2750.0, 92.304]));
+        assert!(!volume.contains([7928.1, 2750.0, 92.304]));
+    }
+
+    /// A tagged entity with no detection shape, or one that is not active, gives no volume.
+    #[test]
+    fn a_tagged_entity_with_no_shape_is_kept_as_unread() {
+        let mut asleep = tagged_volume(3, "Asleep", UNTURNED, [0.0; 3], None);
+        asleep
+            .children
+            .push(element("IsRuntimeActive", [0; 16], vec![0], Vec::new()));
+        let slice = slice_volumes(
+            &slice_of(vec![
+                chunk_top(),
+                tagged_volume(2, "No_Shape", UNTURNED, [0.0; 3], None),
+                asleep,
+            ]),
+            &Names::new(),
+        );
+        assert_eq!(slice.tagged.len(), 1);
+        assert_eq!(slice.tagged[0].0, "No_Shape");
+        assert_eq!(slice.tagged[0].2, None);
     }
 
     /// The Arcturus tower fight (`99A_Enc_MSQ_09_Torment`): a detection cylinder 10 m high with

@@ -20,6 +20,7 @@ use nw_sim_core::player_max_health;
 
 use super::attack::Vitals;
 use super::progression::{TerritoryRefusal, territory_pool_of_standing};
+use super::wallet::CoinReason;
 use super::{Player, SimWorld, send_now};
 
 /// The `m_chosenMagnifyBehavior` retail sends (5 for the new character of newchar 2026-09-18
@@ -335,8 +336,8 @@ impl SimWorld {
                         |refusal| Err(format!("{refusal:?}")),
                         |()| {
                             if cost > 0 {
-                                player.coins -= cost;
-                                player.coins_changed = true;
+                                let coins = player.coins - cost;
+                                player.set_coins(coins, CoinReason::Respec);
                             }
                             Ok(())
                         },

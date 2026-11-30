@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{Bit8, ClientInputMsg, InputPosition, WorldPosition};
+use nw_messages::{Bit8, WorldPosition};
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
-use nw_sim_core::Ground;
+use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 use tokio::sync::watch;
 
@@ -25,8 +25,9 @@ use crate::fleet::{
     BOTS_CONNECTED, BOTS_REGISTERED, BUNDLES_STEADY, BundleClock, FleetBot, FleetRun,
     FleetSettings, NewBot, NewClient, error_kinds, run_fleet,
 };
-use crate::hunt::{planar, send_input, walk_step};
+use crate::hunt::{planar, send_input};
 use crate::pair::{Check, SEND_INTERVAL};
+use crate::record_walk::{InputDevice, InteractionEnd, Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer};
@@ -68,8 +69,6 @@ pub struct GatherSettings {
     pub nodes: Arc<[GatherNode]>,
     /// A bot gathers the nodes within this distance of where it appeared, in metres.
     pub search_m: f32,
-    /// Walking speed, in metres per second.
-    pub speed_mps: f32,
     /// A bot gathers a node within this distance, in metres.
     pub reach_m: f32,
     /// Longest wait for the server's answer to a gather.
@@ -104,12 +103,15 @@ enum Phase {
 /// What a bot does on one tick.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GatherAction {
-    /// A position input.
-    Move(InputPosition),
-    /// A position input with the gather of `node` in it.
+    /// A walk to the place, stopping short of it ([`crate::record_walk::Mover`]).
+    Move {
+        /// The place.
+        to: Position,
+        /// How far short of it the body stops, m.
+        stop_m: f32,
+    },
+    /// The gather of `node`, sent in every input until it ends.
     Gather {
-        /// Where the bot stands.
-        at: InputPosition,
         /// The node's index in the node list.
         node: usize,
         /// The interaction id.
@@ -178,11 +180,13 @@ impl Gatherer {
         }
     }
 
-    /// What to do `since` the registration, with the last own place the server sent `own` and
-    /// the server's answers to the bot's interactions since the last step.
+    /// What to do `since` the registration, with the last own place the server sent `own`, the
+    /// bot's own body `body` (its walk) and the server's answers to the bot's interactions since
+    /// the last step.
     pub fn step(
         &mut self,
         own: WorldPosition,
+        body: Option<Position>,
         answers: &[InteractionAnswer],
         since: Duration,
         ground: &(dyn Ground + Send + Sync),
@@ -190,6 +194,8 @@ impl Gatherer {
         if self.server_place != Some(own) {
             self.server_place = Some(own);
             self.here = Some([own.x, own.y, own.z()]);
+        } else if let Some(body) = body {
+            self.here = Some([body.x, body.y, body.z]);
         }
         if self.route.is_none() {
             self.plan(own);
@@ -208,14 +214,10 @@ impl Gatherer {
         if self.phase == Phase::Choosing {
             self.phase = Phase::Walking { node: self.pick()? };
         }
-        let at = InputPosition::from_metres(here[0], here[1], here[2])?;
         match self.phase {
             Phase::Choosing => None,
             Phase::Walking { node } => {
                 let target = self.settings.nodes[node].at;
-                let elapsed = self
-                    .last_sent
-                    .map_or(SEND_INTERVAL, |sent| since.saturating_sub(sent));
                 let reach_m = self.settings.reach_m;
                 if planar(here, [target[0], target[1]]) <= reach_m {
                     self.interactions += 1;
@@ -227,23 +229,18 @@ impl Gatherer {
                         since,
                     };
                     self.last_sent = Some(since);
-                    return Some(GatherAction::Gather {
-                        at,
-                        node,
-                        interaction,
-                    });
+                    return Some(GatherAction::Gather { node, interaction });
                 }
-                let (next, place) = walk_step(
-                    here,
-                    [target[0], target[1]],
-                    reach_m / 2.0,
-                    self.settings.speed_mps,
-                    elapsed,
-                    ground,
-                )?;
-                self.here = Some(place);
                 self.last_sent = Some(since);
-                Some(GatherAction::Move(next))
+                let z = ground.height_at(target[0], target[1]).unwrap_or(target[2]);
+                Some(GatherAction::Move {
+                    to: Position {
+                        x: target[0],
+                        y: target[1],
+                        z,
+                    },
+                    stop_m: reach_m / 2.0,
+                })
             }
             Phase::Asking {
                 node, interaction, ..
@@ -252,11 +249,7 @@ impl Gatherer {
                 node, interaction, ..
             } => {
                 self.last_sent = Some(since);
-                Some(GatherAction::Gather {
-                    at,
-                    node,
-                    interaction,
-                })
+                Some(GatherAction::Gather { node, interaction })
             }
         }
     }
@@ -551,6 +544,10 @@ fn sum_kinds<'a>(each: impl Iterator<Item = &'a BTreeMap<u32, u64>>) -> BTreeMap
 struct GatherBot {
     gatherer: Gatherer,
     ground: Arc<dyn Ground + Send + Sync>,
+    /// Its own body: every input record ([`Mover`]).
+    mover: Mover,
+    /// The interaction its mover sends now.
+    sending: Option<u64>,
     view: CombatView,
     own: Option<WorldPosition>,
     clock: BundleClock,
@@ -570,7 +567,14 @@ impl FleetBot for GatherBot {
         let bundles_before = self.view.bundles();
         for received in outcome.messages.drain(..) {
             match self.view.read(&received) {
-                Ok(Some(position)) => self.own = Some(position),
+                Ok(Some(position)) => {
+                    self.own = Some(position);
+                    self.mover.server_place(Position {
+                        x: position.x,
+                        y: position.y,
+                        z: position.z(),
+                    });
+                }
                 Ok(None) => {}
                 Err(error) => {
                     self.unread_messages += 1;
@@ -585,21 +589,36 @@ impl FleetBot for GatherBot {
             return Ok(());
         };
         let answers = self.view.take_interactions();
-        match self.gatherer.step(own, &answers, since, &*self.ground) {
-            None => Ok(()),
-            Some(GatherAction::Move(position)) => {
-                send_input(client, &ClientInputMsg::position(position))
+        for answer in &answers {
+            self.mover.answered(answer);
+        }
+        let body = self.mover.place();
+        match self
+            .gatherer
+            .step(own, body, &answers, since, &*self.ground)
+        {
+            None => {}
+            Some(GatherAction::Move { to, stop_m }) => {
+                self.sending = None;
+                self.mover.go_to(to, stop_m);
             }
-            Some(GatherAction::Gather {
-                at,
-                node,
-                interaction,
-            }) => {
+            Some(GatherAction::Gather { node, interaction })
+                if self.sending != Some(interaction) =>
+            {
+                self.sending = Some(interaction);
                 let (target, entity) = node_id(node);
                 let gatherable = self.gatherer.settings.nodes[node].gatherable;
-                let body = Bit8::gather(target, entity, interaction, gatherable)?;
-                send_input(client, &ClientInputMsg::position(at).interacting(body))
+                self.mover.halt();
+                self.mover.interact(
+                    Bit8::gather(target, entity, interaction, gatherable)?,
+                    InteractionEnd::End,
+                );
             }
+            Some(GatherAction::Gather { .. }) => {}
+        }
+        match self.mover.frame(since) {
+            Some(input) => send_input(client, &input),
+            None => Ok(()),
         }
     }
 
@@ -634,7 +653,7 @@ impl FleetBot for GatherBot {
 pub async fn run_gather(
     http: &Client,
     settings: Arc<GatherSettings>,
-    ground: Arc<dyn Ground + Send + Sync>,
+    ground: WalkGround,
     new_client: NewClient,
     stop: watch::Receiver<bool>,
     report: impl FnMut(String),
@@ -642,7 +661,9 @@ pub async fn run_gather(
     let fleet = Arc::new(settings.fleet.clone());
     let new_bot: NewBot<GatherBot> = Arc::new(move |n| GatherBot {
         gatherer: Gatherer::new(Arc::clone(&settings), n),
-        ground: Arc::clone(&ground),
+        ground: Arc::clone(&ground.0),
+        mover: Mover::new(InputDevice::Keys, (Arc::clone(&ground.0), ground.1)),
+        sending: None,
         view: CombatView::default(),
         own: None,
         clock: BundleClock::new(),
@@ -661,7 +682,6 @@ mod tests {
 
     const ORIGIN: f32 = 1000.0;
     const HEIGHT: f32 = 50.0;
-    const SPEED_MPS: f32 = 4.0;
     const REACH_M: f32 = 2.0;
     const LOGGING_TREE: u32 = 0x1111_1111;
     const BUSH: u32 = 0x2222_2222;
@@ -686,7 +706,6 @@ mod tests {
                 },
             ]),
             search_m: 60.0,
-            speed_mps: SPEED_MPS,
             reach_m: REACH_M,
             answer_wait: ANSWER_WAIT,
             gather_wait: GATHER_WAIT,
@@ -706,13 +725,16 @@ mod tests {
         from: Duration,
     ) -> (Duration, usize, u64) {
         let mut since = from;
+        let mut body = None;
         for _ in 0..1000 {
             since += SEND_INTERVAL;
-            if let Some(GatherAction::Gather {
-                node, interaction, ..
-            }) = bot.step(own, &[], since, &NoGround)
-            {
-                return (since, node, interaction);
+            match bot.step(own, body, &[], since, &NoGround) {
+                Some(GatherAction::Gather { node, interaction }) => {
+                    return (since, node, interaction);
+                }
+                // Its body walks there ([`crate::record_walk::Mover`]).
+                Some(GatherAction::Move { to, .. }) => body = Some(to),
+                None => {}
             }
         }
         panic!("the bot never gathered");
@@ -726,7 +748,7 @@ mod tests {
         assert_eq!(node, 0, "the nearest node first");
         assert_eq!(bot.nodes_near(), 2, "the far node is out of its search");
         let mut far = Gatherer::new(settings(), 0);
-        far.step(at(ORIGIN - 2_000.0), &[], SEND_INTERVAL, &NoGround);
+        far.step(at(ORIGIN - 2_000.0), None, &[], SEND_INTERVAL, &NoGround);
         assert_eq!(
             far.nodes_near(),
             3,
@@ -736,13 +758,14 @@ mod tests {
             interaction,
             status: ACCEPTED,
         };
-        let held = bot.step(own, &[taken], since + SEND_INTERVAL, &NoGround);
+        let held = bot.step(own, None, &[taken], since + SEND_INTERVAL, &NoGround);
         assert!(
             matches!(held, Some(GatherAction::Gather { node: 0, .. })),
             "the gather stays in the input while it runs: {held:?}"
         );
         bot.step(
             own,
+            None,
             &[InteractionAnswer::Ended],
             since + SEND_INTERVAL * 2,
             &NoGround,
@@ -764,14 +787,14 @@ mod tests {
             interaction,
             status: 2,
         };
-        bot.step(own, &[busy], since + SEND_INTERVAL, &NoGround);
+        bot.step(own, None, &[busy], since + SEND_INTERVAL, &NoGround);
         let (since, node, _) = walk_to_gather(&mut bot, own, since + SEND_INTERVAL);
         assert_eq!(node, 1, "the refused node is left");
-        bot.step(own, &[], since + ANSWER_WAIT * 2, &NoGround);
+        bot.step(own, None, &[], since + ANSWER_WAIT * 2, &NoGround);
         let counts = bot.counts();
         assert_eq!((counts.refused, counts.unanswered), (1, 1));
         assert_eq!(
-            bot.step(own, &[], since + ANSWER_WAIT * 3, &NoGround),
+            bot.step(own, None, &[], since + ANSWER_WAIT * 3, &NoGround),
             None,
             "every near node is done"
         );

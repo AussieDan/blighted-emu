@@ -4,8 +4,11 @@
 //! Messages become frames; a message longer than one datagram is split into reliable chunks
 //! (count = chunks left, this one included). Frames are packed into datagrams of at most
 //! [`MAX_DATAGRAM_LEN`] bytes before LZ4. Reliable frames stay in flight until the peer acks
-//! their datagram; after [`RESEND_AFTER_MS`] they go out again in a new datagram, at most
-//! [`MAX_SEND_ATTEMPTS`] times.
+//! a datagram that carried them; after [`RESEND_AFTER_MS`] they go out again in a new datagram,
+//! at most [`MAX_SEND_ATTEMPTS`] times. An ack of an earlier datagram of a resent frame still
+//! counts: with a round trip above [`RESEND_AFTER_MS`] every copy went out again before its ack
+//! came, and the connection failed after [`MAX_SEND_ATTEMPTS`] sends (bug, test bots on the game
+//! server 2026-11-29: a link of 120 ms each way failed, one of 60 ms held).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -56,6 +59,16 @@ pub struct Sender {
     channels: [ChannelOut; CHANNEL_COUNT],
     queue: VecDeque<(Frame, u32)>,
     in_flight: BTreeMap<u16, InFlight>,
+    /// The reliable frames each sent datagram carried, by datagram sequence, while one of them
+    /// waits for an ack: an ack of any datagram that carried a frame clears it.
+    carried: BTreeMap<u16, Vec<FrameKey>>,
+}
+
+/// A reliable frame across its resends: its channel and reliable sequence.
+type FrameKey = (u8, u16);
+
+fn key_of(frame: &Frame) -> FrameKey {
+    (frame.channel, frame.reliable_sequence)
 }
 
 impl Default for Sender {
@@ -65,6 +78,7 @@ impl Default for Sender {
             channels: [ChannelOut::default(); CHANNEL_COUNT],
             queue: VecDeque::new(),
             in_flight: BTreeMap::new(),
+            carried: BTreeMap::new(),
         }
     }
 }
@@ -127,10 +141,27 @@ impl Sender {
         Ok(())
     }
 
-    /// Removes the acked datagrams from the in-flight list.
+    /// Clears the reliable frames of the acked datagrams, of any of their sends.
     pub fn handle_acks(&mut self, acks: &Acks) {
-        self.in_flight
-            .retain(|sequence, _| !acks.contains(*sequence));
+        let acked: std::collections::BTreeSet<FrameKey> = self
+            .carried
+            .iter()
+            .filter(|(sequence, _)| acks.contains(**sequence))
+            .flat_map(|(_, keys)| keys.iter().copied())
+            .collect();
+        for flight in self.in_flight.values_mut() {
+            flight
+                .frames
+                .retain(|frame| !acked.contains(&key_of(frame)));
+        }
+        self.in_flight.retain(|_, flight| !flight.frames.is_empty());
+        let waiting: std::collections::BTreeSet<FrameKey> = self
+            .in_flight
+            .values()
+            .flat_map(|flight| flight.frames.iter().map(key_of))
+            .collect();
+        self.carried
+            .retain(|_, keys| keys.iter().any(|key| waiting.contains(key)));
     }
 
     /// Whether any frame is queued or waits for an ack.
@@ -198,6 +229,8 @@ impl Sender {
         let body = encode_frames(&frames)?;
         let reliable: Vec<Frame> = frames.into_iter().filter(|frame| frame.reliable).collect();
         if !reliable.is_empty() {
+            self.carried
+                .insert(sequence, reliable.iter().map(key_of).collect());
             self.in_flight.insert(
                 sequence,
                 InFlight {
@@ -324,6 +357,27 @@ mod tests {
                 .expect("nothing")
                 .is_empty()
         );
+    }
+
+    /// The ack of the first send comes after the frame went out again (a round trip above
+    /// [`RESEND_AFTER_MS`]): it clears the frame, and no further resend fails the connection.
+    #[test]
+    fn a_late_ack_of_an_earlier_send_clears_a_resent_frame() {
+        let mut sender = Sender::new();
+        sender.send(DATA, SMALL).expect("send");
+        let first = sender.poll(NOW).expect("first");
+        let again = sender.poll(NOW + RESEND_AFTER_MS).expect("resend");
+        assert_eq!(again.len(), 1, "the ack is not here yet");
+        let mut receiver = Receiver::new(ReceiveLimits::SESSION);
+        assert_eq!(delivered(&mut receiver, &first), vec![SMALL.to_vec()]);
+        let acks = receiver.take_acks().expect("the first send's ack");
+        sender.handle_acks(&acks);
+        assert!(sender.is_idle(), "the first send's ack clears the copy");
+        let mut now = NOW + RESEND_AFTER_MS;
+        for _ in 0..MAX_SEND_ATTEMPTS {
+            now += RESEND_AFTER_MS;
+            assert!(sender.poll(now).expect("nothing").is_empty());
+        }
     }
 
     #[test]

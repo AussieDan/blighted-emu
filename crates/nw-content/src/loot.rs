@@ -1123,6 +1123,11 @@ fn pick<'a, T>(choices: &'a [T], below: &mut impl FnMut(u32) -> u32) -> Option<&
 mod tests {
     use super::*;
 
+    /// A linear congruential generator for the real-data rolls (Numerical Recipes' constants).
+    const LCG_MUL: u32 = 1_664_525;
+    const LCG_ADD: u32 = 1_013_904_223;
+    const LCG_SHIFT: u32 = 8;
+
     fn loot(
         id: &str,
         cells: &[(u32, &str)],
@@ -1729,6 +1734,54 @@ mod tests {
         );
         assert_eq!(of("barbary_lion_62"), Some("LionLoot".to_owned()));
         assert_eq!(of("ghost_60"), None, "a base without a drop");
+    }
+
+    /// Valoth, Tempest High Priest, drops his boots (retail fight of 2026-11-30: his loot bag
+    /// held `Tempest Priest's Boots`, video 82 s): his table reaches the bucket item
+    /// `CRX_MB_Boots_TempestPriest`, whose tags `FTUE_TempestPriest` and `Monarchs` a roll must
+    /// both hold. His own loot tags hold the first only; the territory of Monarch's Bluffs gives
+    /// the second.
+    #[test]
+    fn valoth_drops_the_tempest_priest_s_boots_with_his_territory_s_tag() {
+        const VALOTH: &str = "Damned_Cultist_Named_03";
+        const BOOTS: &str = "CRX_MB_Boots_TempestPriest";
+        const TERRITORY_TAG: &str = "Monarchs";
+        const LEVEL: u32 = 5;
+        const ROLLS: u32 = 100;
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let drop = MobLoot::from_tables(&bundle.tables)
+            .of(lowercase_crc32(VALOTH))
+            .cloned()
+            .expect("Valoth's loot");
+        let tables = LootTables::from_tables(&bundle.tables);
+        let boots_in = |tags: &[String]| {
+            let context = LootContext {
+                enemy: Some(LEVEL),
+                content: Some(LEVEL),
+                player: Some(LEVEL),
+                poi: None,
+                tags,
+                reached_limits: &[],
+            };
+            let mut state = 0_u32;
+            let mut below = |n: u32| {
+                state = state.wrapping_mul(LCG_MUL).wrapping_add(LCG_ADD);
+                (state >> LCG_SHIFT) % n.max(1)
+            };
+            (0..ROLLS)
+                .filter(|_| {
+                    tables
+                        .roll(&drop.table, context, &mut below)
+                        .items
+                        .iter()
+                        .any(|(item, _)| item.eq_ignore_ascii_case(BOOTS))
+                })
+                .count()
+        };
+        assert_eq!(boots_in(&drop.tags), 0, "{drop:?}");
+        let mut with_territory = drop.tags.clone();
+        with_territory.push(TERRITORY_TAG.to_owned());
+        assert_eq!(boots_in(&with_territory), ROLLS as usize, "{drop:?}");
     }
 
     #[test]

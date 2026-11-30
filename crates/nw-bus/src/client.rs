@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_nats::{Client, Subject, Subscriber};
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -169,6 +169,16 @@ impl<T: DeserializeOwned> Subscription<T> {
             reply: message.reply,
         }))
     }
+
+    /// The next message when one waits now, without waiting; `None` when none waits or the
+    /// subscription ended.
+    pub fn try_next(&mut self) -> Option<Result<Incoming<T>, BusError>> {
+        let message = self.subscriber.next().now_or_never()??;
+        Some(decode(&message.payload).map(|decoded| Incoming {
+            message: decoded,
+            reply: message.reply,
+        }))
+    }
 }
 
 #[cfg(all(test, feature = "infra"))]
@@ -181,6 +191,36 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(2);
     const STARTED_AT_MS: u64 = 5;
+
+    /// A message that waits is taken at once; with none waiting the take does not wait.
+    #[tokio::test]
+    async fn a_waiting_message_is_taken_without_a_wait() {
+        const SENT: u64 = 3;
+        let bus = test_bus().await;
+        let subject = format!("nw.test.{}", Uuid::new_v4());
+        let mut subscription = bus
+            .subscribe::<Heartbeat>(subject.clone())
+            .await
+            .expect("sub");
+        bus.flush().await.expect("flush");
+        assert!(subscription.try_next().is_none(), "nothing waits");
+        for started_at_ms in 0..SENT {
+            let beat = Heartbeat {
+                id: crate::id::BusId::try_from("gw-test".to_owned()).expect("id"),
+                started_at_ms,
+            };
+            bus.publish(subject.clone(), &beat).await.expect("publish");
+        }
+        bus.flush().await.expect("flush");
+        // The first comes in by the await, the rest are taken as they wait.
+        let first = subscription.next().await.expect("one").expect("decode");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        let rest: Vec<u64> = std::iter::from_fn(|| subscription.try_next())
+            .map(|incoming| incoming.expect("decode").message.started_at_ms)
+            .collect();
+        assert_eq!(first.message.started_at_ms, 0);
+        assert_eq!(rest, (1..SENT).collect::<Vec<_>>());
+    }
 
     #[tokio::test]
     async fn publish_subscribe_and_request_reply_work() {

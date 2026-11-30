@@ -211,6 +211,18 @@ fn no_match() -> MatchmakingService {
     }
 }
 
+/// Whether a random regular expedition match may open `mode`: an expedition with the script of
+/// a retail run ([`super::expedition_scripts::expedition_script`]). Retail lists 12 regular
+/// expedition activities for the queue ([`RANDOM_REGULAR_EXPEDITION_ACTIVITIES`]), and 12
+/// expeditions have a script; the game data's 13th, `DungeonDunwood02`, has no encounter in its
+/// level script and no retail run. Live 2026-11-29 09:28-09:44Z (VM): five bots of a direct
+/// `DungeonDunwood02` run went in and out 80 times, its plan "the level script has no boss
+/// encounter left"; the random pick could open it as well.
+fn in_random_pool(mode: &nw_content::instances::InstanceMode) -> bool {
+    mode.kind == InstanceKind::Expedition
+        && super::expedition_scripts::expedition_script(&mode.id).is_some()
+}
+
 impl SimWorld {
     /// 6211: the group eligibility subscription of player `entity`.
     pub(super) fn group_eligibility(&mut self, entity: Entity, subscribed: bool) {
@@ -298,11 +310,7 @@ impl SimWorld {
             && difficulty == RANDOM_DUNGEON_REGULAR_DIFFICULTY
             && !self.instance_sim
             && !self.settings.closed_queues.holds(InstanceKind::Expedition)
-            && self
-                .content
-                .instances
-                .modes()
-                .any(|mode| mode.kind == InstanceKind::Expedition);
+            && self.content.instances.modes().any(in_random_pool);
         let mut player = self.world.get_mut::<Player>(entity)?;
         let barred = player
             .arena
@@ -355,7 +363,7 @@ impl SimWorld {
             let expeditions: Vec<_> = content
                 .instances
                 .modes()
-                .filter(|mode| mode.kind == InstanceKind::Expedition)
+                .filter(|mode| in_random_pool(mode))
                 .collect();
             if expeditions.is_empty() {
                 return;
@@ -1300,8 +1308,18 @@ pub(super) mod tests {
             rotation: Vec::new(),
             rotation_span_seconds: None,
         };
+        // An expedition with no retail run (no script) is never the random pick.
+        let unscripted = nw_content::instances::InstanceMode {
+            id: "DungeonDunwood02".to_owned(),
+            crc: nw_formats::objectstream::lowercase_crc32("DungeonDunwood02"),
+            map: InstanceMap {
+                folder: "nw_dungeon_dunwood_02".to_owned(),
+                ..expedition.map.clone()
+            },
+            ..expedition.clone()
+        };
         world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: nw_content::instances::InstanceCatalog::build([expedition]),
+            instances: nw_content::instances::InstanceCatalog::build([expedition, unscripted]),
             ..crate::player_content::PlayerContent::default()
         });
         crate::world::tests::join(&mut world, PLAYER, 100.0);

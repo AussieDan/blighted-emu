@@ -600,9 +600,10 @@ impl Launches {
     }
 
     /// The sims to start: for each wanted level, as many as it lacks of its spare count, within
-    /// the total limit and [`MAX_STARTING_SIMS`] at a time. `free` gives the number of a
-    /// level's free instance sims, and `live` whether a sim beats: a started sim that does not
-    /// beat yet counts as free.
+    /// the total limit and [`MAX_STARTING_SIMS`] at a time; a level with no ready sim goes
+    /// first, then the one asked for last. `free` gives the number of a level's free instance
+    /// sims, and `live` whether a sim beats: a started sim that does not beat yet counts as
+    /// free.
     pub fn to_start(
         &mut self,
         settings: &LaunchSettings,
@@ -612,8 +613,13 @@ impl Launches {
     ) -> Vec<Launch> {
         let mut launches = Vec::new();
         let mut starting_now = self.started.keys().filter(|id| !live(id)).count();
-        let levels: Vec<String> = self.wanted.keys().cloned().collect();
-        for level in levels {
+        let mut levels: Vec<(String, Instant)> = self
+            .wanted
+            .iter()
+            .map(|(level, asked)| (level.clone(), *asked))
+            .collect();
+        levels.sort_by_key(|(level, asked)| (free(level) > 0, std::cmp::Reverse(*asked)));
+        for (level, _) in levels {
             if self
                 .started
                 .iter()
@@ -656,8 +662,17 @@ impl Launches {
         launches
     }
 
-    /// The started sims to stop: free ones of a level beyond its spare count, and every free one
-    /// of a level nobody asked for in the settings' `forget_after`.
+    /// The started sims to stop: free ones of a level beyond its spare count, every free one
+    /// of a level nobody asked for in the settings' `forget_after`, and, while the total limit
+    /// is reached, one free sim for each wanted level that has no sim at all: the spare of the
+    /// level asked for longest ago, when that ask came before the wanted level's last one (a
+    /// level asked for again takes its place back only by a newer ask), so that the next start
+    /// serves the wanted level.
+    ///
+    /// Bug, game VM 2026-11-30 08:51-09:00Z: eight spare dungeon and open world sims held all
+    /// eight places; an `Arena3v3` match of `nw_arena02` was found and "not opened"
+    /// (`NoInstanceSim`) 407 times until two spares were forgotten 9 min later, and the six
+    /// arena bots waited for their move after the accept in vain.
     pub fn to_stop(
         &mut self,
         settings: &LaunchSettings,
@@ -686,6 +701,41 @@ impl Launches {
         }
         for id in &stop {
             self.started.remove(id);
+        }
+        if u32::try_from(self.started.len()).unwrap_or(u32::MAX) < settings.max_sims {
+            return stop;
+        }
+        let mut unserved: Vec<Instant> = self
+            .wanted
+            .iter()
+            .filter(|(level, _)| {
+                free_sims(level).is_empty() && !self.started.values().any(|own| own == *level)
+            })
+            .map(|(_, asked)| *asked)
+            .collect();
+        unserved.sort_unstable_by(|left, right| right.cmp(left));
+        let mut spares: Vec<(Option<Instant>, BusId)> =
+            dedup(self.started.values().cloned().collect())
+                .into_iter()
+                .flat_map(|level| {
+                    let asked = self.wanted.get(&level).copied();
+                    free_sims(&level)
+                        .into_iter()
+                        .filter(|slot| self.started.contains_key(&slot.id))
+                        .map(move |slot| (asked, slot.id))
+                })
+                .collect();
+        spares.sort();
+        for asked in unserved {
+            let Some((spare_asked, _)) = spares.first() else {
+                break;
+            };
+            if spare_asked.is_some_and(|spare| spare >= asked) {
+                break;
+            }
+            let (_, id) = spares.remove(0);
+            self.started.remove(&id);
+            stop.push(id);
         }
         stop
     }
@@ -1420,6 +1470,73 @@ mod tests {
         assert!(launches.to_stop(&launch_settings(), free, start).is_empty());
         let stop = launches.to_stop(&launch_settings(), free, start + FORGET_AFTER);
         assert_eq!(stop.len(), 2);
+    }
+
+    /// A level with no sim while every place holds a free spare of other levels gets one place:
+    /// the spare of the level asked for longest ago stops, and the next start is the new
+    /// level's (game VM 2026-11-30: arena matches waited 9 min behind eight spares).
+    #[test]
+    fn a_wanted_level_with_no_sim_takes_the_place_of_the_oldest_spare() {
+        const ARENA: &str = "nw_arena02";
+        const EVERFALL: &str = "nw_dungeon_everfall_00";
+        let settings = LaunchSettings {
+            spare_per_level: 1,
+            max_sims: 2,
+            ..launch_settings()
+        };
+        let mut launches = Launches::default();
+        let start = Instant::now();
+        launches.wanted(LEVEL, start);
+        let first = launches.to_start(&settings, |_| 0, |_| true, start);
+        launches.wanted(EVERFALL, start + Duration::from_secs(1));
+        let second = launches.to_start(
+            &settings,
+            |level| u32::from(level == LEVEL),
+            |_| true,
+            start + Duration::from_secs(1),
+        );
+        assert_eq!((first.len(), second.len()), (1, 1));
+        let slot = |launch: &Launch| SimSlot {
+            id: launch.id.clone(),
+            generation: 1,
+        };
+        let free = |level: &str| -> Vec<SimSlot> {
+            first
+                .iter()
+                .chain(&second)
+                .filter(|launch| launch.level == level)
+                .map(slot)
+                .collect()
+        };
+        let now = start + Duration::from_secs(2);
+        launches.wanted(ARENA, now);
+        assert!(
+            launches
+                .to_start(&settings, |level| free(level).len() as u32, |_| true, now)
+                .is_empty(),
+            "every place is held"
+        );
+        let stopped = launches.to_stop(&settings, free, now);
+        assert_eq!(
+            stopped,
+            vec![first[0].id.clone()],
+            "the spare asked for longest ago"
+        );
+        let left = |level: &str| -> u32 { u32::from(level == EVERFALL) };
+        let next = launches.to_start(&settings, left, |_| true, now);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].level, ARENA, "the level with no sim starts first");
+        let busy_free = |level: &str| -> Vec<SimSlot> {
+            if level == EVERFALL {
+                second.iter().map(slot).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        assert!(
+            launches.to_stop(&settings, busy_free, now).is_empty(),
+            "the arena sim is starting: no further spare stops"
+        );
     }
 
     #[test]

@@ -588,6 +588,7 @@ impl SimWorld {
             at: station.position,
             ingredients,
             missing: Vec::new(),
+            unpaid_fee: self.unpaid_fee(entity, recipe),
             event: Box::new(StepPlan::Wait),
         }
     }
@@ -626,6 +627,7 @@ mod tests {
     use super::super::tests::{CELL_M, NOW, admit_at, world};
     use super::*;
     use crate::placed_points::PlacedPoints;
+    use crate::world::gear::ItemReason;
 
     const PLAYER: u64 = 1;
     const MINING: &str = "Mining";
@@ -799,7 +801,12 @@ mod tests {
         world
             .world
             .get_mut::<Player>(entity)
-            .and_then(|mut player| player.gear.as_mut().map(|gear| gear.add(&known, quantity)))
+            .and_then(|mut player| {
+                player
+                    .gear
+                    .as_mut()
+                    .map(|gear| gear.add(&known, quantity, ItemReason::GmGive))
+            })
             .expect("gear");
     }
 

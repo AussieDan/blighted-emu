@@ -22,6 +22,7 @@ use nw_content::salvage::SalvageSource;
 use nw_messages::items::{SYNC_SALVAGE_GEAR, SYNC_SALVAGE_OPENED, SYNC_SALVAGED};
 use nw_messages::wire::RAW_ID_LEN;
 
+use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::{Player, SimWorld};
 use crate::objectives::Event;
@@ -165,7 +166,11 @@ impl SimWorld {
             if content.salvage.of(&item_id).is_none() {
                 return Err(SalvageRefusal::NotSalvageable);
             }
-            if !gear.take_from_slot_as(target.bag_slot, quantity, SYNC_SALVAGED) {
+            if !gear.take_from_slot_as(
+                target.bag_slot,
+                (quantity, SYNC_SALVAGED),
+                ItemReason::Salvage,
+            ) {
                 return Err(SalvageRefusal::Quantity);
             }
             (item_id, gear_score, quantity, gained_reason)
@@ -194,7 +199,7 @@ impl SimWorld {
         }
         self.send_loot_limits(number, LimitsSent::Changed);
         tracing::debug!(player = number, item = %item_id, quantity, ?items, "salvaged");
-        self.give_loot_as(number, items, gained_reason, now_ms);
+        self.give_loot_as(number, items, (gained_reason, ItemReason::Salvage), now_ms);
         if let Some(event) = &rule.event {
             self.grant_event(number, event, quantity, now_ms);
         }
@@ -304,8 +309,8 @@ mod tests {
         let (slot, instance) = {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
-            assert!(gear.add(&chest, 1));
-            assert!(gear.add(&ingot, 1));
+            assert!(gear.add(&chest, 1, ItemReason::GmGive));
+            assert!(gear.add(&ingot, 1, ItemReason::GmGive));
             let slot = slot_of(gear, CHEST).expect("slot");
             (slot, gear.bag_item(slot).expect("item").1.instance)
         };
@@ -392,7 +397,7 @@ mod tests {
         let slot = {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
-            assert!(gear.add(&schematic, 1));
+            assert!(gear.add(&schematic, 1, ItemReason::GmGive));
             slot_of(gear, SCHEMATIC).expect("slot")
         };
         let rules = world.achievement_rules.clone();

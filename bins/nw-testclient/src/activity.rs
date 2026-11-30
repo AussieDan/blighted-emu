@@ -50,7 +50,8 @@ use nw_messages::music::{
 use nw_messages::social::SocialFacet;
 use nw_messages::social::groups::{GroupCall, LEAVE_VALUE, SIEGE_WARFARE_ENDED_TYPE_INDEX};
 use nw_messages::travel::{
-    LandmarkRef, PLACEMENT_RESULTS_TYPE_INDEX, StructurePlacement, TravelClientMsg, component,
+    LandmarkRef, PLACEMENT_RESULTS_TYPE_INDEX, StructurePlacement, TravelClientMsg,
+    UNSTUCK_COMPLETED_TYPE_INDEX, component,
 };
 use nw_messages::war_signup::{
     SET_ROSTER_RESPONSE_RECEIVED_TYPE_INDEX, SIDE_ATTACKER, SIDE_DEFENDER,
@@ -68,11 +69,13 @@ use nw_world::capitals::capital_id;
 use nw_world::quick_courses::QuickCoursePaths;
 /// A game master line the sim carried out.
 use sim::world::GM_DONE as DONE;
+use sim::world::door_frames::{DoorFrame, DoorFrames};
+
+use crate::findings::LANDING_WAIT;
 
 use crate::arena::{ARENA_ENDED_STATE, LEAVE_EVENT};
 use crate::gather::{GatherNode, node_id};
 use crate::group::{GroupSeat, accept_call};
-use crate::pair::RecordWalk;
 use crate::rep::Received;
 use crate::view::{Matchmaking, WorldView};
 
@@ -213,6 +216,12 @@ pub enum ActivityKind {
     /// A duel of two bots in the open world (the invite, its accept, the fight and the leave):
     /// `nw-testclient arena --duel` runs it ([`crate::arena::duel_steps`]).
     Duel,
+    /// Through a teleport door of the level and back: each landing must be the door rule's
+    /// ([`crate::findings::Landing::Door`]).
+    DoorPass,
+    /// A walk, then an unstuck: the landing must be on the body's own track and on the floor
+    /// ([`crate::findings::Landing::Unstuck`]).
+    Unstuck,
 }
 
 /// One call of a step, written once the bot knows its own entity number.
@@ -328,9 +337,22 @@ pub enum Act {
     AcceptGroupInvite(GroupSeat),
     /// The leader of a group tells the other bots it is in the instance.
     LeaderInside(GroupSeat),
+    /// The bot walks `east_m` and `north_m` metres from where it stands when the act starts;
+    /// the play waits until it is there.
+    WalkBy([f32; 2]),
+    /// The bot passes the teleport door whose level card names `door` (interaction
+    /// [`sim::world::door_frames::DOOR_PASS_KIND`]); its landing must be `frame`'s door rule
+    /// from where it stands.
+    DoorPass {
+        /// The `GdeRef` of the door's level card.
+        door: [u8; RAW_ID_LEN],
+        /// The door's frame.
+        frame: DoorFrame,
+    },
+    /// The bot asks for an unstuck (388); its landing must be on its own track, on the floor.
+    Unstuck,
     /// The bot walks to `east_m` and `north_m` metres from the first server place of its seat
-    /// (where it came into the instance) with input records, as the game client walks
-    /// ([`crate::record_walk`]).
+    /// (where it came into the instance), as the game client walks ([`crate::record_walk`]).
     Walk {
         /// The bot's seat, whose first place is the start.
         seat: GroupSeat,
@@ -338,8 +360,6 @@ pub enum Act {
         east_m: f32,
         /// Metres north of the start.
         north_m: f32,
-        /// The device and the level's ground of the bot's own body.
-        records: RecordWalk,
     },
     /// Calls written from what the bot saw ([`Dynamic`]); the act waits while it gives `None`.
     Dynamic(Dynamic),
@@ -386,6 +406,9 @@ pub enum Proof {
     /// The server answered the step's interaction (3743), taken or refused: a later step proves
     /// what it gave.
     Answered,
+    /// The server's move the bot waited for came, and the bot checked its landing (a bad one is
+    /// a finding, [`crate::findings`]).
+    Landed,
     /// Nothing: the server answers the call with no message (a toggle, a territory entry, a
     /// board take); a later step proves it.
     Sent,
@@ -515,6 +538,8 @@ pub struct ActivityData<'a> {
     pub town_stations: &'a TownStations,
     /// The war forts: their capture points.
     pub war_forts: &'a WarForts,
+    /// The level's teleport doors and their frames.
+    pub door_frames: &'a DoorFrames,
 }
 
 /// A step of `what` that sends `acts` and waits `wait` for `proof`.
@@ -686,6 +711,8 @@ impl Activity {
             ActivityKind::Duel => Err("needs the other bot in the world at the same time: \
                  `nw-testclient arena --duel` runs it"
                 .to_owned()),
+            ActivityKind::DoorPass => door_pass(data),
+            ActivityKind::Unstuck => Ok(unstuck()),
         };
         Self { kind, steps }
     }
@@ -1529,6 +1556,77 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
     ])
 }
 
+/// The door whose card names the lowest `GdeRef` of the level (one door for every run): the bot
+/// goes to its one side, [`sim::world::door_frames::DOOR_PASS_M`] from its plane, passes it and
+/// passes it back; each landing is checked ([`Proof::Landed`]).
+fn door_pass(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
+    let (door, frame) = data
+        .door_frames
+        .iter()
+        .min_by_key(|(door, _)| **door)
+        .map(|(door, frame)| (*door, *frame))
+        .ok_or("the level has no teleport door with a frame")?;
+    let side = frame.other_side(frame.at());
+    let pass = |what: &str| {
+        step(
+            what,
+            vec![Act::DoorPass { door, frame }],
+            Proof::Accepted,
+            STEP_WAIT,
+        )
+    };
+    let landed = |what: &str| step(what, Vec::new(), Proof::Landed, LANDING_WAIT);
+    Ok(vec![
+        step(
+            format!(
+                "go to a side of the door {}",
+                door.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ),
+            vec![teleport([side.x, side.y, side.z])],
+            Proof::Sent,
+            STEP_WAIT,
+        ),
+        pass("pass the door"),
+        landed("land by the door rule"),
+        pass("pass the door back"),
+        landed("land by the door rule again"),
+    ])
+}
+
+/// Legs of the unstuck activity's walk, east and north, m: a track for the server's
+/// breadcrumbs (Inferred: retail landed 39 to 264 m back on the trail; a few legs make one).
+const UNSTUCK_LEGS: [[f32; 2]; 3] = [[15.0, 0.0], [0.0, 15.0], [-15.0, 0.0]];
+
+/// A walk of [`UNSTUCK_LEGS`], then an unstuck; its landing is checked ([`Proof::Landed`]).
+fn unstuck() -> Vec<Step> {
+    let mut steps: Vec<Step> = UNSTUCK_LEGS
+        .iter()
+        .map(|leg| {
+            step(
+                format!("walk {} m east, {} m north", leg[0], leg[1]),
+                vec![Act::WalkBy(*leg)],
+                Proof::Sent,
+                STEP_WAIT,
+            )
+        })
+        .collect();
+    steps.push(step(
+        "ask for an unstuck and wait for its move",
+        vec![Act::Unstuck],
+        Proof::Message(UNSTUCK_COMPLETED_TYPE_INDEX),
+        LONG_WAIT,
+    ));
+    steps.push(step(
+        "land on the own track, on the floor",
+        Vec::new(),
+        Proof::Landed,
+        LANDING_WAIT,
+    ));
+    steps
+}
+
 /// An expedition that takes a remote entry.
 fn dungeon(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
     let catalog = InstanceCatalog::from_tables(data.tables);
@@ -2217,7 +2315,12 @@ fn queued_match_steps(data: &ActivityData<'_>, kind: InstanceKind) -> Result<Vec
     let crc = mode.crc;
     let id = mode.id.clone();
     let described = format!("{goal:?}");
-    let mut steps = queue_entry_steps(&id, crc, activity);
+    // A bot whose last run ended in a match it did not leave comes back into that match's
+    // instance at its login (runs9 2026-11-30: four bots missed the end and the next run's
+    // queue joins went to the arena sim, which refuses them); it leaves first, as a player
+    // leaves with the end screen's button.
+    let mut steps = vec![leave_match_step(crc, LEAVE_EARLIER_MATCH)];
+    steps.extend(queue_entry_steps(&id, crc, activity));
     // God mode holds on the sim it was turned on in: the match's sim starts without it.
     if god {
         steps.push(gm_done("!god on".to_owned()));
@@ -2237,7 +2340,7 @@ fn queued_match_steps(data: &ActivityData<'_>, kind: InstanceKind) -> Result<Vec
             Proof::Sent,
             Duration::ZERO,
         ));
-        steps.push(leave_match_step(crc));
+        steps.push(leave_match_step(crc, LEAVE_MATCH));
         return Ok(steps);
     }
     steps.push(step(
@@ -2326,15 +2429,21 @@ pub fn catacombs_entry_steps(mode: &str, crc: u32) -> Vec<Step> {
     queue_entry_steps(mode, crc, CATACOMBS_ACTIVITY)
 }
 
+/// The words of the leave at a match's end, and of the leave of an earlier match the bot came
+/// back into at its login.
+const LEAVE_MATCH: &str = "leave the match (1980 Leave) and move back to the open world";
+const LEAVE_EARLIER_MATCH: &str =
+    "leave an earlier match it came back into (1980 Leave), if any, and move back";
+
 /// The leave of the arena match of game mode `crc` with the end screen's button (1980 `Leave`),
 /// proved by the move back: the mode gone from the own participant state and the open world's
 /// 1635 (arena flow study section 4.2). A player the server moved back already (the end of
 /// `Cleanup`) sends no leave.
-fn leave_match_step(crc: u32) -> Step {
+fn leave_match_step(crc: u32, what: &str) -> Step {
     let sent = Rc::new(Cell::new(false));
     let noted = Rc::clone(&sent);
     step(
-        "leave the match (1980 Leave) and move back to the open world",
+        what,
         vec![Act::Dynamic(Box::new(move |sight| {
             if !sight.matchmaking.active.contains(&crc) {
                 return Some(Ok(Vec::new()));
@@ -2487,6 +2596,85 @@ pub(crate) fn siege_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The steps of the door pass on a level of one door, unturned at `DOOR_AT`: the bot goes 3 m
+    /// south of its plane, passes it twice, and each pass's landing is checked.
+    #[test]
+    fn the_door_pass_goes_to_a_side_passes_twice_and_checks_each_landing() {
+        const GUID: &str = "6ba512ee-59e3-4fe7-896b-9d24c2f1932e";
+        const DOOR_AT: [f32; 3] = [10.0, 20.0, 5.0];
+        let capital = nw_world::records::Capital {
+            id: GUID.into(),
+            position: DOOR_AT,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: None,
+            slice_name: "door".into(),
+            variant_name: None,
+            slice_asset_id: String::new(),
+        };
+        let id = capital_id(GUID).expect("an id");
+        let doors = nw_content::level_doors::LevelDoors {
+            doors: vec![nw_content::level_doors::LevelDoor {
+                capital: id,
+                position: DOOR_AT,
+                slice: "door".into(),
+                components: Vec::new(),
+            }],
+            ..nw_content::level_doors::LevelDoors::default()
+        };
+        let frames = DoorFrames::of_level(&doors, &[capital]);
+        let world = WorldFile::default();
+        let tables = Tables::default();
+        let data = ActivityData {
+            world: &world,
+            tables: &tables,
+            town_stations: &TownStations::default(),
+            war_forts: &WarForts::default(),
+            door_frames: &frames,
+        };
+        let steps = Activity::of(ActivityKind::DoorPass, &data)
+            .steps
+            .expect("steps");
+        let [go, pass, landed, back, landed_again] = steps.as_slice() else {
+            panic!("five steps");
+        };
+        assert!(matches!(go.acts.as_slice(), [Act::Teleport([x, y, _])]
+            if (*x - DOOR_AT[0]).abs() < 0.01 && (*y - (DOOR_AT[1] - 3.0)).abs() < 0.01));
+        for step in [pass, back] {
+            assert!(
+                matches!(step.acts.as_slice(), [Act::DoorPass { door, .. }] if frames.of(door).is_some()),
+                "the pass names the door's card"
+            );
+            assert!(matches!(step.proof, Proof::Accepted));
+        }
+        for step in [landed, landed_again] {
+            assert!(step.acts.is_empty() && matches!(step.proof, Proof::Landed));
+        }
+        let none = ActivityData {
+            door_frames: &DoorFrames::default(),
+            ..data
+        };
+        assert!(Activity::of(ActivityKind::DoorPass, &none).steps.is_err());
+    }
+
+    #[test]
+    fn the_unstuck_walks_a_track_then_asks_and_checks_its_landing() {
+        let steps = unstuck();
+        let walks = steps
+            .iter()
+            .filter(|step| matches!(step.acts.as_slice(), [Act::WalkBy(_)]))
+            .count();
+        assert_eq!(walks, UNSTUCK_LEGS.len());
+        let [.., ask, landed] = steps.as_slice() else {
+            panic!("an ask and a landing");
+        };
+        assert!(matches!(ask.acts.as_slice(), [Act::Unstuck]));
+        assert!(matches!(
+            ask.proof,
+            Proof::Message(UNSTUCK_COMPLETED_TYPE_INDEX)
+        ));
+        assert!(matches!(landed.proof, Proof::Landed));
+    }
 
     /// Retail `CATACOMBS2`: the client enters the catacombs through their queue (6254 activity
     /// `0c16`, the two role picks, the pop's accept and the sign-in), not with a 5037.
@@ -2690,6 +2878,7 @@ mod tests {
             tables: &tables,
             town_stations: &town_stations,
             war_forts: &WarForts::default(),
+            door_frames: &DoorFrames::default(),
         };
         let steps = Activity::of(ActivityKind::Inn, &data).steps.expect("steps");
         let targets: Vec<u64> = steps
@@ -2719,6 +2908,7 @@ mod tests {
             tables: &tables,
             town_stations: &town_stations,
             war_forts: &WarForts::default(),
+            door_frames: &DoorFrames::default(),
         };
         assert!(
             Activity::of(ActivityKind::Group, &data).steps.is_err(),
@@ -2825,6 +3015,7 @@ mod tests {
             tables: &tables,
             town_stations: &town_stations,
             war_forts: &WarForts::default(),
+            door_frames: &DoorFrames::default(),
         };
         let steps = Activity::of(ActivityKind::Harvest, &data)
             .steps

@@ -14,6 +14,7 @@ use nw_messages::appearance::PlayerIconData;
 use nw_messages::social::{SocialFacet, icon_bytes, push_envelope};
 use uuid::Uuid;
 
+use super::wallet::CoinReason;
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Player, SimWorld};
 
 /// How long a done coin move is remembered: well past the social service's repeats of an
@@ -149,7 +150,7 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return CoinReply::NotHere;
         };
-        match player.change_coins(transfer.change) {
+        match player.change_coins(transfer.change, CoinReason::Treasury) {
             Some(coins) => CoinReply::Done { coins },
             None => CoinReply::TooFew,
         }
@@ -161,14 +162,13 @@ impl Player {
     /// for its client: the coins after the change, or `None` and no change when it holds fewer
     /// than the take. Coins never go below 0. The company treasury and a staff rollback move
     /// coins this way.
-    pub(super) fn change_coins(&mut self, change: i64) -> Option<u64> {
+    pub(super) fn change_coins(&mut self, change: i64, reason: CoinReason) -> Option<u64> {
         let coins = if change < 0 {
             self.coins.checked_sub(change.unsigned_abs())?
         } else {
             self.coins.saturating_add(change.unsigned_abs())
         };
-        self.coins = coins;
-        self.coins_changed = true;
+        self.set_coins(coins, reason);
         Some(coins)
     }
 }

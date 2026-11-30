@@ -105,6 +105,13 @@ impl Rewards {
             .map_or(0, |(reward, _)| reward.experience)
     }
 
+    /// The item that event `id` (any case) gives (`ItemReward`); `None` for an event without
+    /// one.
+    pub fn item_of(&self, id: &str) -> Option<&str> {
+        let (reward, _) = self.by_id.get(&id.to_lowercase())?;
+        reward.item.as_ref().map(|(item, _)| item.as_str())
+    }
+
     /// The reward of event `id` (any case) as it is given once: its coins rolled in their range
     /// with `below(n)`, a random number below `n`.
     pub fn rolled(&self, id: &str, below: &mut impl FnMut(u32) -> u32) -> Option<Reward> {
@@ -356,6 +363,11 @@ mod tests {
         assert_eq!(reward.experience, 275);
         assert_eq!(number_of::<u64>(Some("")), 0);
         assert!(rewards.rolled("other", &mut |_| 0).is_none());
+        assert_eq!(
+            rewards.item_of("01_SKINNINGKNIFE_success"),
+            Some("QuestReward_MB_Meat_Pouch")
+        );
+        assert_eq!(rewards.item_of("other"), None);
     }
 
     #[test]

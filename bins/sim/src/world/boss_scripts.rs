@@ -1250,7 +1250,7 @@ impl SimWorld {
     }
 
     /// The health of mob `mob` as a share of its max (1 for a mob not here).
-    fn health_share(&self, mob: u64) -> f64 {
+    pub(super) fn health_share(&self, mob: u64) -> f64 {
         self.mobs
             .get(mob)
             .filter(|mob| mob.health.max() > 0)
@@ -1796,5 +1796,228 @@ mod tests {
         );
         assert!(touch_pickup(TALISMAN_PILE_SLICE));
         assert!(!touch_pickup("slices/other.dynamicslice"));
+    }
+
+    /// The real `QuestLiang` script in an instance sim (retail `99f_msq_er_fightliang`, quest
+    /// `99F_MSQ_ER_FightLiang_soldier`): a player in the arena takes Liang through his three
+    /// drops; his death ends the boss encounter, its success counts the step
+    /// `99F_MSQ_ER_FightLiang_KillLiang`, and the plan then names the gather of his soul
+    /// (`MSQ_AbominableLiang_Soul`, whose game event the step `SoulExtract` waits for).
+    #[test]
+    fn a_player_who_kills_the_real_liang_gets_his_soul_step() {
+        use nw_content::combat::{CombatData, CombatRows, MobType};
+        use nw_content::instances::{InstanceCatalog, InstanceKind};
+        use nw_content::layout::repo_layout;
+        use nw_world::dungeon_scripts::DungeonScripts;
+
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::placed_points::PlacedPoints;
+        use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
+        use crate::world::tests::{
+            MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, settings, table, world_with_combat,
+        };
+
+        const GAME_MODE: &str = "QuestLiang";
+        const LIANG_LEVEL: u32 = 58;
+        const QUEST: &str = "99F_MSQ_ER_FightLiang_soldier";
+        const KILL_STEP: &str = "99F_MSQ_ER_FightLiang_KillLiang";
+        const SOUL_STEP: &str = "99F_MSQ_ER_FightLiang_SoulExtract";
+        const KILL_EVENT: &str = "99F_MSQ_08_Liang_Soul_Separation_interact";
+        const SOUL_EVENT: &str = "MSQ_AbominableLiang_Soul_interact";
+        const SOUL: &str = "MSQ_AbominableLiang_Soul";
+        const STEP_MS: u64 = 500;
+        const MAX_STEPS: u32 = 800;
+        const AFTER_DEATH_STEPS: u32 = 10;
+        /// A hit of a level 65 player with good gear.
+        const PLAYER_HIT: u32 = 2_000;
+        let mut source = crate::combat::test_support::test_source();
+        let level = source
+            .levels
+            .first()
+            .map(|(_, row)| *row)
+            .expect("the test level");
+        source
+            .base_types
+            .push((LIANG_VITALS.to_owned(), MobType::PLAIN));
+        source.levels.push((LIANG_LEVEL, level));
+        let mut combat = crate::combat::tests::test_combat();
+        combat.data =
+            std::sync::Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        world.instance_sim = true;
+        let layout = repo_layout();
+        let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
+        let scripts = DungeonScripts::load(&layout).expect("dungeon scripts file");
+        let liang_script = scripts.game_mode(GAME_MODE).expect("Liang").clone();
+        let [x, y, z] = liang_script.encounters[0].position;
+        let arena_at = Position { x, y, z };
+        let talisman = lowercase_crc32(TALISMAN_BUFF);
+        let task = |id: &str, kind: &str, children: &[&str]| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            sub_tasks: children.iter().map(|child| (*child).to_owned()).collect(),
+            ..TaskRow::default()
+        };
+        let event_step = |id: &str, event: &str| TaskRow {
+            kill_enemy_type: Some(event.to_owned()),
+            game_mode_id: Some(GAME_MODE.to_owned()),
+            target_qty: Some(1),
+            ..task(id, "TaskGameEvent", &[])
+        };
+        world.content = std::sync::Arc::new(PlayerContent {
+            instances: InstanceCatalog::build([crate::world::instances::tests::mode(
+                GAME_MODE,
+                world.settings.level.folder,
+                InstanceKind::SoloTrial,
+            )]),
+            dungeon_scripts: DungeonScripts {
+                game_modes: [(GAME_MODE.to_owned(), liang_script)].into_iter().collect(),
+            },
+            quests: QuestBook::build(
+                [ObjectiveRow {
+                    id: QUEST.to_owned(),
+                    root: "trial".to_owned(),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(vec![
+                    task("trial", "ConsecutiveTaskContainer", &[KILL_STEP, SOUL_STEP]),
+                    event_step(KILL_STEP, KILL_EVENT),
+                    event_step(SOUL_STEP, SOUL_EVENT),
+                ]),
+            ),
+            gatherables: nw_content::gathering::Gatherables::build([
+                nw_content::gathering::Gatherable {
+                    id: SOUL.to_owned(),
+                    gather_ms: 0,
+                    respawn_ms: (0, 0),
+                    loot_table: None,
+                    loot_container: false,
+                    tradeskill: None,
+                    tool_required: false,
+                    by_hand: true,
+                    game_event: Some(SOUL_EVENT.to_owned()),
+                    animation: None,
+                },
+            ]),
+            gather_points: PlacedPoints::of([(lowercase_crc32(SOUL), Position { x, y, z })]),
+            status_effects: nw_content::status_effects::StatusEffectRules::from_tables(
+                &bundle.tables,
+            ),
+            encounter_objects: nw_content::town_props::TownProps::load(
+                &layout,
+                nw_content::layout::ENCOUNTER_OBJECTS,
+            )
+            .expect("encounter objects"),
+            ..PlayerContent::default()
+        });
+        let admit = nw_bus::Admit {
+            position: Point { x, y, z },
+            ..admit_at(PLAYER, x, true)
+        };
+        let opened = world.open_instance(
+            uuid::Uuid::from_u128(0x11a9),
+            GAME_MODE,
+            1,
+            vec![admit.character],
+            None,
+            NOW,
+        );
+        assert!(matches!(opened, nw_bus::InstanceOpened::Opened));
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        world.start_quest(PLAYER, QUEST, NOW).expect("start");
+        let mut now = NOW;
+        let liang_vitals = lowercase_crc32(LIANG_VITALS);
+        let mut liang = None;
+        let mut dead_steps = 0;
+        // Each plan after his death, with whether the kill step had counted then.
+        let mut ending_plans: Vec<(bool, Vec<String>)> = Vec::new();
+        for _ in 0..MAX_STEPS {
+            now += STEP_MS;
+            world.tick(now, SERVER_TIME + now).expect("tick");
+            let found = world.dungeon_run.as_ref().and_then(|run| {
+                run.mobs()
+                    .find(|mob| world.mobs.vitals_of(*mob) == Some(liang_vitals))
+            });
+            liang = liang.or(found);
+            let Some(boss) = liang else {
+                continue;
+            };
+            if world.mobs.health(boss).is_none_or(|health| health == 0) {
+                let counted = world
+                    .quests_of_player(PLAYER)
+                    .iter()
+                    .any(|quest| quest.run.is_done(KILL_STEP));
+                ending_plans.push((counted, world.quest_plan_lines(PLAYER, QUEST)));
+                dead_steps += 1;
+                if dead_steps == AFTER_DEATH_STEPS {
+                    break;
+                }
+                continue;
+            }
+            // As the retail player: onto a standing talisman pile, then a hit on Liang with it.
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let holds = world
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.status_effects.holds(talisman));
+            let pile = world
+                .encounter_objects
+                .fresh_within(arena_at, ARENA_RADIUS_M)
+                .find(|(pile, _)| {
+                    world.encounter_objects.slice_of(*pile) == Some(TALISMAN_PILE_SLICE)
+                })
+                .map(|(_, at)| at);
+            let to = match (holds, pile) {
+                (false, Some(pile)) => Some(pile),
+                (true, _) => world.mobs.get(boss).map(|mob| mob.position),
+                (false, None) => None,
+            };
+            if let Some(to) = to {
+                let limits = world.settings.limits;
+                if let Some(mut body) = world.world.get_mut::<Body>(entity) {
+                    body.motion = super::super::Motion::new(to, now, &limits);
+                }
+            }
+            if holds {
+                world.apply_hit(boss, PLAYER, PLAYER_HIT, 0, now);
+            }
+        }
+        assert!(liang.is_some(), "Liang spawned");
+        assert_eq!(dead_steps, AFTER_DEATH_STEPS, "Liang died");
+        assert!(
+            world
+                .dungeon_run
+                .as_ref()
+                .is_some_and(|run| run.encounter_done(0)),
+            "his death ends the boss encounter"
+        );
+        let quest = world
+            .quests_of_player(PLAYER)
+            .iter()
+            .find(|quest| quest.def.id == QUEST)
+            .expect("the quest");
+        assert!(
+            quest.run.is_done(KILL_STEP),
+            "the encounter's success counts the kill step"
+        );
+        use super::super::quest_walk::{PLAN_LINE, PLAN_WAIT};
+        let wait = [format!("{PLAN_LINE} {KILL_STEP} {PLAN_WAIT}")];
+        assert!(
+            ending_plans
+                .iter()
+                .any(|(counted, lines)| !counted && *lines == wait),
+            "while the encounter ends, the player waits: {ending_plans:?}"
+        );
+        for (counted, lines) in &ending_plans {
+            assert!(
+                (!counted && *lines == wait)
+                    || (*counted
+                        && lines
+                            .iter()
+                            .any(|line| line.contains(SOUL_STEP) && line.contains(SOUL))),
+                "no kill of the dead boss; then the soul's gather: {lines:?}"
+            );
+        }
     }
 }

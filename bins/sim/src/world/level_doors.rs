@@ -45,7 +45,7 @@ use super::encounter_roots::recorded;
 use super::gates::timeline_member;
 
 /// Type index of `MB::SlayerScriptReplicatedState`.
-const SLAYER_SCRIPT_TYPE_INDEX: u64 = 3362;
+pub(super) const SLAYER_SCRIPT_TYPE_INDEX: u64 = 3362;
 /// The slayer script body of a door (Observed: the 7 Dunwood gate capitals, every life).
 const RETAIL_SLAYER_BODY: [u8; 6] = [0x01, 0x04, 0x00, 0x01, 0x02, 0x00];
 /// The version of a door's unplayed timelines (Observed: `Gimmick_Door_Varlaam_A`, both).

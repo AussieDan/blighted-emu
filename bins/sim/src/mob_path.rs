@@ -8,7 +8,8 @@
 //! navigation marks such as a town gate, deep water). A cell has one place per floor: a bridge
 //! and the ground under it are two places. The search is A* with the straight distance as its
 //! estimate, held to [`SEARCH_RADIUS_M`] around the mob and [`MAX_EXPANDED`] cells (our
-//! engineering limits: a sim runs hundreds of mobs).
+//! engineering limits: a sim runs hundreds of mobs). A caller with more time for one search
+//! gives it wider bounds ([`SearchOptions`], [`find_path_with`]).
 //!
 //! A goal it cannot reach gives the way to the place nearest the goal that it can reach (a
 //! partial way): the mob goes there and stands, and its tree decides when to give up (the
@@ -23,7 +24,7 @@ use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use nw_sim_core::walk_map::OffMap;
+use nw_sim_core::walk_map::{OffMap, SizedGround};
 use nw_sim_core::{Ground, Position};
 
 use crate::mob_ai::floor_line;
@@ -36,6 +37,30 @@ pub const SEARCH_RADIUS_M: f32 = 48.0;
 /// The most cells one search takes from its queue (our engineering limit: a search of a few
 /// milliseconds).
 pub const MAX_EXPANDED: usize = 2_000;
+
+/// How one search goes: the distance from its start, the cells it takes from its queue, and how
+/// its way is pulled straight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchOptions {
+    /// How far from the start the search goes, m.
+    pub radius_m: f32,
+    /// The most cells it takes from its queue.
+    pub max_expanded: usize,
+    /// The way is pulled straight to a place only by a floor line that ends on that place's
+    /// floor (within one floor band of it). Without it a line that ends on another floor over or under
+    /// the place pulls too: run 12 (2026-11-30), Windsward, a way from 7340.0 5413.5 z 83.2 to
+    /// 7338.0 5410.5 z 78.1, a place under a gallery that the line reached on the gallery at
+    /// z 83.3, and a player walking it stood on the gallery at its rail.
+    pub same_floor_pulls: bool,
+}
+
+/// The options of a mob's search ([`SEARCH_RADIUS_M`], [`MAX_EXPANDED`]; its way pulled as its
+/// ways were proven, with [`SearchOptions::same_floor_pulls`] off).
+pub const MOB_SEARCH: SearchOptions = SearchOptions {
+    radius_m: SEARCH_RADIUS_M,
+    max_expanded: MAX_EXPANDED,
+    same_floor_pulls: false,
+};
 /// The height of one floor band of a cell, m (our engineering limit: two floors of one cell are
 /// at least a body's height apart).
 const FLOOR_BAND_M: f32 = 1.5;
@@ -145,9 +170,21 @@ pub fn find_path(
     max_slope_deg: Option<f32>,
     off_map: bool,
 ) -> Option<PathPlan> {
+    find_path_with(ground, from, to, max_slope_deg, off_map, MOB_SEARCH)
+}
+
+/// [`find_path`] with `options` in place of a mob's [`MOB_SEARCH`].
+pub fn find_path_with(
+    ground: &dyn Ground,
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+    off_map: bool,
+    options: SearchOptions,
+) -> Option<PathPlan> {
     let plain = OffMap(ground);
     let without_map = || {
-        search(&plain, from, to, max_slope_deg)
+        search(&plain, from, to, max_slope_deg, options)
             .0
             .map(|plan| PathPlan {
                 off_map: true,
@@ -157,7 +194,7 @@ pub fn find_path(
     if off_map {
         return without_map();
     }
-    let (plan, places) = search(ground, from, to, max_slope_deg);
+    let (plan, places) = search(ground, from, to, max_slope_deg, options);
     let pocket = places <= POCKET_PLACES && !plan.as_ref().is_some_and(|plan| plan.complete);
     if pocket {
         without_map()
@@ -190,12 +227,14 @@ fn out_of_the_pocket(ground: &dyn Ground, way: PathPlan) -> PathPlan {
     }
 }
 
-/// The way of [`find_path`] over `ground` as it is, and the number of places the search reached.
+/// The way of [`find_path_with`] over `ground` as it is, with `options`, and the number of
+/// places the search reached.
 fn search(
     ground: &dyn Ground,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
+    options: SearchOptions,
 ) -> (Option<PathPlan>, usize) {
     // Cells of a search of tens of metres.
     #[allow(
@@ -234,7 +273,7 @@ fn search(
     let mut nearest = 0;
     let mut expanded = 0;
     while let Some(Queued { node, .. }) = queue.pop() {
-        if expanded >= MAX_EXPANDED {
+        if expanded >= options.max_expanded {
             break;
         }
         expanded += 1;
@@ -249,7 +288,7 @@ fn search(
         let near_goal = here.at.horizontal_distance(to) <= GOAL_REACH_M
             && (here.at.z - to.z).abs() <= GOAL_HEIGHT_M;
         if near_goal && goal_closed_by_map {
-            let way = plan(ground, &nodes, node, to, true, max_slope_deg);
+            let way = plan(ground, &nodes, node, to, true, max_slope_deg, options);
             return (Some(way), nodes.len());
         }
         if near_goal && let Some(end) = floor_line(ground, here.at, to, max_slope_deg) {
@@ -258,13 +297,21 @@ fn search(
                 cost: here.cost + here.at.horizontal_distance(end),
                 parent: Some(node),
             });
-            let way = plan(ground, &nodes, nodes.len() - 1, to, true, max_slope_deg);
+            let way = plan(
+                ground,
+                &nodes,
+                nodes.len() - 1,
+                to,
+                true,
+                max_slope_deg,
+                options,
+            );
             return (Some(way), nodes.len());
         }
         let (column, row, _) = key_of(here.at);
         for (step_column, step_row) in NEIGHBOURS {
             let cell = centre_of(column + step_column, row + step_row, here.at.z);
-            if cell.horizontal_distance(from) > SEARCH_RADIUS_M {
+            if cell.horizontal_distance(from) > options.radius_m {
                 continue;
             }
             let Some(end) = floor_line(ground, here.at, cell, max_slope_deg) else {
@@ -292,11 +339,12 @@ fn search(
         }
     }
     let way = (estimate(nodes[nearest].at) + CELL_M < estimate(from))
-        .then(|| plan(ground, &nodes, nearest, to, false, max_slope_deg));
+        .then(|| plan(ground, &nodes, nearest, to, false, max_slope_deg, options));
     (way, nodes.len())
 }
 
-/// The way to node `last`, pulled straight where a floor line allows it.
+/// The way to node `last`, pulled straight where a floor line allows it (one that ends on the
+/// floor of the place it skips to, with [`SearchOptions::same_floor_pulls`]).
 fn plan(
     ground: &dyn Ground,
     nodes: &[Node],
@@ -304,6 +352,7 @@ fn plan(
     goal: Position,
     complete: bool,
     max_slope_deg: Option<f32>,
+    options: SearchOptions,
 ) -> PathPlan {
     let mut chain = Vec::new();
     let mut next = Some(last);
@@ -317,7 +366,11 @@ fn plan(
     while at + 1 < chain.len() {
         let furthest = (at + 2..chain.len().min(at + 1 + PULL_LOOKAHEAD))
             .rev()
-            .find(|&ahead| floor_line(ground, chain[at], chain[ahead], max_slope_deg).is_some())
+            .find(|&ahead| {
+                floor_line(ground, chain[at], chain[ahead], max_slope_deg).is_some_and(|end| {
+                    !options.same_floor_pulls || (end.z - chain[ahead].z).abs() <= GOAL_HEIGHT_M
+                })
+            })
             .unwrap_or(at + 1);
         points.push(chain[furthest]);
         at = furthest;
@@ -363,11 +416,13 @@ struct PathJob {
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
+    /// The body radius of the mob's walk map ([`SizedGround`]).
+    radius_m: f32,
     off_map: bool,
     asked: Instant,
 }
 
-/// The answer to ask `id` of mob `mob`: the way [`find_path`] found.
+/// The answer to ask `id` of mob `mob`: the way [`find_path_with`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathAnswer {
     /// The mob's entity.
@@ -381,7 +436,8 @@ pub struct PathAnswer {
 /// Way searches off the tick, on threads of their own over the mobs' ground. A search that finds
 /// no way walks all its [`MAX_EXPANDED`] cells; on the tick, one such search held every mob of
 /// the sim up to 325 ms (open world, load run of 110 players, 2026-11-15). An ask older than the
-/// pool's life is dropped unsearched: its mob gave it up and asks again.
+/// pool's life is dropped unsearched: its mob gave it up and asks again. A pool searches with
+/// its [`SearchOptions`] ([`MOB_SEARCH`] for the mobs, [`Self::new`]).
 pub struct PathPool {
     jobs: mpsc::Sender<PathJob>,
     answers: Mutex<mpsc::Receiver<PathAnswer>>,
@@ -389,7 +445,8 @@ pub struct PathPool {
 }
 
 impl PathPool {
-    /// A pool of `threads` threads (at least one) over `ground`, its asks living `life`.
+    /// A pool of `threads` threads (at least one) over `ground`, its asks living `life`, that
+    /// searches as [`find_path`] does ([`MOB_SEARCH`]).
     ///
     /// # Errors
     ///
@@ -399,6 +456,20 @@ impl PathPool {
         threads: usize,
         life: Duration,
     ) -> std::io::Result<Self> {
+        Self::with_options(ground, threads, life, MOB_SEARCH)
+    }
+
+    /// [`Self::new`] with searches of `options` ([`find_path_with`]).
+    ///
+    /// # Errors
+    ///
+    /// The system refused a thread.
+    pub fn with_options(
+        ground: Arc<dyn Ground + Send + Sync>,
+        threads: usize,
+        life: Duration,
+        options: SearchOptions,
+    ) -> std::io::Result<Self> {
         let (jobs, queue) = mpsc::channel();
         let (done, answers) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
@@ -406,7 +477,7 @@ impl PathPool {
             let (queue, done, ground) = (Arc::clone(&queue), done.clone(), Arc::clone(&ground));
             std::thread::Builder::new()
                 .name(PATH_THREAD_NAME.to_owned())
-                .spawn(move || search_jobs(&queue, &done, &*ground, life))?;
+                .spawn(move || search_jobs(&queue, &done, &*ground, life, options))?;
         }
         Ok(Self {
             jobs,
@@ -415,15 +486,17 @@ impl PathPool {
         })
     }
 
-    /// Asks the way of mob `mob` from `from` to `to` for its slope limit `max_slope_deg`, without
-    /// the walk map when `off_map` ([`find_path`]); the ask's id, which its answer carries
-    /// ([`Self::answers`]).
+    /// Asks the way of mob `mob` from `from` to `to` for its slope limit `max_slope_deg` on the
+    /// walk map of body radius `radius_m`, without the walk map when `off_map`
+    /// ([`find_path_with`]);
+    /// the ask's id, which its answer carries ([`Self::answers`]).
     pub fn ask(
         &self,
         mob: u64,
         from: Position,
         to: Position,
         max_slope_deg: Option<f32>,
+        radius_m: f32,
         off_map: bool,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, atomic::Ordering::Relaxed);
@@ -433,6 +506,7 @@ impl PathPool {
             from,
             to,
             max_slope_deg,
+            radius_m,
             off_map,
             asked: Instant::now(),
         };
@@ -452,13 +526,14 @@ impl PathPool {
     }
 }
 
-/// A thread of a [`PathPool`]: it searches the asks of `queue` over `ground` and sends their
-/// answers to `done`, until the pool is gone.
+/// A thread of a [`PathPool`]: it searches the asks of `queue` over `ground` with `options` and
+/// sends their answers to `done`, until the pool is gone.
 fn search_jobs(
     queue: &Mutex<mpsc::Receiver<PathJob>>,
     done: &mpsc::Sender<PathAnswer>,
     ground: &dyn Ground,
     life: Duration,
+    options: SearchOptions,
 ) {
     loop {
         let job = match queue.lock() {
@@ -473,7 +548,14 @@ fn search_jobs(
             continue;
         }
         let started = Instant::now();
-        let plan = find_path(ground, job.from, job.to, job.max_slope_deg, job.off_map);
+        let plan = find_path_with(
+            &SizedGround::new(ground, job.radius_m),
+            job.from,
+            job.to,
+            job.max_slope_deg,
+            job.off_map,
+            options,
+        );
         let result = if plan.as_ref().is_some_and(|plan| plan.complete) {
             RESULT_FOUND
         } else {
@@ -495,6 +577,8 @@ fn search_jobs(
 
 #[cfg(test)]
 mod tests {
+    use nw_sim_core::walk_map::MOB_BODY;
+
     use super::*;
 
     const GROUND_Z: f32 = 10.0;
@@ -654,7 +738,7 @@ mod tests {
         let asks = [(at(0.0, 0.0), at(14.0, 0.0)), (at(-6.0, 0.0), at(6.0, 0.0))];
         let ids: Vec<u64> = asks
             .iter()
-            .map(|&(from, to)| pool.ask(MOB, from, to, None, false))
+            .map(|&(from, to)| pool.ask(MOB, from, to, None, MOB_BODY.radius_m, false))
             .collect();
         let mut answers = answers_of(&pool, asks.len());
         answers.sort_by_key(|answer| answer.id);
@@ -665,10 +749,90 @@ mod tests {
         }
     }
 
+    /// Ground with a deck [`Deck::RISE_M`] over it (x and y within [`Deck::SIDE_M`] of the
+    /// origin): a body on the deck stands on it, one under it on the ground.
+    struct Deck;
+
+    impl Deck {
+        const RISE_M: f32 = 2.5;
+        const SIDE_M: f32 = 6.0;
+        /// How far over its feet a body finds a floor (the level ground's search, Inferred for
+        /// the test).
+        const SEARCH_ABOVE_M: f32 = 1.3;
+    }
+
+    impl Ground for Deck {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+            let deck = GROUND_Z + Deck::RISE_M;
+            let over = x.abs() <= Deck::SIDE_M && y.abs() <= Deck::SIDE_M;
+            Some(if over && deck <= z + Deck::SEARCH_ABOVE_M {
+                deck
+            } else {
+                GROUND_Z
+            })
+        }
+    }
+
+    /// The options of a search whose way is pulled straight on its own floors.
+    const SAME_FLOOR: SearchOptions = SearchOptions {
+        same_floor_pulls: true,
+        ..MOB_SEARCH
+    };
+
+    #[test]
+    fn a_same_floor_way_reaches_each_place_on_its_floor() {
+        let from = Position {
+            z: GROUND_Z + Deck::RISE_M,
+            ..at(1.0, 1.0)
+        };
+        let to = at(3.0, 3.0);
+        let plan = find_path_with(&Deck, from, to, None, false, SAME_FLOOR).expect("a way");
+        assert!(plan.complete, "{plan:?}");
+        let mut last = from;
+        for point in &plan.points {
+            let end = floor_line(&Deck, last, *point, None).expect("a free leg");
+            assert!(
+                (end.z - point.z).abs() <= GOAL_HEIGHT_M,
+                "the leg from {last:?} ends at {end:?}, on another floor than {point:?}"
+            );
+            last = *point;
+        }
+    }
+
+    #[test]
+    fn a_pool_with_options_answers_as_its_search() {
+        let pool =
+            PathPool::with_options(Arc::new(Deck), 1, ANSWER_WAIT, SAME_FLOOR).expect("a pool");
+        let from = Position {
+            z: GROUND_Z + Deck::RISE_M,
+            ..at(1.0, 1.0)
+        };
+        let to = at(3.0, 3.0);
+        let id = pool.ask(1, from, to, None, MOB_BODY.radius_m, false);
+        let answers = answers_of(&pool, 1);
+        assert_eq!(answers.len(), 1, "the ask is answered");
+        assert_eq!(answers[0].id, id);
+        assert_eq!(
+            answers[0].plan,
+            find_path_with(&Deck, from, to, None, false, SAME_FLOOR)
+        );
+    }
+
     #[test]
     fn a_pool_drops_an_ask_older_than_its_life() {
         let pool = PathPool::new(Arc::new(two_walls()), 1, Duration::ZERO).expect("a pool");
-        pool.ask(1, at(0.0, 0.0), at(14.0, 0.0), None, false);
+        pool.ask(
+            1,
+            at(0.0, 0.0),
+            at(14.0, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        );
         std::thread::sleep(ANSWER_POLL * 20);
         assert_eq!(pool.answers(), Vec::new(), "no answer to an old ask");
     }

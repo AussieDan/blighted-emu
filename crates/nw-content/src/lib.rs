@@ -77,6 +77,7 @@ pub mod respawn_points;
 pub mod rested;
 pub mod rewards;
 pub mod salvage;
+pub mod schedules;
 pub mod seasons;
 pub mod sheathe;
 pub mod shot_entities;

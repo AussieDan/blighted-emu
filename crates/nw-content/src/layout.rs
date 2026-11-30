@@ -120,6 +120,9 @@ pub const WATER_LEVELS: [&str; 2] = [TUTORIAL_LEVEL, OPEN_WORLD_LEVEL];
 pub const ROADS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose doors file `level-doors` builds.
 pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The levels whose quest volume file `quest-volumes` builds: every level with a collision
+/// file from its capitals and chunks.
+pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS;
 /// The level of the collision file `catacomb-tiles` builds.
 const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
 
@@ -183,7 +186,9 @@ impl Topic {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::GameData => "the merged content bundle and the design data (scripts and events)",
-            Self::Levels => "one folder per level: world, collision, roads, water and doors",
+            Self::Levels => {
+                "one folder per level: world, collision, roads, water, doors and quest volumes"
+            }
             Self::Combat => "player attacks, abilities, sequences, spells, shots and effect areas",
             Self::Mobs => "mob looks, creature animations and the AI data",
             Self::Instances => "dungeon scripts, gates, entrances, breach tiers and catacomb tiles",
@@ -318,6 +323,8 @@ content_files! {
     ROADS: LevelFile = "roads", Levels, "roads.bin", Scope::Level, Install;
     /// The door capitals of a level.
     LEVEL_DOORS: LevelFile = "level-doors", Levels, "doors.json", Scope::Level, Install;
+    /// The quest trigger volumes of a level.
+    QUEST_VOLUMES: LevelFile = "quest-volumes", Levels, "quest-volumes.json", Scope::Level, Install;
     /// The tutorial's level entities.
     FTUE_ENTITIES: BuildFile = "ftue-entities", Levels, "entities.json", Scope::FixedLevel(TUTORIAL_LEVEL), Pack;
     /// The weapon stances' basic attacks.
@@ -427,6 +434,8 @@ pub enum Step {
     Roads,
     /// `level-doors`.
     LevelDoors,
+    /// `quest-volumes`.
+    QuestVolumes,
     /// `player-attacks`.
     PlayerAttacks,
     /// `player-abilities`.
@@ -545,7 +554,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 22] = [
+pub const STEPS: [StepSpec; 23] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -603,6 +612,13 @@ pub const STEPS: [StepSpec; 22] = [
         StepLevels::Named(&LEVEL_DOORS_LEVELS),
         &[StepFile::Level(LEVEL_DOORS)],
         &[StepFile::Level(WORLD)],
+    ),
+    install_step(
+        Step::QuestVolumes,
+        "quest-volumes",
+        StepLevels::Named(&QUEST_VOLUMES_LEVELS),
+        &[StepFile::Level(QUEST_VOLUMES)],
+        &[],
     ),
     install_step(
         Step::PlayerAttacks,

@@ -53,8 +53,8 @@ use nw_messages::{
 use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
 use nw_sim_core::{
     AmongCharacters, CellBounds, CellGrid, CellOwners, Dice, Footing, Ground, GroundCheck, Health,
-    Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal,
-    OPEN_WORLD_START, Position, Seen, SpatialGrid, TrackedBody, at_tutorial_exit,
+    Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen,
+    SpatialGrid, StartBeach, TrackedBody, at_tutorial_exit,
 };
 use nw_world::collision_index::CollisionIndex;
 use thiserror::Error;
@@ -70,6 +70,8 @@ mod arena_match;
 mod asset_script;
 mod attack;
 mod barber;
+mod boss_phases;
+mod boss_plan;
 mod boss_scripts;
 mod camps;
 mod capture_the_flag;
@@ -82,6 +84,7 @@ mod control_points;
 mod conversation;
 mod crafting;
 pub(crate) mod day_night;
+pub mod door_frames;
 mod duel;
 mod dungeon_entrances;
 mod dungeon_script;
@@ -159,6 +162,7 @@ mod revive;
 mod rolled_loot;
 mod run_plan;
 mod salvage;
+mod schedule_gate;
 mod scripts;
 mod seasons;
 mod shot_entity;
@@ -189,6 +193,7 @@ pub mod transmog;
 mod travel;
 mod turrets;
 mod walked_floor;
+mod wallet;
 mod war_fight;
 mod wars;
 #[cfg(test)]
@@ -199,7 +204,7 @@ use combat_status::CombatTimer;
 use encounter::{BAG_PREFIX, Order, Shove, Tutorial};
 pub(crate) use gathering::DepletedNode;
 use gathering::{GATHERABLE_ENTITY_BASE, KeptGathers, Nodes, OpenGather};
-use gear::{Gear, Stow, unix_ns};
+use gear::{Gear, ItemReason, Stow, unix_ns};
 use level_assets::{ASSET_ENTITY_BASE, AssetViews, asset_gde_ref, spell_gde_ref};
 use level_flow::{AchievementRules, LevelFlow};
 use members::{
@@ -219,8 +224,11 @@ use statics::{
     chest_gather_started, facet_of, interactor_target,
 };
 
-pub use attack::{AttackKeys, Blow, INPUT_RECORD_MS, KeyAttack, KeyFire, start_attack_motion};
+pub use attack::{
+    AttackKeys, Blow, INPUT_RECORD_MS, KeyAttack, KeyFire, record_share, start_attack_motion,
+};
 pub use capture_the_flag::{FLAG_PICKUP_ASSETS, flag_bases};
+pub use gathering::GATHER_REACH_M;
 pub use gm_chat::{
     COMPANY_IN_COMPANY, COMPANY_NAME_TAKEN, DONE as GM_DONE, FACTION_UNCHANGED, GmChat,
     SHEET_ATTRIBUTES, SHEET_LINE, SHEET_POINTS, SHEET_STORAGE, answer_lines, company_made,
@@ -237,8 +245,7 @@ use crate::mob_ai::SpawnAi;
 use crate::mobs::{MobAttackIntent, MobChanges, Mobs};
 use crate::objectives::{Effect, Event, Facts, ObjectiveRun, TaskProgress};
 use crate::player_content::{
-    MobLooks, OPEN_WORLD_OBJECTIVE, PlayerContent, QuestDef, QuestObjects, TUTORIAL_OBJECTIVE,
-    TUTORIAL_SWORD,
+    MobLooks, PlayerContent, QuestDef, QuestObjects, TUTORIAL_OBJECTIVE, TUTORIAL_SWORD,
 };
 use crate::stats::StatEvent;
 use nw_content::creature_animations::CreatureAnimations;
@@ -370,6 +377,13 @@ fn from_milli(milli: u32) -> f32 {
 /// client before it has applied `LevelInfoChanged` (channel 0), so the client drops it as a
 /// bundle "for a previous ClientContext", never loads the level, and never moves to spawn.
 pub(crate) const OWN_CARD_DELAY_MS: u64 = 1_000;
+/// Time between two own states that clear the input throttle while the client has not reported
+/// it off (998 `00`). The bundles go unreliable: a lost clear left the client's input at the
+/// throttled 20 Hz for the rest of its stay, and its holds (heavy attacks) took 1.5 times as many
+/// records (heavy hold study 2026-11-29; Inferred: how often a clear was lost live). Retail
+/// cleared the throttle 40,583 ms into newchar-retail-2026-09-18 and the client answered 998
+/// `00`; Unknown: retail's own resend time.
+const THROTTLE_CLEAR_RESEND_MS: u64 = 1_000;
 /// The age of the last move of a player that enters this level from another ([`SimWorld::take`]):
 /// it arrives now.
 const ARRIVAL_MOVE_AGE_MS: u64 = 0;
@@ -398,7 +412,7 @@ struct LastInteraction {
     asked: (u8, u64),
     /// When the client last asked, ms.
     at_ms: u64,
-    /// Whether the client cancelled it since.
+    /// Whether the client cancelled it, or a door pass ended it, since.
     cancelled: bool,
 }
 
@@ -520,6 +534,9 @@ pub struct WorldSettings {
     pub max_gm_spawn: u32,
     /// The queued modes whose queue is closed here (`closed_queues`).
     pub closed_queues: crate::config::ClosedQueues,
+    /// Tutorial sims: the beach every new character goes to (`start_beach`); `None`: a random
+    /// one.
+    pub start_beach: Option<StartBeach>,
 }
 
 /// Fewest players for which the bundle step uses more than one thread; below that, starting
@@ -866,8 +883,11 @@ struct Player {
     slayer: slayer::SlayerTrack,
     /// Which other players it got in which bundle step ([`replica::RemotePlan`]).
     remote_plan: replica::RemotePlan,
-    /// An own state after the spawn cleared the input throttle that the spawn state sets.
+    /// The client reported the input throttle that the spawn state sets off (998 `00`) after
+    /// an own state cleared it.
     throttle_cleared: bool,
+    /// When the last own state that cleared the input throttle went out.
+    throttle_clear_sent_ms: Option<u64>,
     /// The client reported throttle on (998 `01`). The next plain state does not clear the
     /// bit; the state after that does. Retail clears only after the client has applied it.
     defer_throttle_clear: bool,
@@ -939,6 +959,8 @@ struct Player {
     /// Its coins, and whether they changed since the last bundle.
     coins: u64,
     coins_changed: bool,
+    /// The changes of its coins since the wallet watch looked ([`Player::set_coins`]).
+    coin_changes: Vec<wallet::CoinChange>,
     /// Its progression as last taken for a save, or as loaded at its join; `None` after a
     /// handoff (the sender may not have saved it), so the next save round saves it.
     progression_saved: Option<PlayerProgression>,
@@ -1250,9 +1272,9 @@ pub struct SimWorld {
     /// its heartbeat timer), and applying one walks every spawn of the level: 30 to 38 ms for
     /// the open world's 115,965 spawns, a late tick each second (run 13: 505 in 9 minutes).
     applied_table: Option<CellTable>,
-    /// Tutorial sims only: the open-world sim that owns [`OPEN_WORLD_START`], where the exit
-    /// hands players.
-    exit_target: Option<SimSlot>,
+    /// Tutorial sims only: each start beach with the open-world sim that owns its start
+    /// ([`StartBeach::start`]), where the exit hands players.
+    exit_targets: Vec<(StartBeach, SimSlot)>,
     ghosts: HashMap<BusId, ReceivedGhosts>,
     ghost_targets: BTreeSet<BusId>,
     /// Whether this sim has the instance role ([`WorldSettings::instance_role`]).
@@ -1287,6 +1309,9 @@ pub struct SimWorld {
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
     world_events: Option<dungeon_script::DungeonRun>,
+    /// The schedules a game master opened on this sim, by lower case id: until when, Unix ms
+    /// ([`schedule_gate`]).
+    schedule_openings: std::collections::HashMap<String, u64>,
     /// Which kinds of spawn count as each enemy of a quest plan ([`quest_walk`]).
     enemy_spawns: quest_walk::EnemySpawns,
     /// Which loot tables give each item a quest plan asked about ([`quest_walk`]).
@@ -1475,6 +1500,12 @@ pub enum QuestRefusal {
     /// The player is not of its `RequiredFaction`, or is of the faction it excludes.
     #[error("the player's faction may not take this quest")]
     Faction,
+    /// Its `ScheduleId` names a schedule that is closed now (a season event's).
+    #[error("the schedule of this quest is closed")]
+    ScheduleClosed,
+    /// A reset of a quest the player neither runs nor finished.
+    #[error("the player has not taken this quest")]
+    NotTaken,
 }
 
 /// A new player before it is in the world.
@@ -1660,6 +1691,7 @@ impl SimWorld {
             dungeon_run: None,
             dungeon_gates: None,
             world_events: None,
+            schedule_openings: std::collections::HashMap::new(),
             enemy_spawns: quest_walk::EnemySpawns::default(),
             item_tables: quest_walk::ItemTables::default(),
             encounter_roots: encounter_roots::EncounterRoots::default(),
@@ -1678,7 +1710,7 @@ impl SimWorld {
             me,
             cells: None,
             applied_table: None,
-            exit_target: None,
+            exit_targets: Vec::new(),
             ghosts: HashMap::new(),
             ghost_targets: BTreeSet::new(),
         }
@@ -1995,8 +2027,9 @@ impl SimWorld {
         } else {
             None
         };
+        let arrival_position = arrival.position;
         let state = MotionState {
-            position: arrival.position,
+            position: arrival_position,
             // A player that enters this level arrives now, as at a login: its saves here are
             // newer than every save the level it left made of it. With the age of its last move
             // there, a player that left the tutorial and logged out before a move was saved at
@@ -2059,7 +2092,9 @@ impl SimWorld {
             {
                 player.done_quests.push(TUTORIAL_OBJECTIVE.to_owned());
             }
-            if let Err(refusal) = self.start_quest(offer.entity, OPEN_WORLD_OBJECTIVE, now_ms) {
+            // The beach the tutorial's exit put the player on gives its quest.
+            let objective = StartBeach::nearest(arrival_position).objective();
+            if let Err(refusal) = self.start_quest(offer.entity, objective, now_ms) {
                 tracing::debug!(player = offer.entity, ?refusal, "no open-world quest");
             }
         } else {
@@ -2674,7 +2709,10 @@ impl SimWorld {
             // table it needs only the sim its exit hands players to.
             self.mob_changes.add(self.mobs.set_cells(|_| true));
             self.recheck_timed_spawns();
-            self.exit_target = owner_in(table, OPEN_WORLD_START);
+            self.exit_targets = StartBeach::ALL
+                .into_iter()
+                .filter_map(|beach| Some((beach, owner_in(table, beach.start())?)))
+                .collect();
             return Ok(Vec::new());
         }
         let bounds = self.settings.bounds;
@@ -3004,6 +3042,7 @@ impl SimWorld {
         self.tick_events(now_ms);
         self.tick_boss_fights(now_ms);
         self.tick_linked_bosses(now_ms);
+        self.tick_boss_phases();
         self.tick_dungeon_script(now_ms);
         self.solve_puzzles_due(now_ms);
         self.tick_scripts(now_ms);
@@ -3256,6 +3295,11 @@ impl SimWorld {
         {
             return Err(QuestRefusal::Faction);
         }
+        if let Some(schedule) = def.schedule.as_deref()
+            && !self.schedule_admits(schedule, self.unix_now_ms())
+        {
+            return Err(QuestRefusal::ScheduleClosed);
+        }
         if let Some(group) = def.limit_group {
             let limit = self.content.gameplay.objective_limits.limit(group);
             let running = self
@@ -3498,7 +3542,11 @@ impl SimWorld {
                     .flow
                     .clear_achievement(&self.achievement_rules, &achievement);
             }
-            quest_objects::grant(&mut player, &reward, &self.content.gameplay);
+            quest_objects::grant(
+                &mut player,
+                (&reward, wallet::CoinReason::Quest),
+                &self.content.gameplay,
+            );
             // The turn-in takes back the items the quest had the player bring: the count each
             // task asks for, not every stack of the item.
             if let Some(gear) = player.gear.as_mut() {
@@ -3515,11 +3563,14 @@ impl SimWorld {
                 self.gain_mission_influence(number, &quest.def.id, event);
             }
         }
+        if let Some(reward) = &quest.def.progression_reward {
+            self.give_progression_reward(number, &quest.def.id, reward);
+        }
         if quest.def.mission.is_some() {
             self.gain_project_points(number, &quest.def.id);
         }
         let items: Vec<(String, u32)> = quest.def.reward.into_iter().chain(reward.item).collect();
-        self.give_loot(number, items, self.last_now_ms);
+        self.give_loot(number, items, ItemReason::Quest, self.last_now_ms);
         self.quest_event(
             number,
             Event::ObjectiveDone(&quest.def.id),
@@ -3533,6 +3584,14 @@ impl SimWorld {
         // `09A_S5_Success`, `Mission_Success_Procurer_T1`).
         if let Some(event) = success_event.as_deref() {
             self.quest_event(number, Event::GameEvent(event), self.last_now_ms);
+        }
+        // The end of a quest starts its `ObjectiveReward` objective (Observed, retail
+        // `12a_side_17_marketboard` and `1625_0701_challengingpharaoh`: the client sent no
+        // accept for them; Inferred: this cell started them, the only one that names them).
+        if let Some(next) = quest.def.next_objective.as_deref()
+            && let Err(refusal) = self.start_quest(number, next, self.last_now_ms)
+        {
+            tracing::debug!(player = number, objective = next, %refusal, "next objective not started");
         }
     }
 
@@ -3569,6 +3628,62 @@ impl SimWorld {
             }
             player.quests_unsaved = true;
         }
+    }
+
+    /// Resets quest `objective` of player `number` (GM `!questreset`): a running quest leaves the
+    /// running quests and the journal as at a drop, the quest leaves the done list, and the
+    /// achievements of the quest and of its unlock steps are cleared, so the player can take it
+    /// again from its first step. The items and rewards it gave stay with the player, and the
+    /// achievements its lock steps cleared stay cleared (their state before the quest is not
+    /// kept). The client's journal lists a finished quest as done until its next login.
+    pub(crate) fn reset_quest(&mut self, number: u64, objective: &str) -> Result<(), QuestRefusal> {
+        let entity = self
+            .player_by_number(number)
+            .ok_or(QuestRefusal::NoPlayer)?;
+        let def = self
+            .content
+            .quests
+            .quest(objective)
+            .ok_or(QuestRefusal::NoQuest)?;
+        let running = self.quests.get_mut(&number).and_then(|quests| {
+            let position = quests
+                .iter()
+                .position(|quest| quest.def.id.eq_ignore_ascii_case(&def.id))?;
+            Some(quests.remove(position))
+        });
+        if self.quests.get(&number).is_some_and(Vec::is_empty) {
+            self.quests.remove(&number);
+        }
+        let mut player = self
+            .world
+            .get_mut::<Player>(entity)
+            .ok_or(QuestRefusal::NoPlayer)?;
+        let done_before = player.done_quests.len();
+        player
+            .done_quests
+            .retain(|id| !id.eq_ignore_ascii_case(&def.id));
+        let was_done = player.done_quests.len() != done_before;
+        if running.is_none() && !was_done {
+            return Err(QuestRefusal::NotTaken);
+        }
+        for achievement in def
+            .achievement
+            .iter()
+            .map(String::as_str)
+            .chain(def.tree.unlocks())
+        {
+            player
+                .flow
+                .clear_achievement(&self.achievement_rules, achievement);
+        }
+        if let Some(journal) = player.quest.as_mut() {
+            journal.abandon(&def.id);
+            journal.forget(&def.id);
+        }
+        player.quests_unsaved = true;
+        tracing::info!(player = number, objective = %def.id, "quest reset");
+        self.update_quest_tracker(number);
+        Ok(())
     }
 
     /// Feeds game event `event` to the quests of player `number`.
@@ -3664,7 +3779,7 @@ impl SimWorld {
                 self.fire_game_event(number, &event, now_ms);
             }
             if !given.is_empty() {
-                self.give_loot(number, given, now_ms);
+                self.give_loot(number, given, ItemReason::Quest, now_ms);
             }
             for objective in started {
                 self.start_tracked_objective(number, &objective, now_ms);
@@ -3680,8 +3795,33 @@ impl SimWorld {
         }
     }
 
+    /// Drops each running quest whose schedule closed and whose row says that it resets then
+    /// (`ShouldResetInProgressQuestOnScheduleEnd`: the winter and spring event quests of
+    /// content bundle 25810808), as a drop by its player: no reward, and it can be taken again.
+    fn reset_quests_of_closed_schedules(&mut self) {
+        let unix_ms = self.unix_now_ms();
+        let closed: Vec<(u64, u64)> = self
+            .quests
+            .iter()
+            .flat_map(|(number, quests)| quests.iter().map(move |quest| (*number, quest)))
+            .filter(|(_, quest)| {
+                quest.def.resets_at_schedule_end
+                    && quest
+                        .def
+                        .schedule
+                        .as_deref()
+                        .is_some_and(|schedule| !self.schedule_admits(schedule, unix_ms))
+            })
+            .map(|(number, quest)| (number, instance_of(&quest.def.id, number)))
+            .collect();
+        for (number, instance) in closed {
+            self.abandon_quest(number, instance);
+        }
+    }
+
     /// Runs the quests: their timers and the players' places.
     fn tick_quests(&mut self, now_ms: u64) {
+        self.reset_quests_of_closed_schedules();
         let numbers: Vec<u64> = self.quests.keys().copied().collect();
         for number in numbers {
             let position = self
@@ -3713,7 +3853,13 @@ impl SimWorld {
                     self.content
                         .quest_volumes
                         .iter()
-                        .filter(|volume| volume.contains(at))
+                        .filter(|volume| {
+                            volume.holds_body(
+                                at,
+                                nw_sim_core::character::PLAYER_RADIUS_M,
+                                nw_sim_core::character::PLAYER_CAPSULE_LINE_M,
+                            )
+                        })
                         .map(|volume| volume.tag.as_str()),
                 );
                 // A trigger area of the running instance's script is a place by its name
@@ -3744,7 +3890,7 @@ impl SimWorld {
                         let mastery = content.progression.categorical(id)?;
                         let experience = player.masteries.experience(mastery);
                         Some(if points {
-                            experience
+                            mastery.checked_points(experience)
                         } else {
                             u32::from(mastery.rank_of(experience).0)
                         })
@@ -3933,16 +4079,21 @@ impl SimWorld {
                         if let (Some(item), Some(gear)) =
                             (self.content.kits.item(&id), player.gear.as_mut())
                         {
-                            gear.renew(item, quantity, QUICK_SLOT_1, unix_ns(self.server_ms));
+                            gear.renew(
+                                item,
+                                (quantity, QUICK_SLOT_1),
+                                unix_ns(self.server_ms),
+                                ItemReason::Quest,
+                            );
                         }
                         player.cooldowns.clear();
                         player.cooldowns_changed = true;
                     }
                     Order::GiveItem(id, quantity) => {
                         let item = self.content.kits.item(&id);
-                        let given = item
-                            .zip(player.gear.as_mut())
-                            .is_some_and(|(item, gear)| gear.add(item, quantity));
+                        let given = item.zip(player.gear.as_mut()).is_some_and(|(item, gear)| {
+                            gear.add(item, quantity, ItemReason::Quest)
+                        });
                         if given {
                             gained.push((id, quantity));
                         } else {
@@ -4496,11 +4647,14 @@ impl SimWorld {
                 return Ok(());
             }
             ClientFacetMsg::SetInputsThrottled { throttled, .. } => {
-                if *throttled
-                    && let Some(mut player) = self.world.get_mut::<Player>(entity)
+                if let Some(mut player) = self.world.get_mut::<Player>(entity)
                     && !player.throttle_cleared
                 {
-                    player.defer_throttle_clear = true;
+                    if *throttled {
+                        player.defer_throttle_clear = true;
+                    } else {
+                        player.throttle_cleared = player.throttle_clear_sent_ms.is_some();
+                    }
                 }
                 return Ok(());
             }
@@ -4733,12 +4887,21 @@ impl SimWorld {
     }
 
     /// The tutorial players at the exit or whose client asked to leave, handed to the open-world
-    /// sim that owns the beach start with the level change (new-player-start note). Only a player
-    /// whose client has spawned leaves; without a known open-world sim everyone stays.
+    /// sim that owns the start of their beach with the level change (new-player-start note). The
+    /// beach is the config's (`start_beach`), else one of the beaches with a known sim, each
+    /// with the same chance (retail's pick: Unknown). Only a player whose client has spawned
+    /// leaves; without a known open-world sim everyone stays.
     fn tutorial_exits(&mut self, now_ms: u64) -> Vec<HandoffStart> {
-        let Some(target) = self.exit_target.clone() else {
+        let beaches: Vec<(StartBeach, SimSlot)> = self
+            .exit_targets
+            .iter()
+            .filter(|(beach, _)| self.settings.start_beach.is_none_or(|only| only == *beach))
+            .cloned()
+            .collect();
+        if beaches.is_empty() {
             return Vec::new();
-        };
+        }
+        let dice = &mut self.dice;
         let tutorials = &self.tutorials;
         let kits = &self.content.kits;
         let time_ns = unix_ns(self.server_ms);
@@ -4782,6 +4945,15 @@ impl SimWorld {
                     Some(_) => {}
                 }
             }
+            // Two beaches at most.
+            let roll = dice.below(u32::try_from(beaches.len()).unwrap_or(u32::MAX));
+            let Some((beach, target)) = usize::try_from(roll)
+                .ok()
+                .and_then(|at| beaches.get(at))
+                .cloned()
+            else {
+                continue;
+            };
             player.frozen = true;
             // The player leaves without the tutorial's sword, with its class's bag gear: a run
             // that skipped the beach bag (a skip of the tutorial) gets it here.
@@ -4791,27 +4963,27 @@ impl SimWorld {
             let backstory = player.backstory.clone();
             let number = player.number;
             if let Some(gear) = player.gear.as_mut() {
-                gear.remove(TUTORIAL_SWORD, time_ns);
+                gear.remove(TUTORIAL_SWORD, time_ns, ItemReason::Tutorial);
                 if !bag_taken {
                     for item in backstory
                         .as_deref()
                         .map(|backstory| kits.bag(backstory))
                         .unwrap_or_default()
                     {
-                        if !gear.add(item, 1) {
+                        if !gear.add(item, 1, ItemReason::Tutorial) {
                             tracing::warn!(player = number, item = %item.item_id, "bag item not given");
                         }
                     }
                 }
             }
             starts.push(HandoffStart {
-                target: target.clone(),
+                target,
                 offer: handoff_offer(
                     &player,
                     body,
                     vitals,
                     now_ms,
-                    Some(OPEN_WORLD_START),
+                    Some(beach.start()),
                     // The quest lists the beach sends go above the tutorial's: the client drops
                     // lower versions (live run 12: beach lists at 2 after the tutorial's 0x26).
                     PlayerQuests {
@@ -5218,7 +5390,6 @@ impl SimWorld {
             stations: (!self.is_tutorial()).then_some(&self.stations),
             quest_objects: &content.quest_objects,
             locked_doors: &content.locked_doors,
-            achievement_rules: &self.achievement_rules,
             view_radius_m: self.settings.interest_radius_m,
             bags: &self.bags,
             performances: &self.performances,
@@ -5414,6 +5585,7 @@ impl SimWorld {
                     slayer: slayer::SlayerTrack::default(),
                     remote_plan: replica::RemotePlan::default(),
                     throttle_cleared: false,
+                    throttle_clear_sent_ms: None,
                     defer_throttle_clear: false,
                     auto_pin: arrival.auto_pin,
                     holds: arrival.holds,
@@ -5451,6 +5623,7 @@ impl SimWorld {
                     ),
                     coins: arrival.progression.coins,
                     coins_changed: false,
+                    coin_changes: Vec::new(),
                     loot: loot_bag::PlayerLoot::with_limits(&arrival.progression.loot_limits),
                     progression_saved: arrival.saved.then(|| arrival.progression.clone()),
                     masteries: progression::Masteries::of(
@@ -5919,8 +6092,6 @@ struct Neighbourhood<'a> {
     quest_objects: &'a QuestObjects,
     /// The doors of the level's locked plots.
     locked_doors: &'a locked_doors::LockedDoors,
-    /// The achievements of the content, for the locked plot doors.
-    achievement_rules: &'a level_flow::AchievementRules,
     /// How near a player a node, station or loot bag is shown: the interest radius.
     view_radius_m: f32,
     /// The loot bags.
@@ -6025,13 +6196,10 @@ impl Neighbourhood<'_> {
                     own_position,
                     self.view_radius_m,
                 ));
-                let flow = &player.flow;
-                let rules = self.achievement_rules;
-                numbers.extend(self.locked_doors.numbers_near(
-                    own_position,
-                    self.view_radius_m,
-                    |id| flow.has_achievement(rules, id),
-                ));
+                numbers.extend(
+                    self.locked_doors
+                        .numbers_near(own_position, self.view_radius_m),
+                );
                 numbers.extend(player.social.entity_numbers());
                 let desk_player = &mut **player;
                 // A board view in a level entity's slot is in the list as that entity.
@@ -6433,7 +6601,12 @@ impl Neighbourhood<'_> {
                 let tick = OwnTick {
                     clock,
                     with_position: player.refused_since_ms.is_none() || player.push.is_some(),
-                    clear_throttle: plain_tick && !player.throttle_cleared && !hold_throttle,
+                    clear_throttle: plain_tick
+                        && !player.throttle_cleared
+                        && !hold_throttle
+                        && player.throttle_clear_sent_ms.is_none_or(|sent_ms| {
+                            self.now_ms.saturating_sub(sent_ms) >= THROTTLE_CLEAR_RESEND_MS
+                        }),
                     slayer,
                     // Retail sent `rotation` and `lookDir` in most own states; the lock holds
                     // only while the client has a current look (lock-on note, section 15.2).
@@ -6449,7 +6622,7 @@ impl Neighbourhood<'_> {
                     player.view_sent = tick.view;
                 }
                 if tick.clear_throttle {
-                    player.throttle_cleared = true;
+                    player.throttle_clear_sent_ms = Some(self.now_ms);
                 }
                 if let Some(mut group) = own_group(
                     own,
@@ -6978,12 +7151,12 @@ fn remove_quest_item(gear: &mut Gear, item_id: &str, count: u32, time_ns: u64) {
         ids.sort_unstable();
         ids.dedup();
         for id in ids {
-            gear.remove(id, time_ns);
+            gear.remove(id, time_ns, ItemReason::Quest);
         }
         return;
     }
     let from_bag = gear.bag_count(item_id).min(count);
-    gear.take(item_id, from_bag);
+    gear.take(item_id, from_bag, ItemReason::Quest);
     let mut left = count - from_bag;
     for item in &carried {
         let ItemPlace::Worn(slot_id) = item.place else {
@@ -6991,7 +7164,7 @@ fn remove_quest_item(gear: &mut Gear, item_id: &str, count: u32, time_ns: u64) {
         };
         let from_slot = left.min(item.quantity);
         for _ in 0..from_slot {
-            gear.use_one(slot_id);
+            gear.use_one(slot_id, ItemReason::Quest);
         }
         left -= from_slot;
     }
@@ -7029,6 +7202,80 @@ mod tests {
     };
 
     use super::*;
+
+    /// The cost of the players' input records on the real open world: `PLAYERS` players in the
+    /// town of Monarch's Bluffs walk by records (each message holds the new record and the last,
+    /// as the client sends), and the measure prints the time of one record and the records a
+    /// second one core takes. Run with `NW_CONTENT_DIR=local-data/content cargo test -p sim
+    /// --release --features local-data input_records_cost -- --ignored --nocapture`.
+    #[cfg(feature = "local-data")]
+    #[test]
+    #[ignore = "a measure on the real level: it prints, it checks nothing"]
+    #[allow(clippy::print_stdout, reason = "a measure")]
+    fn input_records_cost_on_the_real_open_world() {
+        use nw_messages::{FrameMove, InputPosition, InputRecord, MoveKeys};
+        const PLAYERS: u64 = 100;
+        const FRAMES: u16 = 225;
+        const FRAME_S: f32 = 1.0 / 22.5;
+        const TOWN: [f32; 2] = [7380.0, 3700.0];
+        const SPACING_M: f32 = 3.0;
+        const BOOM_M: f32 = 4.0;
+        const CAMERA_UP_M: f32 = 1.8;
+        let layout = nw_content::layout::repo_layout();
+        let (ground, _) =
+            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
+                .expect("the open world");
+        let ground: Arc<dyn Ground + Send + Sync> = Arc::new(ground);
+        let max_players = u32::try_from(PLAYERS + 1).expect("players");
+        let mut world = world_with_spawns_in(settings(MANY, max_players), Vec::new());
+        world.ground = Arc::clone(&ground);
+        let mut places = Vec::new();
+        for number in 1..=PLAYERS {
+            #[allow(clippy::cast_precision_loss, reason = "a hundred players")]
+            let (x, y) = (
+                TOWN[0] + (number % 10) as f32 * SPACING_M,
+                TOWN[1] + (number / 10) as f32 * SPACING_M,
+            );
+            let z = ground.floor_at(x, y, 200.0).unwrap_or(100.0);
+            let admit = Admit {
+                position: Point { x, y, z },
+                ..admit_at(number, x, true)
+            };
+            world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            places.push(Position { x, y, z });
+        }
+        world.take_messages();
+        let forward = FrameMove::Keys(MoveKeys {
+            forward: true,
+            ..MoveKeys::default()
+        });
+        let mut last: Vec<Option<InputRecord>> = vec![None; places.len()];
+        let started = std::time::Instant::now();
+        let mut records = 0_u64;
+        for counter in 1..=FRAMES {
+            for (index, number) in (1..=PLAYERS).enumerate() {
+                let at = places[index];
+                let camera = InputPosition::from_metres(at.x, at.y - BOOM_M, at.z + CAMERA_UP_M)
+                    .expect("camera");
+                let record = InputRecord::frame(counter, FRAME_S, [0.0, 0.3], camera, forward);
+                let sent: Vec<InputRecord> = std::iter::once(record.clone())
+                    .chain(last[index].replace(record))
+                    .collect();
+                let now = NOW + u64::from(counter) * 44;
+                if let Some((_, next)) = world.move_from_input(&connection(number), &sent, now) {
+                    places[index] = next;
+                }
+                records += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        #[allow(clippy::cast_precision_loss, reason = "a measure")]
+        let per_record_us = elapsed.as_secs_f64() * 1e6 / records as f64;
+        println!(
+            "{records} input records of {PLAYERS} players in {elapsed:?}: {per_record_us:.1} us a record, {:.0} records a second on one core",
+            1e6 / per_record_us
+        );
+    }
     use crate::combat::test_support::{TEST_LEVEL, TEST_MOB};
     use crate::combat::tests::test_combat;
     use crate::mobs::VitalsSpawn;
@@ -7180,6 +7427,7 @@ mod tests {
             instance_request_timeout_ms: INSTANCE_REQUEST_TIMEOUT_MS,
             max_gm_spawn: MAX_GM_SPAWN,
             closed_queues: crate::config::ClosedQueues::default(),
+            start_beach: Some(StartBeach::MonarchsBluffs),
         }
     }
 
@@ -8304,7 +8552,7 @@ mod tests {
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
-            assert!(gear.remove(&worn[0], 0), "worn");
+            assert!(gear.remove(&worn[0], 0, ItemReason::GmGive), "worn");
         }
         let (searches, _) = sent(&mut world, card_at + 66);
         assert_eq!(searches.len(), 1, "one removed item");
@@ -9842,6 +10090,7 @@ mod tests {
         world.give_loot(
             1,
             vec![(gear::tests::FLINT.to_owned(), 1), (WOOD.to_owned(), 1)],
+            ItemReason::GmGive,
             now,
         );
         step(&mut world, &mut now, TICK_MS);
@@ -10519,7 +10768,10 @@ mod tests {
         assert_eq!(start.target, slot("sim-b"), "the owner of the beach start");
         let offer = &start.offer;
         assert!(offer.enter_level);
-        assert_eq!(offer.position, Point::from(OPEN_WORLD_START));
+        assert_eq!(
+            offer.position,
+            Point::from(StartBeach::MonarchsBluffs.start())
+        );
         assert_eq!(offer.client_context, LOGIN_CLIENT_CONTEXT);
         assert!(offer.slots.is_empty());
         assert_eq!(
@@ -10561,6 +10813,100 @@ mod tests {
                 .any(|update| update.is_local_player() && update.card.is_some()),
             "the player spawns again in the new level"
         );
+    }
+
+    /// Retail has two start beaches (newchar capture of 2026-09-18: `06_getoffbeach` at the
+    /// Windsward beach). The exit hands a player to the beach the config names, with no beach
+    /// named the players go to both, and the open world starts the quest of the beach a player
+    /// arrives on.
+    #[test]
+    fn the_tutorial_exit_puts_a_player_on_a_start_beach_with_its_quest() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        const PLAYERS: u64 = 16;
+        const ITEM: &str = "NeverHeld";
+        let exits = |beach: Option<StartBeach>| {
+            let mut tutorial_settings = settings(MANY, PLAYERS as u32);
+            tutorial_settings.level = TUTORIAL_LEVEL;
+            tutorial_settings.start_beach = beach;
+            let mut tutorial = world_of("tut-1", tutorial_settings);
+            tutorial
+                .set_table(&table(&["sim-a", "sim-b"]))
+                .expect("table");
+            for number in 1..=PLAYERS {
+                let mut at_exit = admit_at(number, TUTORIAL_EXIT.x, true);
+                at_exit.position = Point::from(TUTORIAL_EXIT);
+                tutorial.admit(&at_exit, NOW, SERVER_TIME).expect("admit");
+            }
+            let card_at = NOW + OWN_CARD_DELAY_MS;
+            tick(&mut tutorial, card_at);
+            for number in 1..=PLAYERS {
+                tutorial.heard_from(&connection(number));
+            }
+            tick(&mut tutorial, card_at + 33).handoffs
+        };
+        let windsward = Point::from(StartBeach::Windsward.start());
+        let named = exits(Some(StartBeach::Windsward));
+        assert_eq!(named.len(), PLAYERS as usize);
+        for start in &named {
+            assert_eq!(start.offer.position, windsward);
+            assert_eq!(
+                Some(&start.target),
+                owner_in(&table(&["sim-a", "sim-b"]), StartBeach::Windsward.start()).as_ref(),
+                "the owner of the Windsward start"
+            );
+        }
+        let random = exits(None);
+        assert_eq!(random.len(), PLAYERS as usize);
+        for beach in StartBeach::ALL {
+            assert!(
+                random
+                    .iter()
+                    .any(|start| start.offer.position == Point::from(beach.start())),
+                "{beach:?}"
+            );
+        }
+
+        let quest = |beach: StartBeach, root: &str| ObjectiveRow {
+            id: beach.objective().to_owned(),
+            root: root.to_owned(),
+            ..ObjectiveRow::default()
+        };
+        let task = |id: &str| TaskRow {
+            task_id: id.to_owned(),
+            kind: "TaskHaveItems".to_owned(),
+            item_name: Some(ITEM.to_owned()),
+            target_qty: Some(1),
+            ..TaskRow::default()
+        };
+        let quests = QuestBook::build(
+            [
+                quest(StartBeach::MonarchsBluffs, "mb_root"),
+                quest(StartBeach::Windsward, "ww_root"),
+            ],
+            TaskBook::new(vec![task("mb_root"), task("ww_root")]),
+        );
+        let mut open = SimWorld::new(
+            settings(MANY, PLAYERS as u32),
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            named[0].target.clone(),
+            test_combat(),
+            Arc::new(PlayerContent {
+                quests,
+                ..PlayerContent::default()
+            }),
+        );
+        open.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        let offer = &named[0].offer;
+        open.take(offer, NOW + OWN_CARD_DELAY_MS, SERVER_TIME)
+            .expect("take");
+        let running: Vec<&str> = open
+            .quests_of_player(offer.entity)
+            .iter()
+            .map(|quest| quest.def.id.as_str())
+            .collect();
+        assert_eq!(running, [StartBeach::Windsward.objective()]);
     }
 
     #[test]
@@ -11837,6 +12183,51 @@ mod tests {
         );
     }
 
+    /// Heavy hold study 2026-11-29: the bundles go unreliable, and a lost clear of the spawn's
+    /// input throttle left the client at 20 Hz; the clear goes again until the client reports
+    /// the throttle off (998 `00`).
+    #[test]
+    fn the_throttle_clear_goes_again_until_the_client_reports_it_off() {
+        /// The ALC child of `dataBits`.
+        const DATA_BITS_CHILD: usize = 41;
+        const TICK_MS: u64 = 33;
+        let mut world = world();
+        join(&mut world, 1, 0.0);
+        let a = connection(1);
+        let card_ms = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card_ms);
+        let clears = |world: &mut SimWorld, at_ms: u64| {
+            let out = tick(world, at_ms);
+            alc_children(&states_of(world, &out.messages, &a, 1))
+                .contains(&(DATA_BITS_CHILD, vec![nw_messages::DATA_BITS_ACTIVE]))
+        };
+        let first_ms = card_ms + TICK_MS;
+        assert!(
+            clears(&mut world, first_ms),
+            "the first plain state clears it"
+        );
+        assert!(
+            !clears(&mut world, first_ms + TICK_MS),
+            "not again within the resend time"
+        );
+        let again_ms = first_ms + THROTTLE_CLEAR_RESEND_MS;
+        assert!(
+            clears(&mut world, again_ms),
+            "again: the client said nothing"
+        );
+        let reported_off = ClientFacetMsg::SetInputsThrottled {
+            header: nw_messages::FacetHeader::of(nw_messages::facet::component::PLAYER, 1),
+            throttled: false,
+        };
+        world
+            .facet_message(&a, reported_off, again_ms)
+            .expect("998 00");
+        assert!(
+            !clears(&mut world, again_ms + THROTTLE_CLEAR_RESEND_MS),
+            "the client reported it off"
+        );
+    }
+
     #[test]
     fn the_first_own_state_takes_the_input_number_and_the_sequence_time_runs_on() {
         // Retail: every own state is numbered with the client's newest record, the first one
@@ -12397,7 +12788,13 @@ mod tests {
             .clone();
         let mut query = world.world.query::<&mut Player>();
         let mut player = query.iter_mut(&mut world.world).next().expect("player");
-        assert!(player.gear.as_mut().expect("gear").add(&flint, 1));
+        assert!(
+            player
+                .gear
+                .as_mut()
+                .expect("gear")
+                .add(&flint, 1, ItemReason::GmGive)
+        );
     }
 
     #[test]
@@ -13696,6 +14093,108 @@ mod tests {
         assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
     }
 
+    /// A GM reset (`!questreset`) takes a done quest off the done list and clears the
+    /// achievements of the quest and of its unlock step, so the quest starts again from its
+    /// first step; a running quest leaves the running quests; a quest never taken is refused.
+    #[test]
+    fn a_reset_quest_starts_again_without_its_achievements() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        use nw_content::achievements::AchievementIndexes;
+        const RESET_QUEST: &str = "Q_Reset";
+        const DONE_MARK: &str = "Q_Reset_Done";
+        const STEP_MARK: &str = "Q_Reset_Step";
+        const FIRST_BIT: u32 = 100;
+        let mut world = quest_world();
+        let content = Arc::make_mut(&mut world.content);
+        content.achievements = AchievementIndexes::build(
+            (FIRST_BIT..)
+                .zip([DONE_MARK, STEP_MARK])
+                .map(|(bit, id)| (id.to_owned(), bit)),
+        );
+        let task = |id: &str, kind: &str| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            ..TaskRow::default()
+        };
+        content.quests = QuestBook::build(
+            [ObjectiveRow {
+                id: RESET_QUEST.to_owned(),
+                root: "r_root".to_owned(),
+                achievement: Some(DONE_MARK.to_owned()),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                TaskRow {
+                    sub_tasks: vec!["r_unlock".to_owned(), "r_wait".to_owned()],
+                    ..task("r_root", "ConsecutiveTaskContainer")
+                },
+                TaskRow {
+                    item_name: Some(STEP_MARK.to_owned()),
+                    ..task("r_unlock", "TaskUnlockAchievement")
+                },
+                TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..task("r_wait", "TaskTimer")
+                },
+            ]),
+        );
+        world.achievement_rules = AchievementRules::of(
+            &world.content.achievements,
+            &world.content.archetype_unlocks,
+        );
+        let entity = world.player_by_number(1).expect("player");
+        let has = |world: &SimWorld, achievement: &str| {
+            world.world.get::<Player>(entity).is_some_and(|player| {
+                player
+                    .flow
+                    .has_achievement(&world.achievement_rules, achievement)
+            })
+        };
+        let done = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .map(|player| player.done_quests.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            world.reset_quest(1, RESET_QUEST),
+            Err(QuestRefusal::NotTaken)
+        );
+        assert_eq!(
+            world.reset_quest(1, "NoSuchQuest"),
+            Err(QuestRefusal::NoQuest)
+        );
+        world.start_quest(1, RESET_QUEST, NOW).expect("start");
+        assert!(has(&world, STEP_MARK), "the unlock step ran");
+        world.tick_quests(NOW + QUEST_TIMER_MS);
+        assert!(has(&world, DONE_MARK));
+        assert_eq!(done(&world), [RESET_QUEST]);
+        assert_eq!(
+            world.start_quest(1, RESET_QUEST, NOW + QUEST_TIMER_MS),
+            Err(QuestRefusal::Done)
+        );
+        assert_eq!(world.reset_quest(1, RESET_QUEST), Ok(()));
+        assert!(done(&world).is_empty());
+        assert!(!has(&world, DONE_MARK) && !has(&world, STEP_MARK));
+        let saved = world.positions()[0]
+            .quests
+            .clone()
+            .expect("the reset is saved");
+        assert!(saved.done.is_empty() && saved.active.is_empty());
+        world
+            .start_quest(1, RESET_QUEST, NOW + QUEST_TIMER_MS)
+            .expect("taken again");
+        assert_eq!(world.reset_quest(1, RESET_QUEST), Ok(()), "a running one");
+        assert!(world.quests_of_player(1).is_empty());
+        assert!(!has(&world, STEP_MARK));
+        assert_eq!(
+            world.start_quest(1, RESET_QUEST, NOW + QUEST_TIMER_MS),
+            Ok(())
+        );
+    }
+
     #[test]
     fn an_objective_task_starts_its_quest_and_ends_with_it() {
         let mut world = quest_world();
@@ -13965,7 +14464,12 @@ mod tests {
         assert_eq!(record.destination, BOARD);
         assert_eq!(record.origin_territory, MISSION_TERRITORY);
         assert!(record.accept_time > 0);
-        world.give_loot(1, vec![(gear::tests::FLINT.to_owned(), MISSION_FLINT)], NOW);
+        world.give_loot(
+            1,
+            vec![(gear::tests::FLINT.to_owned(), MISSION_FLINT)],
+            ItemReason::GmGive,
+            NOW,
+        );
         world.tick_quests(NOW);
         let instance = world
             .world

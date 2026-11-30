@@ -42,15 +42,61 @@ pub const TUTORIAL_EXIT: Position = Position {
 /// margin around the one exit point the capture holds.
 pub const TUTORIAL_EXIT_RADIUS_M: f32 = 20.0;
 
-/// Where a player appears in the open world after the tutorial (the beach start): retail's
-/// `worldPosAbs` in the first own state after the open-world `LevelInfoChangedMsg` (Observed:
-/// Soul Survivor capture; the terrain there is at 40.125 m). The client's first input point,
-/// 7278.91, 3143.20, 41.45, is its camera.
-pub const OPEN_WORLD_START: Position = Position {
-    x: 7280.4863,
-    y: 3141.4854,
-    z: 40.121,
-};
+/// A beach where a new character enters the open world after the tutorial. Retail has two
+/// (Observed: the Soul Survivor capture enters at Monarch's Bluffs with `12_getoffbeach`; the
+/// newchar capture of 2026-09-18 enters at Windsward with `06_getoffbeach` at 448.481 s). How
+/// retail picks one for a character is Unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StartBeach {
+    /// The beach south of Monarch's Bluffs.
+    MonarchsBluffs,
+    /// The beach south of Windsward.
+    Windsward,
+}
+
+impl StartBeach {
+    /// Every start beach.
+    pub const ALL: [Self; 2] = [Self::MonarchsBluffs, Self::Windsward];
+
+    /// Where a player appears on the beach: retail's `worldPosAbs` in the first own state after
+    /// the open-world `LevelInfoChangedMsg` (Observed; the Monarch's Bluffs terrain there is at
+    /// 40.125 m). The client's first input point at Monarch's Bluffs, 7278.91, 3143.20, 41.45,
+    /// is its camera.
+    pub const fn start(self) -> Position {
+        match self {
+            Self::MonarchsBluffs => Position {
+                x: 7280.4863,
+                y: 3141.4854,
+                z: 40.121,
+            },
+            Self::Windsward => Position {
+                x: 9625.99,
+                y: 2310.47,
+                z: 40.17,
+            },
+        }
+    }
+
+    /// The first open-world quest (`Objectives`), which a player gets when it leaves the
+    /// tutorial onto this beach (retail: in the first open-world state).
+    pub const fn objective(self) -> &'static str {
+        match self {
+            Self::MonarchsBluffs => "12_GetOffBeach",
+            Self::Windsward => "06_GetOffBeach",
+        }
+    }
+
+    /// The beach whose start is nearest to `position`: the beach of a player who enters the
+    /// open world there.
+    pub fn nearest(position: Position) -> Self {
+        let distance = |beach: Self| beach.start().horizontal_distance(position);
+        if distance(Self::Windsward) < distance(Self::MonarchsBluffs) {
+            Self::Windsward
+        } else {
+            Self::MonarchsBluffs
+        }
+    }
+}
 
 /// Whether `position` is at the tutorial's exit.
 pub fn at_tutorial_exit(position: Position) -> bool {
@@ -74,5 +120,17 @@ mod tests {
             ..TUTORIAL_EXIT
         }));
         assert!(!at_tutorial_exit(TUTORIAL_START));
+    }
+
+    #[test]
+    fn a_player_who_enters_at_a_beach_start_is_on_that_beach() {
+        for beach in StartBeach::ALL {
+            assert_eq!(StartBeach::nearest(beach.start()), beach);
+        }
+        assert_eq!(
+            StartBeach::MonarchsBluffs.objective(),
+            "12_GetOffBeach",
+            "the saved quest id of every character so far"
+        );
     }
 }

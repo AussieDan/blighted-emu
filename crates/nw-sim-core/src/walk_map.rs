@@ -50,6 +50,65 @@ const LAYER_M: f32 = 1.0;
 /// 100 MB of answers).
 const MAX_KEPT_CELLS: usize = 4_000_000;
 
+/// The walk map's body radius of each mob kind that retail shows wider than [`MOB_BODY`]'s
+/// (`walk_map_kinds.tsv`: the kind's creature slice asset, its moving retail places, the share
+/// of them on the map per radius, its radius). Measured 2026-11-29 by `mapcheck` over 1,220 retail
+/// ledgers (findings `2026-11-24-walk-map-phase0.md`, section 14): 379 kinds with 300 or more
+/// moving places, 177 of them wider (113 at 0.5 m, 36 at 0.75 m, 28 at 1 m). Live 2026-11-29
+/// 21:44:13: a `Withered_Beetle` stood 0.4 m from the Preiddeu Farms gate wall, seen half in
+/// it; retail beetles of its kind keep 0.5 m (99.51 % of 4,283 moving places on the map of 0.5 m).
+const KIND_TABLE: &str = include_str!("walk_map_kinds.tsv");
+/// The columns of a [`KIND_TABLE`] line: the asset and the radius.
+const KIND_ASSET_COLUMN: usize = 0;
+const KIND_RADIUS_COLUMN: usize = 3;
+/// A comment line of [`KIND_TABLE`] starts so.
+const KIND_COMMENT: char = '#';
+/// The bytes of a creature slice asset.
+const ASSET_LEN: usize = 16;
+/// Hex digits per byte.
+const HEX_DIGITS: usize = 2;
+/// The base of a hex digit.
+const HEX_RADIX: u32 = 16;
+
+/// The kinds of [`KIND_TABLE`], read once.
+fn kind_radii() -> &'static HashMap<[u8; ASSET_LEN], f32> {
+    static KINDS: std::sync::OnceLock<HashMap<[u8; ASSET_LEN], f32>> = std::sync::OnceLock::new();
+    KINDS.get_or_init(|| {
+        KIND_TABLE
+            .lines()
+            .filter(|line| !line.starts_with(KIND_COMMENT) && !line.trim().is_empty())
+            .filter_map(|line| {
+                let columns: Vec<&str> = line.split('\t').collect();
+                let asset = asset_of(columns.get(KIND_ASSET_COLUMN)?)?;
+                let radius = columns.get(KIND_RADIUS_COLUMN)?.parse().ok()?;
+                Some((asset, radius))
+            })
+            .collect()
+    })
+}
+
+/// The asset of 32 hex digits `hex`.
+fn asset_of(hex: &str) -> Option<[u8; ASSET_LEN]> {
+    if hex.len() != ASSET_LEN * HEX_DIGITS {
+        return None;
+    }
+    let mut asset = [0; ASSET_LEN];
+    for (index, byte) in asset.iter_mut().enumerate() {
+        let digits = hex.get(index * HEX_DIGITS..(index + 1) * HEX_DIGITS)?;
+        *byte = u8::from_str_radix(digits, HEX_RADIX).ok()?;
+    }
+    Some(asset)
+}
+
+/// The walk map's body radius of a mob of creature slice asset `asset`, m: its kind's measured
+/// radius ([`KIND_TABLE`]), else [`MOB_BODY`]'s.
+pub fn kind_radius_m(asset: &[u8; ASSET_LEN]) -> f32 {
+    kind_radii()
+        .get(asset)
+        .copied()
+        .unwrap_or(MOB_BODY.radius_m)
+}
+
 /// The size and the limits of the body that a map is for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Body {
@@ -178,13 +237,35 @@ pub fn stands(ground: &dyn Ground, feet: Position, body: &Body) -> Result<f32, R
 /// The map is made cell by cell as the mobs ask ([`CELL_M`] cells, one answer for each cell and
 /// height layer): the rule runs at the cell's middle. A place with no floor near the feet is not
 /// judged by the map (a mob in the air or on a deck over the height map keeps the sim's own
-/// rules).
+/// rules). A cell whose middle has no floor near the feet while the feet have one is cut by an
+/// edge, and the rule runs at the feet of each ask there ([`CellAnswer::AtFeet`]): live
+/// 2026-11-29 21:41:36 to 21:43:28, a pig of the Preiddeu Farms pen stood with its middle at the
+/// face of the pen's fence (7612.58, 2959.02), a place the rule refuses (a ledge within its
+/// radius), because the middle of its cell is on the fence's top, 1.07 m higher, where the rule
+/// gave no answer and the cell was kept open.
 #[derive(Debug)]
 pub struct WalkMapGround<G> {
     ground: G,
     body: Body,
     enabled: bool,
-    cells: RwLock<HashMap<(i32, i32, i32), bool>>,
+    cells: RwLock<HashMap<CellKey, CellAnswer>>,
+}
+
+/// A kept cell: its column, row and height layer, and the body radius it was judged for, mm.
+type CellKey = (i32, i32, i32, u32);
+
+/// Millimetres in a metre (a body radius in a cell key).
+const MM_PER_M: f32 = 1_000.0;
+
+/// The kept answer of the map for one cell and height layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellAnswer {
+    /// A body stands at the cell's middle, or nothing stands under it at all.
+    Open,
+    /// The rule refuses the cell's middle.
+    Closed,
+    /// The cell's middle has no floor near the feet: the rule runs at the feet of each ask.
+    AtFeet,
 }
 
 impl<G: Ground> WalkMapGround<G> {
@@ -203,44 +284,59 @@ impl<G: Ground> WalkMapGround<G> {
         &self.ground
     }
 
-    /// Whether the map closes the cell of `feet` for a body (`false` where it does not judge).
-    fn closed_by_the_map(&self, feet: Position) -> bool {
-        // Cells of a level of some kilometres.
+    /// Whether the map closes the cell of `feet` for a body of radius `radius_m` (`false` where
+    /// it does not judge).
+    fn closed_by_the_map(&self, feet: Position, radius_m: f32) -> bool {
+        let body = Body {
+            radius_m,
+            ..self.body
+        };
+        // Cells of a level of some kilometres; a radius of a few metres.
         #[allow(
             clippy::cast_possible_truncation,
-            reason = "cells of a level of some kilometres"
+            clippy::cast_sign_loss,
+            reason = "cells of a level of some kilometres; a radius of a few metres"
         )]
         let cell = (
             (feet.x / CELL_M).floor() as i32,
             (feet.y / CELL_M).floor() as i32,
             (feet.z / LAYER_M).round() as i32,
+            (radius_m * MM_PER_M).round() as u32,
         );
-        if let Some(closed) = self
+        let kept = self
             .cells
             .read()
             .ok()
-            .and_then(|cells| cells.get(&cell).copied())
-        {
-            return closed;
-        }
-        // The middle of a cell of a level of some kilometres.
-        #[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
-        let middle = Position {
-            x: (cell.0 as f32 + 0.5) * CELL_M,
-            y: (cell.1 as f32 + 0.5) * CELL_M,
-            z: feet.z,
-        };
-        let closed = match stands(&self.ground, middle, &self.body) {
-            Ok(_) | Err(Refusal::NoFloor) => false,
-            Err(_) => true,
-        };
-        if let Ok(mut cells) = self.cells.write() {
-            if cells.len() >= MAX_KEPT_CELLS {
-                cells.clear();
+            .and_then(|cells| cells.get(&cell).copied());
+        let answer = kept.unwrap_or_else(|| {
+            // The middle of a cell of a level of some kilometres.
+            #[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
+            let middle = Position {
+                x: (cell.0 as f32 + 0.5) * CELL_M,
+                y: (cell.1 as f32 + 0.5) * CELL_M,
+                z: feet.z,
+            };
+            let answer = match stands(&self.ground, middle, &body) {
+                Ok(_) => CellAnswer::Open,
+                Err(Refusal::NoFloor) => CellAnswer::AtFeet,
+                Err(_) => CellAnswer::Closed,
+            };
+            if let Ok(mut cells) = self.cells.write() {
+                if cells.len() >= MAX_KEPT_CELLS {
+                    cells.clear();
+                }
+                cells.insert(cell, answer);
             }
-            cells.insert(cell, closed);
+            answer
+        });
+        match answer {
+            CellAnswer::Open => false,
+            CellAnswer::Closed => true,
+            CellAnswer::AtFeet => !matches!(
+                stands(&self.ground, feet, &body),
+                Ok(_) | Err(Refusal::NoFloor)
+            ),
         }
-        closed
     }
 }
 
@@ -278,11 +374,19 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     }
 
     fn no_stand(&self, feet: Position) -> bool {
-        self.ground.no_stand(feet) || (self.enabled && self.closed_by_the_map(feet))
+        self.no_stand_sized(feet, self.body.radius_m)
     }
 
     fn closed_by_walk_map(&self, feet: Position) -> bool {
-        self.enabled && !self.ground.no_stand(feet) && self.closed_by_the_map(feet)
+        self.closed_by_walk_map_sized(feet, self.body.radius_m)
+    }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.no_stand(feet) || (self.enabled && self.closed_by_the_map(feet, radius_m))
+    }
+
+    fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.enabled && !self.ground.no_stand(feet) && self.closed_by_the_map(feet, radius_m)
     }
 }
 
@@ -335,6 +439,75 @@ impl Ground for OffMap<'_> {
 
     fn no_stand(&self, feet: Position) -> bool {
         self.0.no_stand(feet) && !self.0.closed_by_walk_map(feet)
+    }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.0.no_stand_sized(feet, radius_m) && !self.0.closed_by_walk_map_sized(feet, radius_m)
+    }
+}
+
+/// A ground as a mob of one body radius has it: the walk map of `radius_m`
+/// ([`Ground::no_stand_sized`], [`kind_radius_m`]). Every other answer is the ground's own.
+#[derive(Debug, Clone, Copy)]
+pub struct SizedGround<'a, G: ?Sized> {
+    ground: &'a G,
+    radius_m: f32,
+}
+
+impl<'a, G: Ground + ?Sized> SizedGround<'a, G> {
+    /// `ground` for a body of radius `radius_m`.
+    pub const fn new(ground: &'a G, radius_m: f32) -> Self {
+        Self { ground, radius_m }
+    }
+}
+
+impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
+    fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+        self.ground.height_at(x, y)
+    }
+
+    fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+        self.ground.floor_at(x, y, z)
+    }
+
+    fn blocked(&self, from: Position, to: Position) -> bool {
+        self.ground.blocked(from, to)
+    }
+
+    fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+        self.ground.wall(from, to)
+    }
+
+    fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+        self.ground.first_solid(from, to)
+    }
+
+    fn road_share(&self, x: f32, y: f32) -> f32 {
+        self.ground.road_share(x, y)
+    }
+
+    fn water_surface(&self, x: f32, y: f32, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_surface(x, y, sea_level_m)
+    }
+
+    fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
+        self.ground.water_flags(x, y)
+    }
+
+    fn no_stand(&self, feet: Position) -> bool {
+        self.ground.no_stand_sized(feet, self.radius_m)
+    }
+
+    fn closed_by_walk_map(&self, feet: Position) -> bool {
+        self.ground.closed_by_walk_map_sized(feet, self.radius_m)
+    }
+
+    fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.no_stand_sized(feet, radius_m)
+    }
+
+    fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+        self.ground.closed_by_walk_map_sized(feet, radius_m)
     }
 }
 
@@ -438,6 +611,97 @@ mod tests {
         assert!(!off.no_stand(beside), "off: the ground alone answers");
         assert!(!off.closed_by_walk_map(beside));
         assert_eq!(on.floor_at(HERE.x, HERE.y, HERE.z), Some(GROUND_Z));
+    }
+
+    #[test]
+    fn a_cell_cut_by_an_edge_is_judged_at_the_feet() {
+        // Live 2026-11-29 21:41:36: a pig stood with its middle at the face of a fence whose top
+        // is 1.07 m over the pen's floor; the middle of its cell was on that top.
+        const FENCE_M: f32 = 1.07;
+        /// The fence's face, 0.1 m into the cell from 102.0 to 102.25 m east.
+        const FACE_EAST_M: f32 = 2.1;
+        /// The pig's middle, this far in front of the face.
+        const IN_FRONT_M: f32 = 0.08;
+        /// Open ground, well before the fence.
+        const BEFORE_M: f32 = 0.6;
+        /// A body this high over the pen's floor is in the air.
+        const IN_THE_AIR_M: f32 = 3.0;
+        struct Fence;
+        impl Ground for Fence {
+            fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+                Some(if x - HERE.x >= FACE_EAST_M {
+                    GROUND_Z + FENCE_M
+                } else {
+                    GROUND_Z
+                })
+            }
+        }
+        let at_the_face = east(FACE_EAST_M - IN_FRONT_M);
+        assert_eq!(
+            stands(&Fence, at_the_face, &MOB_BODY),
+            Err(Refusal::Ledge),
+            "the rule refuses the feet"
+        );
+        let map = WalkMapGround::new(Fence, MOB_BODY, true);
+        assert!(map.closed_by_walk_map(at_the_face), "the map closes them");
+        assert!(map.closed_by_walk_map(at_the_face), "with the kept answer");
+        assert!(!map.closed_by_walk_map(east(FACE_EAST_M - BEFORE_M)));
+        let in_the_air = Position {
+            z: GROUND_Z + IN_THE_AIR_M,
+            ..at_the_face
+        };
+        assert!(
+            !map.closed_by_walk_map(in_the_air),
+            "no floor near the feet: the map does not judge"
+        );
+    }
+
+    #[test]
+    fn a_wider_body_keeps_farther_from_a_block() {
+        const BRICKS_M: f32 = 0.9;
+        /// Between the default radius and the next ring step from the block.
+        const GAP_M: f32 = 0.4;
+        const WIDE_M: f32 = 0.5;
+        let map = WalkMapGround::new(Block { rise: BRICKS_M }, MOB_BODY, true);
+        let near = east(EDGE_EAST_M - GAP_M);
+        assert!(!map.closed_by_walk_map(near), "the default body fits");
+        assert!(!SizedGround::new(&map, MOB_BODY.radius_m).no_stand(near));
+        let wide = SizedGround::new(&map, WIDE_M);
+        assert!(wide.no_stand(near) && wide.closed_by_walk_map(near));
+        assert!(
+            !wide.closed_by_walk_map(HERE),
+            "open ground for the wide body too"
+        );
+        assert!(
+            !map.closed_by_walk_map(near),
+            "each size keeps its own answer"
+        );
+        assert!(
+            !SizedGround::new(&Block { rise: BRICKS_M }, WIDE_M).no_stand(near),
+            "a ground without a map knows no size"
+        );
+    }
+
+    #[test]
+    fn the_kind_table_reads_and_a_kind_without_a_measure_takes_the_default_radius() {
+        /// The kinds of the table file (its lines but the comments).
+        const KINDS: usize = 177;
+        /// The withered beetle's slice and its measured radius.
+        const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
+        const BEETLE_M: f32 = 0.5;
+        assert_eq!(kind_radius_m(&[0; ASSET_LEN]), MOB_BODY.radius_m);
+        assert_eq!(kind_radii().len(), KINDS);
+        assert!(
+            kind_radii()
+                .values()
+                .all(|radius| *radius > MOB_BODY.radius_m),
+            "only the wider kinds are listed"
+        );
+        assert_eq!(
+            kind_radius_m(&asset_of(BEETLE).expect("an asset")),
+            BEETLE_M
+        );
+        assert_eq!(asset_of("0"), None);
     }
 
     #[test]

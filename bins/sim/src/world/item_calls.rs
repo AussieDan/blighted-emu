@@ -18,6 +18,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_bus::ItemState;
 use nw_content::item_rules::VitalsEffect;
+use nw_content::passive_abilities::Trigger;
 use nw_content::starter::{KitItem, StarterKits};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::gear::record;
@@ -27,12 +28,14 @@ use nw_messages::{
     AdjustFxScriptsMsg, ConsumableCooldown, InteractionRequest, ItemCallMsg, LoadoutStatusMsg,
     ServerMessage, StoredItems,
 };
+use nw_world::capitals::capital_of_facet;
 
 use super::anti_cheat::Suspect;
 use super::attack::Vitals;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
-use super::gear::{ItemRefusal, MovedStack};
+use super::gear::{ItemReason, ItemRefusal, MovedStack};
 use super::loot_bag::{bag_namespace, storage_emptied, storage_member};
+use super::passives::EventCause;
 use super::stamina::Stamina;
 use super::statics::interactor_target;
 use super::storage_search::SearchFor;
@@ -204,9 +207,13 @@ impl SimWorld {
                     entries
                         .iter()
                         .filter_map(|entry| {
-                            gear.take_moved(entry.bag_slot, entry.instance, entry.quantity)
-                                .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
-                                .ok()
+                            gear.take_moved(
+                                entry.bag_slot,
+                                (entry.instance, entry.quantity),
+                                ItemReason::Drop,
+                            )
+                            .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
+                            .ok()
                         })
                         .collect::<Vec<_>>()
                 });
@@ -215,7 +222,7 @@ impl SimWorld {
             ItemCallMsg::DropPaperdollItem { slot, quantity, .. } => {
                 let time_ns = super::unix_ns(self.server_ms);
                 let dropped = self.with_gear(entity, |gear, _| {
-                    gear.drop_worn(slot, quantity, time_ns)
+                    gear.drop_worn((slot, quantity), time_ns, ItemReason::Drop)
                         .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
                         .ok()
                 });
@@ -358,9 +365,13 @@ impl SimWorld {
                             !locked && content.is_of_ui_class(item_id, class)
                         })
                         .filter_map(|(bag_slot, _, instance, _)| {
-                            gear.take_moved(bag_slot, instance, ALL_OF_THE_STACK)
-                                .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
-                                .ok()
+                            gear.take_moved(
+                                bag_slot,
+                                (instance, ALL_OF_THE_STACK),
+                                ItemReason::Drop,
+                            )
+                            .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
+                            .ok()
                         })
                         .collect::<Vec<_>>()
                 });
@@ -538,8 +549,8 @@ impl SimWorld {
         }
         let taken = !consumes
             || player.gear.as_mut().is_some_and(|gear| match from {
-                UsedFrom::Bag(bag_slot) => gear.take_from_slot(bag_slot, 1),
-                UsedFrom::Worn(slot_id) => gear.use_one(slot_id).is_some(),
+                UsedFrom::Bag(bag_slot) => gear.take_from_slot(bag_slot, 1, ItemReason::Use),
+                UsedFrom::Worn(slot_id) => gear.use_one(slot_id, ItemReason::Use).is_some(),
             });
         if !taken {
             return;
@@ -559,6 +570,11 @@ impl SimWorld {
         // absorption, food and potion buffs, immunities ([`super::status_effects`]).
         self.add_consumable_effects(entity, consumable, now_ms);
         self.affliction_used(entity, &item_id);
+        self.run_own_passives(
+            entity,
+            (Trigger::UsedConsumable, EventCause::default()),
+            now_ms,
+        );
         let mut played: Vec<u32> = consumable
             .effects
             .iter()
@@ -681,7 +697,7 @@ impl SimWorld {
     /// The storage chest that player `entity` may open with `request`: the chest of the
     /// settlement whose capital is nearest, within [`STORAGE_REACH_M`] (retail named it as its
     /// 16 byte target, the capital as its entity; a request without a target names the capital
-    /// alone). In a level without settlements (an instance) a chest the player holds opens
+    /// alone, by any facet entity of it: [`nw_world::capitals::capital_of_facet`]). In a level without settlements (an instance) a chest the player holds opens
     /// (Observed once: retail `arvaysa_gorgon_raid` 249.981 s opened an open-world settlement's
     /// storage in the raid; Inferred: the player's own chests). Else the refusal of the flag
     /// score: a chest of a settlement of the level, but not this one, is out of reach; any other
@@ -692,7 +708,7 @@ impl SimWorld {
         request: &InteractionRequest,
     ) -> Result<[u8; RAW_ID_LEN], Suspect> {
         let named = if request.target == [0; RAW_ID_LEN] {
-            settlement_storage(settlement_wire_id(request.target_entity))
+            settlement_storage(settlement_wire_id(capital_of_facet(request.target_entity)))
         } else {
             request.target
         };
@@ -889,7 +905,7 @@ impl SimWorld {
         let player = &mut *player;
         let kit_items = valued_kit_items(&content.kits, items, values);
         if let Some(gear) = player.gear.as_mut() {
-            if !gear.take_dropped(&content.kits, &kit_items) {
+            if !gear.take_dropped(&content.kits, &kit_items, ItemReason::Drop) {
                 tracing::error!(?items, "dropped items did not fit after the room check");
             }
             match left {
@@ -1073,8 +1089,8 @@ mod tests {
 
         use crate::player_content::PlayerContent;
         use crate::world::attack::Vitals;
-        use crate::world::gear::Gear;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, POTION, kits};
+        use crate::world::gear::{Gear, ItemReason};
         use crate::world::item_calls::UsedFrom;
         use crate::world::tests::{
             NOW, SERVER_TIME, connection, join, messages_to, tick, world_with_spawns,
@@ -1158,8 +1174,12 @@ mod tests {
             join(&mut world, 1, 0.0);
             let kits = kits();
             let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-            assert!(gear.add(kits.item(POTION).expect("potion"), POTIONS));
-            assert!(gear.add(kits.item(FLINT).expect("flint"), FLINTS));
+            assert!(gear.add(
+                kits.item(POTION).expect("potion"),
+                POTIONS,
+                ItemReason::GmGive
+            ));
+            assert!(gear.add(kits.item(FLINT).expect("flint"), FLINTS, ItemReason::GmGive));
             let entity = world.by_connection[&connection(1)];
             world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
             world
@@ -1791,6 +1811,83 @@ mod tests {
             );
             deposit_flint(&mut world);
             assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+        }
+
+        /// The vault step of `12A_MSQ_03_VaultTutorial` on the real level's settlements (bot run
+        /// of 2026-11-29 on the game VM: three `UnknownStorage` refusals there). Retail's request
+        /// without a target names the capital id (vault capture 2026-09-27), the bot's plan the
+        /// GUID key with its low bits clear: both open that settlement's storage, and a request
+        /// of no settlement's capital is still a chest that does not exist.
+        #[test]
+        fn a_zero_target_storage_request_opens_the_real_settlements_storage() {
+            use crate::trading_post::{
+                STORAGE_REACH_M, Settlements, is_settlement_slice, settlement_wire_id,
+            };
+            const LEVEL: &str = "newworld_vitaeeterna";
+            const SETTLEMENT_GUID: &str = "f7763200-249e-87c4-1784-526151dd3c56";
+            const RETAIL_FACET: u64 = 0xe0f2_6061_7543_bb93;
+            const PLAN_OBJECT: u64 = 0xe0f2_6061_7543_bb90;
+            /// Where the bot stood at its refused opens.
+            const BOT_PLACE: [f32; 3] = [7348.9, 3740.3, 0.0];
+            const NO_CAPITAL: u64 = 0x0123_4567_89ab_cdef;
+            let level = nw_world::WorldFile::load(&nw_content::layout::repo_layout(), LEVEL)
+                .expect("world file");
+            let capital = level
+                .capitals
+                .iter()
+                .find(|capital| capital.id == SETTLEMENT_GUID)
+                .expect("the vault's capital");
+            assert!(
+                is_settlement_slice(&capital.slice_name),
+                "{}",
+                capital.slice_name
+            );
+            let settlements = Settlements::from_capitals(&level.capitals);
+            assert_eq!(
+                settlements.nearest_within(BOT_PLACE[0], BOT_PLACE[1], STORAGE_REACH_M),
+                Some(settlement_wire_id(RETAIL_FACET)),
+                "the bot stood at the vault's settlement"
+            );
+            let mut world = world_with_flint_rules();
+            Arc::make_mut(&mut world.content).settlements = settlements;
+            let entity = world.by_connection[&connection(1)];
+            let at = nw_sim_core::Position {
+                x: BOT_PLACE[0],
+                y: BOT_PLACE[1],
+                z: capital.position[2],
+            };
+            world.place_player(entity, at, None, crate::world::Placement::Stand, NOW);
+            let open = |world: &mut SimWorld, target_entity: u64, interaction: u64| {
+                world.interact(
+                    &connection(1),
+                    InteractionRequest {
+                        target: [0; RAW_ID_LEN],
+                        target_entity,
+                        interaction,
+                        kind: OPEN_STORAGE_KIND,
+                        gatherable: None,
+                    },
+                    b"@ui_global_storage",
+                    NOW,
+                );
+            };
+            open(&mut world, RETAIL_FACET, INTERACTION);
+            deposit_flint(&mut world);
+            assert_eq!(
+                gear_of(&world).bag_count(FLINT),
+                0,
+                "stored by retail's request"
+            );
+            open(&mut world, PLAN_OBJECT, INTERACTION + 1);
+            assert!(
+                audit_reasons(&mut world).is_empty(),
+                "no refusal of either request"
+            );
+            open(&mut world, NO_CAPITAL, INTERACTION + 2);
+            assert_eq!(
+                audit_reasons(&mut world),
+                [("storage".to_owned(), "no_such_chest".to_owned())]
+            );
         }
 
         #[test]

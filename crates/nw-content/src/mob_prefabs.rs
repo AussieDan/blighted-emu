@@ -7,7 +7,16 @@
 //! of its ALC and vitals states, and the bodies of the other states of its first retail group and
 //! of its death. A vitals id can have more than one prefab (retail: the two tutorial legionnaires
 //! share `Legion_Legionnaire_FTUE` but have their own slice assets); the table keeps each, and the
-//! one seen most often is the vitals id's default.
+//! one seen most often is the vitals id's default; a prefab that moves is the default before one
+//! that stands.
+//!
+//! A prefab that stands and that retail never hurt is an object, not a mob ([`MobPrefab::is_object`];
+//! retail captures of 2026-11-30, `content-tool mob-prefabs`): of the 287 standing prefabs, 155
+//! with a damage receiver were hurt or killed (totems, nests, barrels, the Ennead obelisks
+//! `Torso_Boss_Arcane_Conduit`), the others never were (boss attack objects that carry their
+//! boss's vitals, such as the siren's tornado `Dryad_Siren`, hazards, beams). No standing prefab
+//! has an ALC state, and 4 of 287 ever sent a second place. An object is no vitals id's default
+//! and no mob of a slice; it shows by its card alone.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,8 +46,9 @@ pub struct MobPrefab {
     pub asset: [u8; ASSET_ID_LEN],
     /// The asset sub id.
     pub sub_id: u32,
-    /// The component of the `ALCReplicatedState`.
-    pub alc_component: u64,
+    /// Where its place goes: the component of its `ALCReplicatedState`, or of the
+    /// `PositionInTheWorldReplicatedState` of a mob that stands (a totem).
+    pub place: PrefabPlace,
     /// The component of the vitals state.
     pub vitals_component: u64,
     /// The other states of the first group.
@@ -47,6 +57,31 @@ pub struct MobPrefab {
     pub death_members: Vec<PrefabMember>,
     /// The paperdoll states it sends right after a fresh spawn card (its draw).
     pub drawn_members: Vec<PrefabMember>,
+    /// Its entities whose health retail took down through their damage receiver (a hit or a
+    /// death); 0 in a table made before it was counted.
+    pub hurt: u32,
+}
+
+impl MobPrefab {
+    /// Whether it stands: no ALC state, its place in its position state.
+    pub const fn stands(&self) -> bool {
+        matches!(self.place, PrefabPlace::Position(_))
+    }
+
+    /// Whether it is an object: it stands and retail never hurt it.
+    pub const fn is_object(&self) -> bool {
+        self.stands() && self.hurt == 0
+    }
+}
+
+/// The state of a mob prefab that carries its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefabPlace {
+    /// The `ALCReplicatedState` of this component: a mob that moves.
+    Alc(u64),
+    /// The `PositionInTheWorldReplicatedState` of this component and no ALC state: a mob that
+    /// stands where it spawns (retail `Lost_Totem_60` of `0716_0101_malevolentofferings`).
+    Position(u64),
 }
 
 /// A bad table file.
@@ -63,6 +98,12 @@ pub enum MobPrefabsError {
     /// The file is not the table's JSON.
     #[error("mob prefab table: {0}")]
     Json(#[from] serde_json::Error),
+    /// An entry names neither an ALC nor a position component.
+    #[error("mob prefab table: vitals {vitals_id}: no ALC and no position component")]
+    NoPlace {
+        /// The entry.
+        vitals_id: u32,
+    },
     /// A hex field is not hex or not the right length.
     #[error("mob prefab table: vitals {vitals_id}: bad hex in {field}")]
     Hex {
@@ -85,7 +126,12 @@ struct PrefabRow {
     vitals_id: u32,
     asset: String,
     sub_id: u32,
-    alc_component: u64,
+    /// Absent for a mob placed by its position state alone.
+    #[serde(default)]
+    alc_component: Option<u64>,
+    /// Present for a mob placed by its position state alone.
+    #[serde(default)]
+    position_component: Option<u64>,
     vitals_component: u64,
     first_members: Vec<MemberRow>,
     death_members: Vec<MemberRow>,
@@ -93,6 +139,15 @@ struct PrefabRow {
     #[serde(default)]
     drawn_members: Vec<MemberRow>,
     seen: u32,
+    /// Absent in tables made before retail's behaviour was counted.
+    #[serde(default)]
+    behaviour: BehaviourRow,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BehaviourRow {
+    #[serde(default)]
+    hurt: u32,
 }
 
 /// A vitals id and the slice asset of one of its prefabs.
@@ -102,7 +157,8 @@ pub type PrefabKey = (u32, [u8; ASSET_ID_LEN]);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MobPrefabs {
     by_key: HashMap<PrefabKey, MobPrefab>,
-    /// The asset of the prefab seen most often of each vitals id.
+    /// The default asset of each vitals id: of its prefabs that move, the one seen most often;
+    /// of one with none that moves, its prefab seen most often that is no object.
     default_asset: HashMap<u32, [u8; ASSET_ID_LEN]>,
 }
 
@@ -127,16 +183,21 @@ impl MobPrefabs {
     pub fn parse(text: &str) -> Result<Self, MobPrefabsError> {
         let rows: Vec<PrefabRow> = serde_json::from_str(text)?;
         let mut by_key = HashMap::new();
-        let mut most_seen: HashMap<u32, (u32, [u8; ASSET_ID_LEN])> = HashMap::new();
+        // A standing prefab of a vitals id that also moves is an object of that mob (the
+        // tornado `Dryad_Siren` of the siren boss, `dryad_siren_spawn_tornado_phase2`), not its
+        // look: the default ranks moving before standing, then by sightings.
+        let mut most_seen: HashMap<u32, ((bool, u32), [u8; ASSET_ID_LEN])> = HashMap::new();
         for row in rows {
-            let seen = row.seen;
             let vitals_id = row.vitals_id;
+            let seen = row.seen;
             let prefab = prefab_of(row)?;
-            if most_seen
-                .get(&vitals_id)
-                .is_none_or(|(most, _)| seen > *most)
+            let rank = (!prefab.stands(), seen);
+            if !prefab.is_object()
+                && most_seen
+                    .get(&vitals_id)
+                    .is_none_or(|(most, _)| rank > *most)
             {
-                most_seen.insert(vitals_id, (seen, prefab.asset));
+                most_seen.insert(vitals_id, (rank, prefab.asset));
             }
             by_key.insert((vitals_id, prefab.asset), prefab);
         }
@@ -149,7 +210,7 @@ impl MobPrefabs {
         })
     }
 
-    /// The prefab of vitals id `vitals_id` seen most often.
+    /// The default prefab of vitals id `vitals_id`.
     pub fn prefab(&self, vitals_id: u32) -> Option<&MobPrefab> {
         let asset = self.default_asset.get(&vitals_id)?;
         self.by_key.get(&(vitals_id, *asset))
@@ -162,7 +223,7 @@ impl MobPrefabs {
             .map(|(vitals_id, asset)| (*vitals_id, *asset))
     }
 
-    /// Every prefab with its vitals id and asset.
+    /// Every prefab with its vitals id and asset, objects too.
     pub fn iter(&self) -> impl Iterator<Item = (PrefabKey, &MobPrefab)> {
         self.by_key.iter().map(|(key, prefab)| (*key, prefab))
     }
@@ -199,11 +260,20 @@ fn prefab_of(row: PrefabRow) -> Result<MobPrefab, MobPrefabsError> {
     Ok(MobPrefab {
         asset,
         sub_id: row.sub_id,
-        alc_component: row.alc_component,
+        place: match (row.alc_component, row.position_component) {
+            (Some(alc), _) => PrefabPlace::Alc(alc),
+            (None, Some(position)) => PrefabPlace::Position(position),
+            (None, None) => {
+                return Err(MobPrefabsError::NoPlace {
+                    vitals_id: row.vitals_id,
+                });
+            }
+        },
         vitals_component: row.vitals_component,
         first_members: members(row.first_members, "first_members")?,
         death_members: members(row.death_members, "death_members")?,
         drawn_members: members(row.drawn_members, "drawn_members")?,
+        hurt: row.behaviour.hurt,
     })
 }
 
@@ -246,6 +316,96 @@ mod tests {
         }
     }
 
+    /// A totem's card carries its place in its position state and has no ALC state; an entry
+    /// with neither does not load.
+    #[test]
+    fn a_prefab_without_an_alc_state_takes_its_place_from_its_position_state() {
+        let totem = row(SAILOR_ASSET, 1)
+            .replace(r#""alc_component":5"#, r#""position_component":3"#)
+            .replace(r#""seen":1"#, r#""seen":1,"behaviour":{"hurt":1}"#);
+        let table = MobPrefabs::parse(&format!("[{totem}]")).expect("table");
+        assert_eq!(
+            table.prefab(SAILOR).expect("totem").place,
+            PrefabPlace::Position(3)
+        );
+        let neither = row(SAILOR_ASSET, 1).replace(r#""alc_component":5,"#, "");
+        assert!(matches!(
+            MobPrefabs::parse(&format!("[{neither}]")),
+            Err(MobPrefabsError::NoPlace { vitals_id: SAILOR })
+        ));
+    }
+
+    /// A standing prefab seen more often than the moving one of its vitals id is an object of
+    /// that mob, not its look (`Undead_Admiral_Brute_DG_Cutlass_00`: standing `50312e95...`
+    /// seen 1,063 times, the boss itself twice).
+    #[test]
+    fn a_prefab_that_moves_is_the_default_before_one_that_stands() {
+        let object = "00112233445566778899aabbccddeeff";
+        let standing = row(object, 9)
+            .replace(r#""alc_component":5"#, r#""position_component":3"#)
+            .replace(r#""seen":9"#, r#""seen":9,"behaviour":{"hurt":2}"#);
+        let text = format!("[{standing},{}]", row(SAILOR_ASSET, 2));
+        let table = MobPrefabs::parse(&text).expect("table");
+        let sailor = table.prefab(SAILOR).expect("sailor");
+        assert_eq!(hex::encode(sailor.asset), SAILOR_ASSET);
+        assert!(!sailor.stands());
+        let only_standing = MobPrefabs::parse(&format!("[{standing}]")).expect("table");
+        assert!(only_standing.prefab(SAILOR).expect("standing").stands());
+    }
+
+    /// A standing prefab that retail never hurt is an object: no vitals id's default, but kept
+    /// in the table with its card.
+    #[test]
+    fn a_standing_prefab_never_hurt_is_an_object() {
+        let object =
+            row(SAILOR_ASSET, 4).replace(r#""alc_component":5"#, r#""position_component":3"#);
+        let table = MobPrefabs::parse(&format!("[{object}]")).expect("table");
+        assert_eq!(table.prefab(SAILOR), None);
+        assert_eq!(table.default_assets().count(), 0);
+        let (_, prefab) = table.iter().next().expect("kept");
+        assert!(prefab.is_object());
+    }
+
+    /// In the content table the Ennead obelisk and the totem of malevolent offerings stand and
+    /// take hits, as on retail; the siren's tornado is an object.
+    #[test]
+    fn the_content_table_tells_standing_mobs_from_objects() {
+        let table = MobPrefabs::load(&crate::layout::repo_layout()).expect("table");
+        for vitals in ["Torso_Boss_Arcane_Conduit", "Lost_Totem_60"] {
+            let prefab = table
+                .prefab(nw_formats::objectstream::lowercase_crc32(vitals))
+                .expect(vitals);
+            assert!(prefab.stands() && !prefab.is_object(), "{vitals}");
+        }
+        let siren = nw_formats::objectstream::lowercase_crc32("Dryad_Siren");
+        let objects: Vec<&MobPrefab> = table
+            .iter()
+            .filter(|((vitals, _), prefab)| *vitals == siren && prefab.stands())
+            .map(|(_, prefab)| prefab)
+            .collect();
+        assert!(!objects.is_empty());
+        assert!(objects.iter().all(|prefab| prefab.is_object()));
+    }
+
+    /// The bosses whose objects stand more often than they show keep their moving look in the
+    /// content table.
+    #[test]
+    fn the_content_table_gives_bosses_with_standing_objects_their_moving_look() {
+        let table = MobPrefabs::load(&crate::layout::repo_layout()).expect("table");
+        for vitals in [
+            "Undead_Admiral_Brute_DG_Cutlass_00",
+            "Hercyne_Broodmother",
+            "Isabella_DG_Ebonscale_00",
+            "Sandworm",
+            "Dryad_Siren",
+        ] {
+            let prefab = table
+                .prefab(nw_formats::objectstream::lowercase_crc32(vitals))
+                .expect(vitals);
+            assert!(!prefab.stands(), "{vitals}");
+        }
+    }
+
     #[test]
     fn the_most_seen_prefab_of_a_vitals_id_is_its_default() {
         let other = "00112233445566778899aabbccddeeff";
@@ -254,7 +414,10 @@ mod tests {
         assert_eq!(table.len(), 2, "each asset's prefab is kept");
         let sailor = table.prefab(SAILOR).expect("sailor");
         assert_eq!(hex::encode(sailor.asset), SAILOR_ASSET);
-        assert_eq!((sailor.alc_component, sailor.vitals_component), (5, 9));
+        assert_eq!(
+            (sailor.place, sailor.vitals_component),
+            (PrefabPlace::Alc(5), 9)
+        );
         assert_eq!(
             sailor.first_members,
             vec![PrefabMember {

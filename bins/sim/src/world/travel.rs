@@ -14,7 +14,9 @@
 //!   the move's own states are out.
 //! - An unstuck (388) is accepted at once (3980, the wait in nanoseconds) and moves the player
 //!   after the wait (2190) to the oldest of its breadcrumbs (Inferred: 31 retail landings were on
-//!   the player's own trail, 39 to 264 m back); it is denied (2774) while dead, while one runs, on
+//!   the player's own trail, 39 to 264 m back), [`UNSTUCK_LIFT_M`] over it, from where it falls
+//!   onto the floor. A breadcrumb is a place where the body stood on the level's floor
+//!   ([`on_floor`]), not one in the air over it. It is denied (2774) while dead, while one runs, on
 //!   cooldown, or without breadcrumbs, with the cooldown left. A failed move ends the cooldown
 //!   (retail asked again 54 s after one and was accepted). The player kneels while it waits and
 //!   may not interact, and stands up at the move ([`super::slayer`]'s unstuck kneel).
@@ -23,8 +25,9 @@
 //!   8 retail binds; its entity goes and the save forgets it) and is accepted (3743); checking in
 //!   at an inn (70, then 18) is accepted.
 //!   The bound ids are the ids a respawn request (1938) names.
-//! - A door (67) is accepted and its client moves through it on its own, 4.7 to 5.6 m, 134 to
-//!   267 ms after the answer (3 retail doors): that one move is taken.
+//! - A door (67) is accepted and the server puts the player on its other side
+//!   ([`super::door_frames`]); a war gate's door the same way in the gate's frame, only for the
+//!   gate's own side while it stands ([`super::siege_structures`]).
 //!
 //! The run 15 travel2 study (`local-data/scratch-work/run15/travel2`) adds:
 //! - The player's travel states after its card, and again after each change: the player time
@@ -80,7 +83,7 @@ use nw_messages::{
     InteractionRequest, MemberState, NS_PER_MS, RAW_ID_LEN, ServerMessage,
     TeleportWithLoadingScreenMsg, TravelClientMsg, TravelServerMsg,
 };
-use nw_sim_core::Position;
+use nw_sim_core::{Ground, Position};
 
 use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
@@ -89,12 +92,24 @@ use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 use super::camps::{
     APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
 };
+use super::door_frames::DoorFrame;
+use super::gear::ItemReason;
 use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
-use super::statics::interaction_enabled;
-use super::{
-    Body, Placement, Player, REFUSED_RESYNC_MS, SimWorld, Vitals, gather_answer, send_now, unix_ns,
-};
+use super::siege_structures::GateDoor;
+use super::statics::{interaction_enabled, interactor_target};
+use super::wallet::CoinReason;
+use super::{Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, unix_ns};
+
+/// Whether `at` stands on the level's floor (its collision and its terrain), as a breadcrumb must:
+/// a place over the terrain counts as grounded for a move ([`super::GROUNDED_SLACK_M`]) also in
+/// the air over a rock or in a jump, which is no place the player stood on. A place where the
+/// level has no floor data counts.
+fn on_floor(ground: &(impl Ground + ?Sized), at: Position) -> bool {
+    ground
+        .floor_at(at.x, at.y, at.z + super::GROUNDED_SLACK_M)
+        .is_none_or(|floor| (at.z - floor).abs() <= super::GROUNDED_SLACK_M)
+}
 
 /// Interaction kinds of the client's `InteractionUIActions` that travel answers (survey of 721
 /// ledgers, `GAPS.md` section 2.0).
@@ -110,7 +125,7 @@ pub mod kind {
     /// `HousingExit`: leave a house.
     pub const HOUSING_EXIT: u8 = 60;
     /// `TeleportToOtherSideOfDoor`.
-    pub const DOOR: u8 = 67;
+    pub const DOOR: u8 = super::super::door_frames::DOOR_PASS_KIND;
     /// `OpenInnScreen`.
     pub const OPEN_INN: u8 = 70;
     /// `BindToCamp`: bind the respawn to a respawn camp.
@@ -125,12 +140,6 @@ const ACCEPTED: u8 = 1;
 const EXITED: u8 = 2;
 /// The flag of the loading screen of a fast travel (3951).
 const LOADING_SCREEN: bool = true;
-/// The radius of the interaction sphere of the retail teleport door slice
-/// (`Master_TeleportDoor_1m_Locked`, `SphereShapeComponent` `Radius` 3.25): a door pass is a move
-/// longer than it and at most twice it (Inferred: the 3 retail passes were 4.7 to 5.6 m).
-const DOOR_SPHERE_RADIUS_M: f32 = 3.25;
-/// How many door sphere radii a pass may cross at most.
-const DOOR_PASS_RADII: f32 = 2.0;
 /// How far from a capital (an inn, a teleporter) a player may be to check in at it or to use
 /// it, across the ground. Inferred: the client's interaction reach is a few metres, and the
 /// object may stand some metres from its capital's place; generous, so that only a use from far
@@ -176,6 +185,17 @@ const PLACEMENT_REFUSED: u8 = 1;
 const PLACEMENT_VALUE: u32 = 0;
 /// The status of a refused interaction (the crafting station's refusal).
 const INTERACTION_REFUSED: u8 = 2;
+/// How far above its breadcrumb's floor an unstuck puts the player, which then falls onto it.
+/// Observed (13 retail landings on the open world, `local-data/scratch-work/overnight-2026-11-29/
+/// unstuck/`): each landed on the player's own earlier place, 0.00 to 0.17 m above the level's
+/// floor there (0.03 to 0.17 m on a rock or a building), and the client settled 0.04 to 0.31 m
+/// down in the next seconds (`Nightbreak-Roost` 272.931 s, `Playthrough_Part_12` 935.033 s,
+/// `Playthrough_Part_14` 3252.473 s). Our breadcrumbs lie on the floor itself. Bug, game VM
+/// 2026-11-29 21:48:17Z: an unstuck put a player exactly on a rock's floor (98.78 m, 6.4 m over the
+/// terrain); its camera fell 5.8 m in 1.1 s while the server kept it on the rock. Inferred: feet on
+/// the very face of a mesh are inside it for the client, which falls through; a bit more than the
+/// highest retail landing.
+const UNSTUCK_LIFT_M: f32 = 0.2;
 /// How long after a camp's placement its owner may not bind to it (Observed: retail `Hivecamp`
 /// 1292 with the camp at 1781367544.712, `campBindCooldownEndTime` 60 s after the placement).
 const CAMP_BIND_COOLDOWN_MS: u64 = 60_000;
@@ -298,11 +318,6 @@ pub(super) struct TravelState {
     breadcrumbs: VecDeque<Position>,
     /// The marker is not sent yet.
     waypoint_due: bool,
-    /// Until when (sim milliseconds) a door pass may come.
-    door_pass_until_ms: Option<u64>,
-    /// Where a war gate's door pass lands ([`super::siege_structures::GateDoor`]); `None` for a
-    /// plain door.
-    door_landing: Option<Position>,
     /// The house plot of the player's last housing interaction.
     plot: Option<[u8; RAW_ID_LEN]>,
     /// The plot of the house the player is in.
@@ -880,27 +895,16 @@ impl SimWorld {
         }
     }
 
-    /// The client of `connection` sent the input records `records` at `now_ms`, before they move
-    /// its player: a movement key cancels a fast travel's channel, and an open door pass takes
-    /// the newest position when it crosses the door.
-    pub fn travel_input(
-        &mut self,
-        connection: &ConnectionRef,
-        records: &[InputRecord],
-        now_ms: u64,
-    ) {
+    /// The client of `connection` sent the input records `records`, before they move its
+    /// player: a movement key cancels a fast travel's channel.
+    pub fn travel_input(&mut self, connection: &ConnectionRef, records: &[InputRecord]) {
         let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
-        let Some((number, channeling, pass_until, landing)) =
-            self.world.get::<Player>(entity).map(|player| {
-                (
-                    player.number,
-                    player.travel.channel.is_some(),
-                    player.travel.door_pass_until_ms,
-                    player.travel.door_landing,
-                )
-            })
+        let Some((number, channeling)) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| (player.number, player.travel.channel.is_some()))
         else {
             return;
         };
@@ -915,44 +919,6 @@ impl SimWorld {
         });
         if channeling && moving {
             self.cancel_channel(entity, number);
-        }
-        let Some(until) = pass_until else {
-            return;
-        };
-        if now_ms > until {
-            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                player.travel.door_pass_until_ms = None;
-                player.travel.door_landing = None;
-            }
-            return;
-        }
-        let Some(newest) = records.iter().find_map(|record| record.bit_7) else {
-            return;
-        };
-        let Some(at) = self
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-        else {
-            return;
-        };
-        let to = Position {
-            x: newest.x,
-            y: newest.y,
-            z: newest.z(),
-        };
-        let step = at.horizontal_distance(to);
-        let crossed = landing.map_or(
-            step > DOOR_SPHERE_RADIUS_M && step <= DOOR_SPHERE_RADIUS_M * DOOR_PASS_RADII,
-            |gate| to.horizontal_distance(gate) <= super::siege_structures::GATE_DOOR_LANDING_M,
-        );
-        if crossed {
-            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                player.travel.door_pass_until_ms = None;
-                player.travel.door_landing = None;
-            }
-            tracing::info!(player = number, step, "door pass");
-            self.place_player(entity, to, None, Placement::Stand, now_ms);
         }
     }
 
@@ -1020,6 +986,7 @@ impl SimWorld {
         }
         let spacing_m = self.content.travel.breadcrumb_spacing_m;
         let max_crumbs = self.content.travel.max_breadcrumbs;
+        let ground = &*self.ground;
         let mut channels = Vec::new();
         let mut unstucks = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
@@ -1027,6 +994,7 @@ impl SimWorld {
             let number = player.number;
             if !vitals.health.is_dead()
                 && let Some(at) = player.last_grounded
+                && on_floor(ground, at)
             {
                 player.travel.drop_crumb(at, spacing_m, max_crumbs);
             }
@@ -1271,9 +1239,13 @@ impl SimWorld {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.travel.breadcrumbs.retain(|crumb| *crumb == to);
         }
-        tracing::info!(player = number, x = to.x, y = to.y, "unstuck");
+        let lifted = Position {
+            z: to.z + UNSTUCK_LIFT_M,
+            ..to
+        };
+        tracing::info!(player = number, x = to.x, y = to.y, z = lifted.z, "unstuck");
         self.mount_teleported(entity, now_ms);
-        self.place_player(entity, to, None, Placement::Stand, now_ms);
+        self.place_player(entity, lifted, None, Placement::Drop, now_ms);
         self.stand_up(entity);
         self.send_travel(
             entity,
@@ -1382,6 +1354,42 @@ impl SimWorld {
         })
     }
 
+    /// Player `number` (`entity`) passes the door its accepted `request` names
+    /// ([`super::door_frames`]): its interactor names the door (Observed: retail
+    /// `12a_msq_20_collectcrown`, the bundle 33 ms after the request), the server puts it on the
+    /// door's other side, and the interaction ends, so that the next press of the same door is
+    /// a new one (Observed: both retail uses of the crown chamber door carry one interaction
+    /// id, and each got its answer; the same for a war gate's door). A door without a frame
+    /// (`frame`) moves nobody.
+    fn pass_door(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: &InteractionRequest,
+        frame: Option<DoorFrame>,
+        now_ms: u64,
+    ) {
+        let from = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position());
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player
+                .extra_members
+                .push(interactor_target(request.target_entity));
+            if let Some(last) = player.last_interaction.as_mut() {
+                last.cancelled = true;
+            }
+        }
+        let (Some(frame), Some(from)) = (frame, from) else {
+            tracing::debug!(player = number, target = ?request.target, "door without a frame");
+            return;
+        };
+        let to = frame.other_side(from);
+        tracing::info!(player = number, ?from, ?to, "door pass");
+        self.place_player(entity, to, None, Placement::Stand, now_ms);
+    }
+
     /// A travel interaction (`kind`) of player `number` (`entity`): `false` for another kind.
     pub(super) fn travel_interaction(
         &mut self,
@@ -1394,21 +1402,21 @@ impl SimWorld {
         let accepted = gather_answer(number, request, ACCEPTED, name);
         match request.kind {
             kind::DOOR => {
-                let landing = match self.gate_door(entity, &request.target) {
-                    Some(super::siege_structures::GateDoor::Refused) => {
+                let frame = match self.gate_door(entity, &request.target) {
+                    Some(GateDoor::Refused) => {
                         let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
                         self.send_travel(entity, &[refused]);
                         return true;
                     }
-                    Some(super::siege_structures::GateDoor::Pass(place)) => Some(place),
-                    None => None,
+                    Some(GateDoor::Pass(gate)) => Some(gate),
+                    None => self
+                        .content
+                        .locked_doors
+                        .frame_of(&request.target)
+                        .or_else(|| self.content.level_door_frames.of(&request.target)),
                 };
-                let until = now_ms.saturating_add(REFUSED_RESYNC_MS);
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    player.travel.door_pass_until_ms = Some(until);
-                    player.travel.door_landing = landing;
-                }
                 self.send_travel(entity, &[accepted]);
+                self.pass_door(entity, number, &request, frame, now_ms);
             }
             kind::BIND_TO_CAMP => {
                 let had_camp = self.world.get::<Player>(entity).is_some_and(|player| {
@@ -1620,8 +1628,8 @@ impl SimWorld {
             return false;
         }
         let [x, y, z] = plot.position;
-        player.coins -= cost;
-        player.coins_changed = true;
+        let coins = player.coins - cost;
+        player.set_coins(coins, CoinReason::Housing);
         player.travel.saved.homes.push(OwnedHome {
             plot: plot_raw,
             position: stored(Position { x, y, z }),
@@ -1713,8 +1721,8 @@ impl SimWorld {
                 if player.coins < tax {
                     return false;
                 }
-                player.coins -= tax;
-                player.coins_changed = true;
+                let coins = player.coins - tax;
+                player.set_coins(coins, CoinReason::Housing);
                 player.travel.due.housing = true;
                 player.travel.named_home(plot).is_some_and(|home| {
                     home.record.taxes_due_ms =
@@ -1889,7 +1897,7 @@ impl SimWorld {
             let taken = player
                 .gear
                 .as_mut()
-                .is_some_and(|gear| gear.take(&furniture.item_id, 1));
+                .is_some_and(|gear| gear.take(&furniture.item_id, 1, ItemReason::Housing));
             if !taken {
                 return Some((DECORATION_INVALID_ITEM_ID, u16::MAX));
             }
@@ -1924,7 +1932,7 @@ impl SimWorld {
             .map(|furniture| (furniture.item_id.clone(), 1))
             .collect();
         if !refund.is_empty() {
-            self.give_loot(number, refund, now_ms);
+            self.give_loot(number, refund, ItemReason::Housing, now_ms);
         }
     }
 
@@ -2817,7 +2825,7 @@ mod tests {
             [false],
             "no interaction while it kneels"
         );
-        world.travel_input(&connection(PLAYER), &[forward_record()], NOW + 1);
+        world.travel_input(&connection(PLAYER), &[forward_record()]);
         assert_eq!(
             interactions(&mut world),
             [false, true],
@@ -3135,7 +3143,14 @@ mod tests {
             travel_answers(&mut world, NOW + 4 + UNSTUCK_DELAY_MS).as_slice(),
             [TravelServerMsg::UnstuckCompleted { .. }]
         ));
-        assert_eq!(body(&mut world), first, "the oldest breadcrumb");
+        assert_eq!(
+            body(&mut world),
+            Position {
+                z: first.z + UNSTUCK_LIFT_M,
+                ..first
+            },
+            "over the oldest breadcrumb"
+        );
         call(&mut world, unstuck(), NOW + 5 + UNSTUCK_DELAY_MS);
         assert_eq!(
             travel_answers(&mut world, NOW + 6 + UNSTUCK_DELAY_MS),
@@ -3354,33 +3369,92 @@ mod tests {
         assert!(!world.travel_interaction(entity, PLAYER, request(1, 0), b"", NOW));
     }
 
+    /// A level door 1 m west of the player's start whose plane a pass crosses along x (turned
+    /// -90 degrees, as the crown chamber door), and the `GdeRef` a use of it names.
+    fn door_west_of_the_start(world: &mut SimWorld) -> [u8; RAW_ID_LEN] {
+        const DOOR_GUID: &str = "6ba512ee-59e3-4fe7-896b-9d24c2f1932e";
+        let half = -std::f32::consts::FRAC_PI_4;
+        let position = [START_X - 1.0, 10.0, 50.0];
+        let capital = nw_world::records::Capital {
+            id: DOOR_GUID.into(),
+            position,
+            rotation: [0.0, 0.0, half.sin(), half.cos()],
+            scale: None,
+            slice_name: "door".into(),
+            variant_name: None,
+            slice_asset_id: String::new(),
+        };
+        let id = nw_world::capitals::capital_id(DOOR_GUID).expect("an id");
+        let doors = nw_content::level_doors::LevelDoors {
+            doors: vec![nw_content::level_doors::LevelDoor {
+                capital: id,
+                position,
+                slice: "door".into(),
+                components: Vec::new(),
+            }],
+            ..nw_content::level_doors::LevelDoors::default()
+        };
+        Arc::make_mut(&mut world.content).level_door_frames =
+            crate::world::door_frames::DoorFrames::of_level(&doors, &[capital]);
+        crate::world::crafting::gde_ref_of(id)
+    }
+
     #[test]
-    fn a_door_pass_takes_the_one_move_through_the_door() {
+    fn a_door_use_puts_the_player_on_the_other_side_of_the_door() {
+        /// A pause longer than the client's repeats of one press.
+        const NEXT_PRESS_MS: u64 = 1_000;
         let mut world = world();
         let entity = entity(&mut world);
-        let short = START_X + 1.0;
-        let through = START_X + 5.0;
+        let door = InteractionRequest {
+            target: door_west_of_the_start(&mut world),
+            ..request(kind::DOOR, 7)
+        };
+        let west = START_X - 4.0;
+        let east = START_X + 2.0;
+        world.interact(&connection(PLAYER), door, b"@door", NOW);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(
+            player
+                .extra_members
+                .contains(&interactor_target(door.target_entity)),
+            "the interactor names the door"
+        );
+        assert_eq!(
+            validated(&answers(&mut world, NOW + 1)),
+            [(kind::DOOR, ACCEPTED)]
+        );
+        let landed = body(&mut world);
+        assert!(
+            (landed.x - west).abs() < 0.01,
+            "3 m past the door: {landed:?}"
+        );
+        assert!((landed.y - 10.0).abs() < 0.01 && (landed.z - 50.0).abs() < 0.01);
+        // The client's repeats of the press are no second pass, and its input records carry the
+        // camera's place, which moves nobody (live 2026-11-29: the body went to the camera).
+        world.interact(&connection(PLAYER), door, b"@door", NOW + 30);
+        world.travel_input(&connection(PLAYER), &[position_record(west + 5.0)]);
+        assert!((body(&mut world).x - west).abs() < 0.01);
+        assert!(validated(&answers(&mut world, NOW + 50)).is_empty());
+        // The next press of the same door (the same interaction id) goes back through it.
+        world.interact(&connection(PLAYER), door, b"@door", NOW + NEXT_PRESS_MS);
+        assert_eq!(
+            validated(&answers(&mut world, NOW + NEXT_PRESS_MS + 1)),
+            [(kind::DOOR, ACCEPTED)]
+        );
+        assert!((body(&mut world).x - east).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_door_without_a_frame_is_accepted_and_moves_nobody() {
+        let mut world = world();
+        let entity = entity(&mut world);
         assert!(world.travel_interaction(entity, PLAYER, request(kind::DOOR, 0), b"@door", NOW));
         assert_eq!(
             validated(&answers(&mut world, NOW + 1)),
             [(kind::DOOR, ACCEPTED)]
         );
-        world.travel_input(&connection(PLAYER), &[position_record(short)], NOW + 2);
-        assert!(
-            (body(&mut world).x - START_X).abs() < f32::EPSILON,
-            "a step is no pass"
-        );
-        world.travel_input(&connection(PLAYER), &[position_record(through)], NOW + 3);
-        assert!(
-            (body(&mut world).x - through).abs() < 0.01,
-            "through the door"
-        );
-        world.travel_input(
-            &connection(PLAYER),
-            &[position_record(through + 5.0)],
-            NOW + 4,
-        );
-        assert!((body(&mut world).x - through).abs() < 0.01, "one pass only");
+        world.travel_input(&connection(PLAYER), &[position_record(START_X + 5.0)]);
+        assert!((body(&mut world).x - START_X).abs() < f32::EPSILON);
     }
 
     fn housing_call(world: &mut SimWorld, call: fn(FacetHeader) -> TravelClientMsg, now_ms: u64) {
@@ -3423,7 +3497,7 @@ mod tests {
             player.coins = coins;
             player.territories = vec![TERRITORY];
             if let Some(gear) = player.gear.as_mut() {
-                assert!(gear.add(&bed, 1));
+                assert!(gear.add(&bed, 1, ItemReason::GmGive));
             }
         }
         assert!(world.travel_interaction(
@@ -4122,7 +4196,13 @@ mod tests {
         let entity = entity(&mut world);
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            assert!(player.gear.as_mut().expect("gear").add(&ore, ORES));
+            assert!(
+                player
+                    .gear
+                    .as_mut()
+                    .expect("gear")
+                    .add(&ore, ORES, ItemReason::GmGive)
+            );
         }
         let full_weight = ORE_WEIGHT * f64::from(ORES);
         assert!((world.bag_load(entity) - full_weight).abs() < 1e-9);
@@ -4149,6 +4229,42 @@ mod tests {
             "+25 encumbrance"
         );
         assert!(!world.encumbered(entity));
+    }
+
+    /// Game VM 2026-11-29 (`sim-1.log`): the rock of the unstuck bug, its floor and the terrain
+    /// under it as the level's collision gives them (`groundat` at 7681.40, 3015.18).
+    struct Rock;
+
+    impl Ground for Rock {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            /// The terrain under the rock.
+            const TERRAIN_Z: f32 = 92.404_69;
+            Some(TERRAIN_Z)
+        }
+
+        fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
+            /// The rock's floor.
+            const ROCK_Z: f32 = 98.782_99;
+            self.height_at(0.0, 0.0)
+                .map(|terrain| if z >= ROCK_Z { ROCK_Z } else { terrain })
+        }
+    }
+
+    #[test]
+    fn a_breadcrumb_stands_on_the_floor_not_in_the_air_over_it() {
+        // The server's body when it walked over the rock (21:41:25.502Z) and when it jumped.
+        let stood = Position {
+            x: 7681.401,
+            y: 3015.177,
+            z: 98.783_19,
+        };
+        let jumped = Position { z: 100.2, ..stood };
+        assert!(on_floor(&Rock, stood));
+        assert!(!on_floor(&Rock, jumped), "in the air over the rock");
+        assert!(
+            on_floor(&nw_sim_core::test_support::NoGround, jumped),
+            "no floor data"
+        );
     }
 
     #[test]
@@ -4308,14 +4424,14 @@ mod tests {
             let gear = player.gear.as_mut().expect("gear");
             let item = |id: &str| content.kits.item(id).cloned().expect("item");
             let flint_held = gear.bag_count(gear::tests::FLINT);
-            gear.take(gear::tests::FLINT, flint_held);
+            gear.take(gear::tests::FLINT, flint_held, ItemReason::GmGive);
             if items {
                 for (id, quantity) in costs() {
-                    assert!(gear.add(&item(&id), quantity));
+                    assert!(gear.add(&item(&id), quantity, ItemReason::GmGive));
                 }
             }
             if extra_flint > 0 {
-                assert!(gear.add(&item(gear::tests::FLINT), extra_flint));
+                assert!(gear.add(&item(gear::tests::FLINT), extra_flint, ItemReason::GmGive));
             }
             (world, entity)
         }
@@ -4414,7 +4530,11 @@ mod tests {
                 let mut player = world.world.get_mut::<Player>(entity).expect("player");
                 let gear = player.gear.as_mut().expect("gear");
                 for (id, quantity) in costs() {
-                    assert!(gear.add(&content.kits.item(&id).cloned().expect("item"), quantity));
+                    assert!(gear.add(
+                        &content.kits.item(&id).cloned().expect("item"),
+                        quantity,
+                        ItemReason::GmGive
+                    ));
                 }
             }
             let again = start_build(
@@ -4550,7 +4670,10 @@ mod tests {
             {
                 let mut player = world.world.get_mut::<Player>(entity).expect("player");
                 let gear = player.gear.as_mut().expect("gear");
-                assert!(gear.add(&wood, 5) && gear.add(&flint, 1));
+                assert!(
+                    gear.add(&wood, 5, ItemReason::GmGive)
+                        && gear.add(&flint, 1, ItemReason::GmGive)
+                );
             }
             assert_eq!(
                 place(&mut world, NOW + 10),

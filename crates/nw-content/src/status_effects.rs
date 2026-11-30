@@ -41,8 +41,9 @@ const DEFAULT_STACK_MAX: u8 = 1;
 
 /// The damage types that have an `Abs*` and a `Dmg*` column.
 const DAMAGE_TYPE_COUNT: usize = 12;
-/// The `TypeID` of the damage type of each `Abs*` and `Dmg*` column, in column order.
-const DAMAGE_TYPE_COLUMNS: [&str; DAMAGE_TYPE_COUNT] = [
+/// The `TypeID` of the damage type of each `Abs*` and `Dmg*` column, in column order (the
+/// `ABS*` and `WKN*` columns of a vitals row too).
+pub(crate) const DAMAGE_TYPE_COLUMNS: [&str; DAMAGE_TYPE_COUNT] = [
     "Acid",
     "Arcane",
     "Corruption",

@@ -34,6 +34,9 @@
 //!   status's `SprintSpeedMod` to the sprint speed; combat on the road ends it.
 //! - The land dodge: a dodge press on a floor moves the body by the root motion of the dodge clip
 //!   of its equip load class ([`EquipLoad`]); an overburdened body neither dodges nor sprints.
+//! - The jump: a moving jump holds its speed from the press to the landing, and a jump that
+//!   lands at the sprint's full speed with a move key held plays the sprint landing
+//!   (`Land_Sprint`), whose clip moves the body at 0.8 of its root.
 
 use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
 
@@ -62,14 +65,26 @@ pub const ACCELERATION_MPS2: f32 = 20.0;
 pub const DECELERATION_MPS2: f32 = 20.0;
 /// The most the floor rises under a walking body in one input record, m (Observed: the largest
 /// rise of the retail own place in one record while walking, 28,600 records of the newchar open
-/// world). A higher floor is an obstacle: the body keeps its height.
+/// world). A walking player steps higher only by the automatic step-up ([`AUTO_STEP_UP_M`]).
 pub const STEP_UP_M: f32 = 0.376;
+/// The highest floor a walking player's body steps onto in one record without a jump, m
+/// (`playeractions_traversal.actionlist` `StepUp_Automatic`: `IfTraversal` `stepup`
+/// `MaxHeight` 0.65 within `MaxXYRange` 0.75 m, with no key; the `StepUp_Low` fragment's
+/// `TraversalFixUp` puts the body on the step's top). [`STEP_UP_M`] is the most retail's own
+/// place rose in one record; a step up to this height is the traversal's, so a higher one in a
+/// record is no obstacle up to it. Inferred: the traversal's lift takes the record, not the
+/// fragment's 0.5 s `BaseAnimationLengthZ`. The mobs keep [`STEP_UP_M`].
+pub const AUTO_STEP_UP_M: f32 = 0.65;
 /// The most the floor falls under a walking body in one input record before it falls, m
 /// (Observed: the 99.9th percentile of the retail drops while walking, same records).
 pub const STEP_DOWN_M: f32 = 0.282;
 /// The radius of the player's capsule, m (`slices/player.dynamicslice`: the character's capsule
 /// shape, radius 0.41).
 pub const PLAYER_RADIUS_M: f32 = 0.41;
+/// The length of the middle line of the player's standing capsule, m: it starts a radius above
+/// the feet, so the body is 1.62 m high (`slices/player.dynamicslice`: the character's capsule
+/// shape, `m_height` 0.8 with `m_radius` 0.41 along z).
+pub const PLAYER_CAPSULE_LINE_M: f32 = 0.8;
 /// How high above the feet a solid is a wall to a walking body, m: the character controller's
 /// highest step-up detection (`slices/player.dynamicslice` `m_stepUpMaxDetectionHeight` 1.3); a
 /// solid lower than that is stepped onto or slid over. The level collision of the tutorial beach
@@ -237,8 +252,97 @@ const POSTURE_CHANGE_S: [(Posture, Posture, f32); 5] = [
     (Posture::Prone, Posture::Stand, 0.766_666_65),
     (Posture::Prone, Posture::Crouch, 0.8),
 ];
-/// Frames per second of the dodge clips' root motion (`Xform` bone keys at 30 fps).
-const DODGE_CLIP_FPS: f32 = 30.0;
+/// Frames per second of the player clips' root motion (`Xform` bone keys at 30 fps).
+const CLIP_FPS: f32 = 30.0;
+/// The root of the sprint landing (`playeractions_fall.actionlist` `Land_Sprint` and
+/// `Land_Sprint_Diagonal`, the clips `unarmed_fall_land_to_sprint` and its `_lf` turn: the same
+/// 4.089 m in 0.767 s along the move): frame and distance, m; linear between keys.
+const LAND_SPRINT_ROOT: [(u8, f32); 24] = [
+    (0, 0.0),
+    (1, 0.121),
+    (2, 0.25),
+    (3, 0.391),
+    (4, 0.546),
+    (5, 0.72),
+    (6, 0.932),
+    (7, 1.179),
+    (8, 1.431),
+    (9, 1.657),
+    (10, 1.86),
+    (11, 2.061),
+    (12, 2.257),
+    (13, 2.447),
+    (14, 2.628),
+    (15, 2.8),
+    (16, 2.959),
+    (17, 3.175),
+    (18, 3.348),
+    (19, 3.504),
+    (20, 3.65),
+    (21, 3.793),
+    (22, 3.937),
+    (23, 4.089),
+];
+/// The sprint landing's share of its clip's root motion (`Land_Sprint` `AnimationDrivenMotion`
+/// `MotionMultiplier` 0.80). Observed, move physics study 2026-11-29 (1,201 retail forward jumps
+/// of 284 ledgers, the move key held for 1 s): the 521 jumps pressed at a sprint (retail 5.43
+/// m/s, median) kept 5.1 to 5.5 m/s in the air and went 4.35 to 4.42 m/s from the landing on
+/// (700 to 1,000 ms after the press), where the clip times 0.8 gives 4.27 m/s on average. The
+/// `Land_Sprint_AnimMotion` marker gives the whole root (1.0) in a part of the clip whose times
+/// are Unknown.
+const LAND_SPRINT_MOTION_MULTIPLIER: f32 = 0.8;
+/// The jump's step-up onto an obstacle (`playeractions_traversal.actionlist` `StepUp`: the jump
+/// key and an obstacle 0.15 to 1.25 m high within 0.75 m; over 0.75 m it plays the `StepUp`
+/// fragment, `StepUp_HigherThan_0.75`): the obstacle's lowest height, m. Lower ones the jump
+/// itself clears (its peak, 1.0 m); Inferred: the action's order picks the step-up first.
+const JUMP_STEP_UP_FROM_M: f32 = 0.75;
+/// The highest obstacle the jump's step-up climbs (`StepUp` `IfTraversal` `MaxHeight` 1.25), m.
+const JUMP_STEP_UP_TO_M: f32 = 1.25;
+/// How far ahead the step-up finds its obstacle (`IfTraversal` `MaxXYRange` 0.75), m.
+const JUMP_STEP_UP_REACH_M: f32 = 0.75;
+/// The forward root of the step-up clip (`unarmed_stepup`, anim start 0.05 s, 0.75 s): frame and
+/// distance, m; linear between keys.
+const STEP_UP_FORWARD_ROOT: [(u8, f32); 15] = [
+    (0, 0.0),
+    (4, 0.0),
+    (5, 0.02),
+    (6, 0.05),
+    (7, 0.13),
+    (8, 0.22),
+    (9, 0.31),
+    (10, 0.41),
+    (11, 0.52),
+    (12, 0.62),
+    (13, 0.7),
+    (14, 0.79),
+    (15, 0.87),
+    (16, 0.96),
+    (22, 0.96),
+];
+/// The lift of the step-up clip: frame and share of the obstacle's height (the clip's root
+/// rises 1.0 m; `TraversalFixUp` `FixupZ` fits it to the obstacle's top). Observed, retail
+/// `12a_msq_15_defeatnavigator` 164.93 s: a jump at a 1.14 m box put the own place on its top
+/// (91.42 m) 0.4 s after the press, where this lift is whole at 0.37 s.
+const STEP_UP_LIFT_ROOT: [(u8, f32); 11] = [
+    (0, 0.0),
+    (3, 0.0),
+    (4, 0.08),
+    (5, 0.18),
+    (6, 0.28),
+    (7, 0.51),
+    (8, 0.72),
+    (9, 0.88),
+    (10, 0.98),
+    (11, 1.0),
+    (22, 1.0),
+];
+/// The fastest speed the step-up keeps of the body's (`StepUp` `InheritVelocityMaxSpeed` 6), m/s.
+const STEP_UP_KEPT_MAX_MPS: f32 = 6.0;
+/// How fast the kept speed falls in the step-up (`StepUp` `Decel` 20), m/s².
+const STEP_UP_KEPT_DECEL_MPS2: f32 = 20.0;
+/// The rounding of a speed taken back from a step's length, m/s (a sprint's 5.5 m/s step on flat
+/// ground measures 5.4999995).
+const SPEED_ROUNDING_MPS: f32 = 1e-3;
 /// How long a dodge holds the body before a movement key takes it over again, s (every dodge
 /// fragment of `playeractions_dodge.actionlist`: the `CanTransition` marker from 0.5 s; retail
 /// newchar: the run came back 2 to 3 records after 0.5 s).
@@ -878,17 +982,9 @@ impl DodgeRoot {
         Self { keys, translation }
     }
 
-    /// The clip's root at `at_s` seconds, m: linear between its keys, its last key after them.
+    /// The clip's root at `at_s` seconds, m ([`clip_root`]).
     fn root(self, at_s: f32) -> f32 {
-        let frame = at_s * DODGE_CLIP_FPS;
-        let keys = self.keys;
-        keys.windows(2)
-            .find(|pair| frame < f32::from(pair[1].0))
-            .map_or(keys[keys.len() - 1].1, |pair| {
-                let ((from, start), (to, end)) = (pair[0], pair[1]);
-                let share = (frame - f32::from(from)) / f32::from(to - from);
-                start + (end - start) * share.max(0.0)
-            })
+        clip_root(self.keys, at_s)
     }
 
     /// How far the body has gone at `at_s` seconds, m: the root times the multiplier while the
@@ -900,8 +996,52 @@ impl DodgeRoot {
 
     /// How long the clip moves, s.
     fn length_s(self) -> f32 {
-        f32::from(self.keys[self.keys.len() - 1].0) / DODGE_CLIP_FPS
+        clip_length_s(self.keys)
     }
+}
+
+/// The root of a clip of root keys `keys` (frame and distance) at `at_s` seconds, m: linear
+/// between its keys, its last key after them.
+fn clip_root(keys: &[(u8, f32)], at_s: f32) -> f32 {
+    let frame = at_s * CLIP_FPS;
+    keys.windows(2)
+        .find(|pair| frame < f32::from(pair[1].0))
+        .map_or(keys[keys.len() - 1].1, |pair| {
+            let ((from, start), (to, end)) = (pair[0], pair[1]);
+            let share = (frame - f32::from(from)) / f32::from(to - from);
+            start + (end - start) * share.max(0.0)
+        })
+}
+
+/// How long a clip of root keys `keys` moves, s.
+fn clip_length_s(keys: &[(u8, f32)]) -> f32 {
+    f32::from(keys[keys.len() - 1].0) / CLIP_FPS
+}
+
+/// A jump's step-up under way (`StepUp`): the clip's root and the speed it keeps move the body
+/// along the way it pressed, onto the obstacle's top.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StepUp {
+    /// The direction of the step-up (a unit vector in the ground plane).
+    direction: [f32; 2],
+    /// The height of its feet at the press, m.
+    from_m: f32,
+    /// The obstacle's height over its feet, m.
+    rise_m: f32,
+    /// The speed it keeps, m/s.
+    kept_mps: f32,
+    /// Seconds since the press.
+    at_s: f32,
+}
+
+/// A sprint landing under way (`Land_Sprint`): the root of its clip moves the body along the
+/// way it landed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Landing {
+    /// The direction of the landing (a unit vector in the ground plane).
+    direction: [f32; 2],
+    /// Seconds since the landing.
+    at_s: f32,
 }
 
 /// A land dodge under way.
@@ -938,6 +1078,14 @@ pub struct Character {
     walking: bool,
     vertical: Vertical,
     jump_held: bool,
+    /// The jump under way started on the move (not a standing jump).
+    moving_jump: bool,
+    /// The speed a moving jump holds on the ground plane ([`Character::holds_jump_speed`]).
+    jump_speed_mps: f32,
+    /// The sprint landing under way.
+    landing: Option<Landing>,
+    /// The jump's step-up under way.
+    step_up: Option<StepUp>,
     /// It swims: it ended the record before at the swim depth.
     swimming: bool,
     dodge_held: bool,
@@ -1076,6 +1224,10 @@ impl Character {
             walking: false,
             vertical: Vertical::Grounded,
             jump_held: false,
+            moving_jump: false,
+            jump_speed_mps: 0.0,
+            landing: None,
+            step_up: None,
             swimming: false,
             dodge_held: false,
             dash_s: 0.0,
@@ -1101,6 +1253,8 @@ impl Character {
             slow_walk: false,
         });
         self.dodge = None;
+        self.landing = None;
+        self.step_up = None;
         self.posture = Posture::Stand;
         self.posture_change_s = 0.0;
     }
@@ -1168,12 +1322,19 @@ impl Character {
         self.posture
     }
 
-    /// Whether it is in a jump (the client's camera does not follow a jump up and down).
+    /// Whether it is in a jump or the jump's step-up (the client's camera does not follow a
+    /// jump up and down).
     pub const fn is_jumping(&self) -> bool {
-        matches!(
-            self.vertical,
-            Vertical::WindUp { .. } | Vertical::Jumping { .. }
-        )
+        self.step_up.is_some()
+            || matches!(
+                self.vertical,
+                Vertical::WindUp { .. } | Vertical::Jumping { .. }
+            )
+    }
+
+    /// Whether it is in the jump's step-up onto an obstacle.
+    pub const fn is_stepping_up(&self) -> bool {
+        self.step_up.is_some()
     }
 
     /// Whether it is in a land dodge.
@@ -1194,6 +1355,12 @@ impl Character {
     /// Whether it is off its floor: lifted in a jump (past a standing jump's wind-up) or falling.
     pub const fn is_lifted(&self) -> bool {
         matches!(self.vertical, Vertical::Jumping(_) | Vertical::Falling(_))
+    }
+
+    /// It takes the next record with the dodge key as a new press, held or not before (a dodge
+    /// pressed in an attack waited for the attack's cancel window: [`crate::TrackedBody`]).
+    pub(crate) const fn forget_dodge_key(&mut self) {
+        self.dodge_held = false;
     }
 
     /// Its equip load category changes to `load` (the server weighed its equipped items).
@@ -1259,6 +1426,8 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
         self.dodge = None;
+        self.landing = None;
+        self.step_up = None;
     }
 
     /// Puts it at `at` falling, keeping its speed (the camera check found it past an edge).
@@ -1275,6 +1444,8 @@ impl Character {
         self.speed_mps = 0.0;
         self.vertical = Vertical::Falling(0.0);
         self.dodge = None;
+        self.landing = None;
+        self.step_up = None;
     }
 
     /// Moves it by one input record over `ground` with the sea at `sea_level_m` (the water of
@@ -1316,6 +1487,10 @@ impl Character {
         } else {
             intent
         };
+        if let Some(step_up) = self.step_up {
+            self.jump_held = intent.jump;
+            return self.step_up_step(step_up, dt_s, ground);
+        }
         if intent.walk_toggle {
             self.walking = !self.walking;
         }
@@ -1350,14 +1525,31 @@ impl Character {
         // A record is in the dash when its middle is.
         let dashing = self.swimming && self.dash_s > dt_s / 2.0;
         self.dash_s = (self.dash_s - dt_s).max(0.0);
-        let distance = match (driven, self.dodge) {
-            (Some(motion), _) => self.driven_step(motion, dt_s),
-            (None, Some(dodge)) => self.dodge_step(dodge, intent, dt_s),
-            (None, None) => self.key_step(intent, yaw, dt_s, dashing, wading),
+        // The sprint landing ends where the keys stop (`Nav_Stop`: `No_Input_Detected` while
+        // `Land_Sprint` plays), at a block, a posture change, an action's motion or a dodge.
+        self.landing = self.landing.filter(|_| {
+            intent.moves()
+                && !intent.block
+                && self.posture == posture
+                && driven.is_none()
+                && self.dodge.is_none()
+        });
+        let distance = match (driven, self.dodge, self.landing) {
+            (Some(motion), _, _) => self.driven_step(motion, dt_s),
+            (None, Some(dodge), _) => self.dodge_step(dodge, intent, dt_s),
+            (None, None, Some(landing)) => self.landing_step(landing, dt_s),
+            (None, None, None) => self.key_step(intent, yaw, dt_s, dashing, wading),
         };
+        let jumping = matches!(self.vertical, Vertical::Jumping(_));
         self.update_road_boost(ground, dt_s);
         if driven.is_none() {
-            self.start_jump(intent.jump, self.swimming || wading);
+            // No jump starts in a dodge (`Jump`: `Not IfFragmentPlaying UseHostActionFragment`;
+            // Observed, Linux newchar 94.9 s: a jump pressed in a roll on the tutorial ship, and
+            // retail's own place stayed at 89.45 to 89.47 m).
+            let blocked = self.swimming || wading || self.dodge.is_some();
+            if !self.start_step_up(intent, blocked, ground) {
+                self.start_jump(intent.jump, blocked);
+            }
         }
         let start = self.position;
         let free = Position {
@@ -1394,7 +1586,15 @@ impl Character {
                 // A floor that fell away under the wind-up is a fall, not the jump.
                 if !matches!(self.vertical, Vertical::Falling(_)) {
                     self.vertical = match left.saturating_sub(1) {
-                        0 => Vertical::Jumping(JUMP_SPEED_MPS),
+                        0 => {
+                            if !standing && dt_s > 0.0 {
+                                // The jump keeps the ground plane's share of the speed it lifts
+                                // with: on a slope less than its speed along the floor.
+                                self.speed_mps = start.horizontal_distance(next) / dt_s;
+                                self.jump_speed_mps = self.speed_mps;
+                            }
+                            Vertical::Jumping(JUMP_SPEED_MPS)
+                        }
                         left => Vertical::WindUp { left, standing },
                     };
                 }
@@ -1418,8 +1618,46 @@ impl Character {
         if !self.swimming {
             self.dash_s = 0.0;
         }
+        if jumping && self.is_grounded() && self.lands_into_sprint(intent) {
+            self.landing = Some(Landing {
+                direction: self.heading,
+                at_s: 0.0,
+            });
+        }
         self.position = next;
         [next.x - start.x, next.y - start.y]
+    }
+
+    /// Whether a jump that lands in this record with the keys of `intent` plays the sprint
+    /// landing (`Land_Sprint`: a move key held, the move within 30 degrees of the keys, a
+    /// normal landing): a moving jump that still goes at the sprint's full speed, on a floor out
+    /// of the water. Inferred: the sprint's full speed stands in for the client's `Sprint` state;
+    /// in the move physics study 2026-11-29 retail's jumps pressed at 1.1 and 4.5 m/s (489 and
+    /// 191 jumps) went on at their own speed after the landing, not at the landing's.
+    fn lands_into_sprint(&self, intent: Intent) -> bool {
+        self.moving_jump
+            && intent.moves()
+            && !self.swimming
+            && self.posture == Posture::Stand
+            && self.speed_mps >= SPRINT_SPEED_MPS * self.sprint_speed_mod() - SPEED_ROUNDING_MPS
+    }
+
+    /// One record of the sprint landing `landing`: the clip's root times its share in the
+    /// record, along the way it landed; at the clip's end the keys move the body on from its
+    /// speed (`Land_Sprint` gives `SkipSprintStartTimer`: the sprint goes on without its start).
+    fn landing_step(&mut self, landing: Landing, dt_s: f32) -> f32 {
+        let end_s = landing.at_s + dt_s;
+        let distance = (clip_root(&LAND_SPRINT_ROOT, end_s)
+            - clip_root(&LAND_SPRINT_ROOT, landing.at_s))
+            * LAND_SPRINT_MOTION_MULTIPLIER;
+        self.heading = landing.direction;
+        self.speed_mps = distance / dt_s;
+        // The next record is in the clip when its middle is.
+        self.landing = (end_s + dt_s / 2.0 < clip_length_s(&LAND_SPRINT_ROOT)).then_some(Landing {
+            at_s: end_s,
+            ..landing
+        });
+        distance
     }
 
     /// Whether it wades: on a floor out of the swim, its feet at least [`WADE_DEPTH_M`] under
@@ -1521,6 +1759,17 @@ impl Character {
             self.posture_change_s = (self.posture_change_s - dt_s).max(0.0);
             self.speed_mps = (self.speed_mps - POSTURE_CHANGE_DECELERATION_MPS2 * dt_s).max(0.0);
             self.sprint_s = 0.0;
+            return before_mps * dt_s;
+        }
+        if self.holds_jump_speed() {
+            // A wall or the client's camera ([`Character::slow_to`]) slowed it: it goes back to
+            // the jump's speed at the keys' rates, along its way.
+            let target = self.jump_speed_mps;
+            self.speed_mps = if target >= self.speed_mps {
+                (self.speed_mps + ACCELERATION_MPS2 * dt_s).min(target)
+            } else {
+                (self.speed_mps - DECELERATION_MPS2 * dt_s).max(target)
+            };
             return before_mps * dt_s;
         }
         let heading = key_direction(intent, yaw);
@@ -1687,13 +1936,129 @@ impl Character {
         self.mount = Some(Mounted { pace, ..mounted });
     }
 
-    /// Starts a jump on a new press of the jump key while it stands on a floor out of water
-    /// `deep_water` (wading or swimming).
-    fn start_jump(&mut self, held: bool, deep_water: bool) {
+    /// Whether a moving jump holds its motion: from its press to its landing the keys neither
+    /// turn it nor speed it up or slow it (the `Jump` action's `AnimationDrivenMotion` has no
+    /// move of the keys, and its `InputRelativeFacing` repeats the press's input:
+    /// `RepeatInitialInput`); a wall it slides along takes what it takes once. Observed, move
+    /// physics study 2026-11-29 (1,201 retail forward jumps of 284 ledgers, the key held for
+    /// 1 s): pressed at a median 1.1 m/s, retail went 0.98 to 1.16 m/s in every 67 ms from the
+    /// press to 1 s after it (the body that ran on from its own 2.5 m/s: 2.0 to 3.1; one that
+    /// turned back to its keys at a wall in every record lost its speed to 0.2 m/s); at 5.43
+    /// m/s, 5.10 to 5.47 m/s until the landing. The held speed is the ground plane's share of
+    /// the wind-up's last step: the 191 jumps pressed at 3.6 to 4.9 m/s (retail 4.5 m/s, the
+    /// sampled tutorial ones on steps that rose 2 to 4 m/s) went on at 3.5 to 4.3 m/s in the air,
+    /// where a body that kept its 5.5 m/s along the floor went 5.2 to 5.4. A speed that a wall
+    /// or the camera lowered goes back to the held one: a body that kept the lowered speed to
+    /// the landing raised the replay guard's pulled share of the tutorial sea and beach from 0.469
+    /// to 0.475 (`content-tool` `own_replay`, at most 0.47).
+    fn holds_jump_speed(&self) -> bool {
+        self.moving_jump
+            && matches!(
+                self.vertical,
+                Vertical::WindUp {
+                    standing: false,
+                    ..
+                } | Vertical::Jumping(_)
+            )
+    }
+
+    /// Starts the jump's step-up on a new press of the jump key while it moves on a floor with a
+    /// move key held, unless `blocked`, when an obstacle [`JUMP_STEP_UP_FROM_M`] to
+    /// [`JUMP_STEP_UP_TO_M`] high stands within [`JUMP_STEP_UP_REACH_M`] ahead: a floor of
+    /// `ground` that high there and a wall on the way to it at half its height (the obstacle's
+    /// face, `IfTraversal`). Gives whether it started.
+    fn start_step_up(
+        &mut self,
+        intent: Intent,
+        blocked: bool,
+        ground: &(impl Ground + ?Sized),
+    ) -> bool {
+        let pressed = intent.jump && !self.jump_held;
+        if !pressed
+            || blocked
+            || self.vertical != Vertical::Grounded
+            || self.speed_mps == 0.0
+            || !intent.moves()
+        {
+            return false;
+        }
+        let at = self.position;
+        let ahead = Position {
+            x: at.x + self.heading[0] * JUMP_STEP_UP_REACH_M,
+            y: at.y + self.heading[1] * JUMP_STEP_UP_REACH_M,
+            z: at.z,
+        };
+        let Some(rise_m) = ground
+            .floor_at(ahead.x, ahead.y, at.z)
+            .map(|floor| floor - at.z)
+            .filter(|rise| (JUMP_STEP_UP_FROM_M..=JUMP_STEP_UP_TO_M).contains(rise))
+        else {
+            return false;
+        };
+        let face = |position: Position| Position {
+            z: at.z + rise_m / 2.0,
+            ..position
+        };
+        if ground.wall(face(at), face(ahead)).is_none() {
+            return false;
+        }
+        self.jump_held = true;
+        self.landing = None;
+        self.step_up = Some(StepUp {
+            direction: self.heading,
+            from_m: at.z,
+            rise_m,
+            kept_mps: self.speed_mps.min(STEP_UP_KEPT_MAX_MPS),
+            at_s: 0.0,
+        });
+        true
+    }
+
+    /// One record of the step-up `step_up` (`StepUp`: `ClearMotion`, then its clip's root, the
+    /// speed it keeps and `TraversalFixUp`): along its way by the root and the kept speed, up by
+    /// the lift's share of the obstacle; at the clip's end the body stands on the floor of
+    /// `ground` there and the keys move it on. Gives its motion in the ground plane.
+    fn step_up_step(
+        &mut self,
+        step_up: StepUp,
+        dt_s: f32,
+        ground: &(impl Ground + ?Sized),
+    ) -> [f32; 2] {
+        let end_s = step_up.at_s + dt_s;
+        let distance = clip_root(&STEP_UP_FORWARD_ROOT, end_s)
+            - clip_root(&STEP_UP_FORWARD_ROOT, step_up.at_s)
+            + step_up.kept_mps * dt_s;
+        let start = self.position;
+        let mut next = Position {
+            x: start.x + step_up.direction[0] * distance,
+            y: start.y + step_up.direction[1] * distance,
+            z: step_up.from_m + step_up.rise_m * clip_root(&STEP_UP_LIFT_ROOT, end_s),
+        };
+        self.heading = step_up.direction;
+        self.speed_mps = distance / dt_s;
+        let over = end_s + dt_s / 2.0 >= clip_length_s(&STEP_UP_FORWARD_ROOT);
+        self.step_up = (!over).then_some(StepUp {
+            kept_mps: (step_up.kept_mps - STEP_UP_KEPT_DECEL_MPS2 * dt_s).max(0.0),
+            at_s: end_s,
+            ..step_up
+        });
+        if over && let Some(floor) = ground.floor_at(next.x, next.y, next.z) {
+            next.z = floor;
+        }
+        self.position = next;
+        [next.x - start.x, next.y - start.y]
+    }
+
+    /// Starts a jump on a new press of the jump key while it stands on a floor, unless
+    /// `blocked` (wading, swimming or in a dodge).
+    fn start_jump(&mut self, held: bool, blocked: bool) {
         let pressed = held && !self.jump_held;
         self.jump_held = held;
-        if pressed && self.vertical == Vertical::Grounded && !deep_water {
+        if pressed && self.vertical == Vertical::Grounded && !blocked {
             let standing = self.speed_mps == 0.0;
+            self.moving_jump = !standing;
+            self.jump_speed_mps = self.speed_mps;
+            self.landing = None;
             self.vertical = Vertical::WindUp {
                 left: if standing {
                     STANDING_JUMP_WIND_UP
@@ -1707,7 +2072,8 @@ impl Character {
 
     /// A walk to `next` on the floor (the floor of `ground`, or the water at `swim` where that is
     /// higher): along a floor within a step, the distance is along its slope; a floor further
-    /// down starts a fall; a floor further up is an obstacle and the body keeps its height; with
+    /// down starts a fall; a floor more than [`AUTO_STEP_UP_M`] up is an obstacle: the body
+    /// keeps its place before the terrain and its height in a structure; with
     /// no floor known (no height data) it keeps its height.
     ///
     /// On the terrain the slope is the floor's rise in the record (module comment). A structure's
@@ -1737,7 +2103,18 @@ impl Character {
             return;
         };
         let rise = floor - next.z;
-        if rise > STEP_UP_M {
+        if rise > AUTO_STEP_UP_M {
+            // A rise of the terrain is an obstacle the body stays out of: it keeps its place
+            // (VM 2026-11-30 05:46:18: a player climbing a slope at 8213.9 4979.8 stood 1.05 m
+            // under the terrain, 68.03, with no floor over the feet). A structure that low is
+            // passed at the old height, as retail passed the beach rocks.
+            let terrain_rise = ground
+                .height_at(next.x, next.y)
+                .is_some_and(|terrain| (terrain - floor).abs() <= f32::EPSILON);
+            if terrain_rise {
+                next.x = start.x;
+                next.y = start.y;
+            }
             return;
         }
         if -rise > STEP_DOWN_M {
@@ -2129,11 +2506,15 @@ mod tests {
             }
         }
         let mut walker = Character::new(origin());
-        run(&mut walker, 30, 0, 1);
         for _ in 0..30 {
             walker.step(input(0, 1), &Wall, SEA);
         }
         assert!(walker.position().z.abs() < CLOSE, "keeps its height");
+        assert!(
+            walker.position().x < 0.1,
+            "stops at the wall, not inside it: {:?}",
+            walker.position()
+        );
     }
 
     #[test]
@@ -2512,6 +2893,271 @@ mod tests {
             assert!((peak - RETAIL_PEAK_M).abs() < PEAK_TOLERANCE_M, "{peak}");
             assert!(character.is_grounded());
         }
+    }
+
+    /// Steps `character` with `keys` until its jump lands; gives the speeds of the records in
+    /// the air.
+    fn jump_to_landing(character: &mut Character, keys: CharacterInput) -> Vec<f32> {
+        let mut speeds = Vec::new();
+        for _ in 0..SETTLE {
+            character.step(keys, &Flat, SEA);
+            if !character.is_jumping() {
+                return speeds;
+            }
+            speeds.push(speed(character));
+        }
+        panic!("the jump lands");
+    }
+
+    #[test]
+    fn a_moving_jump_holds_its_speed_until_it_lands_with_keyboard_and_controller() {
+        // Move physics study 2026-11-29: pressed at 1.1 m/s, retail went 0.98 to 1.16 m/s from
+        // the press to 1 s after it; the body that ran on from its own speed went 2.0 to 3.1.
+        const START_RECORDS: usize = 3;
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            for _ in 0..START_RECORDS {
+                character.step(run_keys, &Flat, SEA);
+            }
+            character.step(jump_keys, &Flat, SEA);
+            let pressed_at = speed(&character);
+            assert!(
+                pressed_at > 0.0 && pressed_at < RUN_SPEED_MPS,
+                "{pressed_at}"
+            );
+            for (record, in_air) in jump_to_landing(&mut character, jump_keys)
+                .into_iter()
+                .enumerate()
+            {
+                assert!(
+                    (in_air - pressed_at).abs() < CLOSE,
+                    "record {record}: {in_air} against {pressed_at}"
+                );
+            }
+            character.step(run_keys, &Flat, SEA);
+            assert!(
+                (speed(&character) - pressed_at - ACCELERATION_MPS2 * DT).abs() < CLOSE,
+                "on the floor the keys speed it up again, no sprint landing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sprint_jump_lands_into_the_sprint_landing_with_keyboard_and_controller() {
+        let landing_m =
+            LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].1 * LAND_SPRINT_MOTION_MULTIPLIER;
+        let landing_records = usize::from(LAND_SPRINT_ROOT[LAND_SPRINT_ROOT.len() - 1].0);
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            assert!((settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE);
+            character.step(jump_keys, &Flat, SEA);
+            for in_air in jump_to_landing(&mut character, jump_keys) {
+                assert!((in_air - SPRINT_SPEED_MPS).abs() < CLOSE, "{in_air}");
+            }
+            let landed = character.position();
+            for _ in 0..landing_records {
+                character.step(run_keys, &Flat, SEA);
+            }
+            let gone = character.position().y - landed.y;
+            assert!(
+                (gone - landing_m).abs() < CLOSE,
+                "{gone} against {landing_m}"
+            );
+            assert!(
+                (settle(&mut character, run_keys) - SPRINT_SPEED_MPS).abs() < CLOSE,
+                "the sprint goes on"
+            );
+        }
+    }
+
+    #[test]
+    fn a_moving_jump_keeps_its_way_when_the_keys_turn_or_let_go_in_the_air() {
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let [side_keys, _] = devices(0, 1, |_| ());
+            let mut character = Character::new(origin());
+            settle(&mut character, run_keys);
+            character.step(jump_keys, &Flat, SEA);
+            let way = character.velocity();
+            for keys in [side_keys, input(0, 0), side_keys] {
+                character.step(keys, &Flat, SEA);
+                assert!(character.is_jumping());
+                let now = character.velocity();
+                assert!(
+                    (now[0] - way[0]).abs() < CLOSE && (now[1] - way[1]).abs() < CLOSE,
+                    "{now:?} against {way:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_steps_onto_a_step_up_to_the_automatic_step_up_with_keyboard_and_controller() {
+        /// A step whose top stands this high from 1 m east on.
+        struct Step(f32);
+        impl Ground for Step {
+            fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+                Some(if x < 1.0 { 0.0 } else { self.0 })
+            }
+        }
+        const LOW_STEP_M: f32 = 0.5;
+        const HIGH_STEP_M: f32 = 0.7;
+        for keys in devices(0, 1, |_| ()) {
+            for (step, onto) in [(LOW_STEP_M, true), (HIGH_STEP_M, false)] {
+                let mut character = Character::new(origin());
+                for _ in 0..SETTLE {
+                    character.step(keys, &Step(step), SEA);
+                }
+                let z = character.position().z;
+                if onto {
+                    assert!((z - step).abs() < CLOSE, "on the {step} m step: {z}");
+                } else {
+                    assert!(z.abs() < CLOSE, "the {step} m step is an obstacle: {z}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_up_a_slope_keeps_the_ground_plane_s_share_of_its_speed_with_keyboard_and_controller()
+    {
+        // The ramp rises 1 m per metre east: the run's 5.5 m/s along it is 3.89 m/s east.
+        let along_ramp = SPRINT_SPEED_MPS / std::f32::consts::SQRT_2;
+        const SHARE_TOLERANCE_MPS: f32 = 0.05;
+        for (run_keys, jump_keys) in devices(0, 1, |_| ())
+            .into_iter()
+            .zip(devices(0, 1, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            for _ in 0..SETTLE {
+                character.step(run_keys, &Ramp, SEA);
+            }
+            character.step(jump_keys, &Ramp, SEA);
+            let mut lifted = false;
+            for _ in 0..SETTLE {
+                character.step(jump_keys, &Ramp, SEA);
+                if character.is_lifted() {
+                    lifted = true;
+                    let [x, y] = character.velocity();
+                    assert!(
+                        (x.hypot(y) - along_ramp).abs() < SHARE_TOLERANCE_MPS,
+                        "{} against {along_ramp}",
+                        x.hypot(y)
+                    );
+                }
+                if lifted && !character.is_jumping() {
+                    break;
+                }
+            }
+            assert!(lifted, "it jumped");
+        }
+    }
+
+    /// A box whose top stands `0` m high from 1 m east on, with its west face as a wall.
+    struct BoxAhead(f32);
+
+    impl Ground for BoxAhead {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            Some(if x < 1.0 { 0.0 } else { self.0 })
+        }
+
+        fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+            (from.x < 1.0 && to.x >= 1.0 && from.z < self.0).then_some([-1.0, 0.0])
+        }
+    }
+
+    #[test]
+    fn a_jump_at_a_high_obstacle_steps_up_onto_it_with_keyboard_and_controller() {
+        // Retail `12a_msq_15_defeatnavigator` 164.93 s: a jump at a 1.14 m box stood on its top
+        // 0.4 s after the press.
+        const BOX_M: f32 = 1.14;
+        const ON_TOP_S: f32 = 0.4;
+        const CLOSE_M: f32 = 0.05;
+        let ground = BoxAhead(BOX_M);
+        for (run_keys, jump_keys) in devices(0, 1, |_| ())
+            .into_iter()
+            .zip(devices(0, 1, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            while character.position().x < 1.0 - JUMP_STEP_UP_REACH_M + CLOSE_M {
+                character.step(run_keys, &ground, SEA);
+            }
+            character.step(jump_keys, &ground, SEA);
+            assert!(character.is_stepping_up(), "the step-up starts");
+            let mut seconds = 0.0;
+            while character.is_stepping_up() {
+                character.step(jump_keys, &ground, SEA);
+                seconds += DT;
+                if (ON_TOP_S - DT / 2.0..ON_TOP_S + DT / 2.0).contains(&seconds) {
+                    assert!(
+                        (character.position().z - BOX_M).abs() < CLOSE_M,
+                        "on the top at 0.4 s: {:?}",
+                        character.position()
+                    );
+                }
+            }
+            assert!(character.position().x > 1.0, "{:?}", character.position());
+            assert!((character.position().z - BOX_M).abs() < CLOSE, "on the box");
+            assert!(character.is_grounded());
+        }
+        // A box too high for it: the jump is a plain jump.
+        let mut character = Character::new(origin());
+        let tall = BoxAhead(JUMP_STEP_UP_TO_M + CLOSE);
+        while character.position().x < 1.0 - JUMP_STEP_UP_REACH_M + CLOSE {
+            character.step(input(0, 1), &tall, SEA);
+        }
+        character.step(keyed(0, 1, |keys| keys.jump = true), &tall, SEA);
+        assert!(!character.is_stepping_up() && character.is_jumping());
+    }
+
+    #[test]
+    fn a_jump_pressed_in_a_dodge_does_not_start_with_keyboard_and_controller() {
+        for (dodge_keys, jump_keys) in devices(1, 0, |keys| keys.dodge = true)
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            character.step(dodge_keys, &Flat, SEA);
+            assert!(character.is_dodging());
+            character.step(jump_keys, &Flat, SEA);
+            assert!(!character.is_jumping(), "no jump in the roll");
+            for _ in 0..SETTLE {
+                character.step(jump_keys, &Flat, SEA);
+            }
+            assert!(
+                character.position().z.abs() < CLOSE && !character.is_jumping(),
+                "the key held from the roll is no new press"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sprint_landing_ends_when_the_keys_let_go() {
+        let mut character = Character::new(origin());
+        settle(&mut character, input(1, 0));
+        let jump = keyed(1, 0, |keys| keys.jump = true);
+        character.step(jump, &Flat, SEA);
+        jump_to_landing(&mut character, jump);
+        character.step(input(1, 0), &Flat, SEA);
+        let landing_mps = speed(&character);
+        character.step(input(0, 0), &Flat, SEA);
+        assert!(
+            (speed(&character) - (landing_mps - DECELERATION_MPS2 * DT)).abs() < CLOSE,
+            "the keys' stop takes over: {}",
+            speed(&character)
+        );
+        for _ in 0..SETTLE {
+            character.step(input(0, 0), &Flat, SEA);
+        }
+        assert!(character.is_resting());
     }
 
     #[test]

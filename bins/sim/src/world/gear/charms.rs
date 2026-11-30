@@ -13,6 +13,7 @@ use nw_content::starter::StarterKits;
 use nw_messages::item_calls::{LOCATION_BAG, LOCATION_PAPERDOLL_SLOT};
 use nw_messages::wire::RAW_ID_LEN;
 
+use super::ItemReason;
 use super::{Gear, Stack};
 
 /// An instance id that names no stack: the reference names it by its place alone (every
@@ -145,7 +146,7 @@ impl Gear {
             .perks
             .pick(&bucket, &item_id, &row.classes, &held, below)
             .ok_or(CharmRefusal::NoFittingPerk)?;
-        if !self.take_from_slot(charm_slot, 1) {
+        if !self.take_from_slot(charm_slot, 1, ItemReason::Use) {
             return Err(CharmRefusal::NoCharm);
         }
         perks[index].clone_from(&perk_id);
@@ -230,7 +231,7 @@ mod tests {
     fn gear_with_gems(perks: &[&str]) -> (Gear, StarterKits, u32) {
         let kits = kits_with(&[(GEM, "Resource")]);
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert!(gear.add(kits.item(GEM).expect("gem"), GEMS));
+        assert!(gear.add(kits.item(GEM).expect("gem"), GEMS, ItemReason::GmGive));
         let sword = gear
             .worn
             .iter_mut()

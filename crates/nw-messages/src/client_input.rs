@@ -1102,6 +1102,41 @@ pub struct SlayerInput {
     pub second_sequence: u64,
 }
 
+/// A key of the action slots that a frame record presses, holds or lets go besides its
+/// movement ([`InputRecord::with_key`]): the keys the input helpers of one record set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKey {
+    /// The attack key goes down in this record.
+    AttackPress,
+    /// The attack key is held in this record.
+    AttackHeld,
+    /// The attack key comes up in this record.
+    AttackRelease,
+    /// The block key is held.
+    Block,
+    /// The summon mount key is pressed.
+    SummonMount,
+    /// The fishing key is pressed.
+    FishingToggle,
+    /// The jump key is held (with the keyboard's or the pad's walk).
+    Jump,
+}
+
+impl FrameKey {
+    /// The slot value and bit of the key.
+    const fn slot(self) -> (usize, u32) {
+        match self {
+            Self::AttackPress => (ATTACK_PRESS_VALUE, ATTACK_PRESS_BIT),
+            Self::AttackHeld => ATTACK_HELD_KEY,
+            Self::AttackRelease => (ATTACK_RELEASE_VALUE, ATTACK_RELEASE_BIT),
+            Self::Block => (BLOCK_SLOT_VALUE, BLOCK_SLOT_BIT),
+            Self::SummonMount => SUMMON_MOUNT_KEY,
+            Self::FishingToggle => FISHING_TOGGLE_KEY,
+            Self::Jump => JUMP_KEY,
+        }
+    }
+}
+
 /// How one frame record of a walking client moves the player ([`InputRecord::frame`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FrameMove {
@@ -1155,6 +1190,16 @@ impl InputRecord {
             slots,
             ..Self::default()
         }
+    }
+
+    /// This frame record with `key` set in its action slots as well.
+    #[must_use]
+    pub fn with_key(mut self, key: FrameKey) -> Self {
+        let (value, bit) = key.slot();
+        if let Some(slot) = self.slots.values.get_mut(value) {
+            *slot |= 1 << bit;
+        }
+        self
     }
 }
 
@@ -1888,6 +1933,39 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// A frame record with a key keeps its movement and reads the key back as the server reads
+    /// it, after an encode and a decode.
+    #[test]
+    fn a_frame_record_with_a_key_reads_back_its_key_and_its_walk() {
+        let camera = InputPosition::from_metres(100.0, 200.0, 50.0).expect("camera");
+        let walk = FrameMove::Keys(MoveKeys {
+            forward: true,
+            ..MoveKeys::default()
+        });
+        type ReadsKey = fn(&InputRecord) -> bool;
+        let checks: [(FrameKey, ReadsKey); 7] = [
+            (FrameKey::Jump, |record| record.move_keys().jump),
+            (FrameKey::AttackPress, InputRecord::attack_pressed),
+            (FrameKey::AttackHeld, InputRecord::attack_held),
+            (FrameKey::AttackRelease, InputRecord::attack_released),
+            (FrameKey::Block, InputRecord::blocking),
+            (FrameKey::SummonMount, InputRecord::summon_mount_pressed),
+            (FrameKey::FishingToggle, InputRecord::fishing_toggle_pressed),
+        ];
+        for (key, read) in checks {
+            let record = InputRecord::frame(7, 0.033, [0.5, 0.1], camera, walk).with_key(key);
+            let input = ClientInputMsg {
+                records: vec![record],
+                ..ClientInputMsg::default()
+            };
+            let back = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
+            let record = &back.records[0];
+            assert!(read(record), "{key:?}");
+            assert!(record.move_keys().forward, "{key:?} keeps the walk");
+            assert_eq!(record.u16_after_mask, 7);
+        }
+    }
 
     /// A weapon key is its `Use_MainHandSlot_N` input; the dialogue choice that shares the
     /// second key's default binding (`dialogueOption2`, input 205) switches no weapon.

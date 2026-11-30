@@ -30,6 +30,7 @@ use nw_messages::{
     BundleMember, ContainerState, FullList, InteractState, InteractionRequest, MemberState,
 };
 
+use super::gear::ItemReason;
 use super::siege_structures::{NO_INTERACTORS, StructureRun};
 use super::turrets::{USE_ACCEPTED, USE_REFUSED};
 use super::war_fight::{WarFight, replace_member};
@@ -335,7 +336,7 @@ impl SimWorld {
                             player
                                 .gear
                                 .as_mut()
-                                .is_some_and(|gear| gear.add(&item, taken))
+                                .is_some_and(|gear| gear.add(&item, taken, ItemReason::Pvp))
                         })
                 });
             if !moved {

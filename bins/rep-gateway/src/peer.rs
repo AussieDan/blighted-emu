@@ -111,13 +111,22 @@ pub enum PeerError {
     },
 }
 
+/// The reason name of a datagram or message that did not read.
+const MALFORMED: &str = "malformed";
+
 impl PeerError {
+    /// Whether a datagram or message of the client did not read: a fault of the client (or of
+    /// this reader), unlike the noise before a handshake.
+    pub fn is_malformed(&self) -> bool {
+        self.reason() == MALFORMED
+    }
+
     /// A short name for logs and metrics.
     pub const fn reason(&self) -> &'static str {
         match self {
             Self::Dtls(_) => "dtls",
             Self::Carrier(_) | Self::Framing(_) | Self::Envelope(_) | Self::Registration(_) => {
-                "malformed"
+                MALFORMED
             }
             Self::Random(_) => "random",
             Self::RegistrationTimeout => "registration_timeout",
@@ -565,6 +574,14 @@ mod tests {
             RepEvent::Registered(response) => Some(response.uint32_at_0x8),
             _ => None,
         })
+    }
+
+    /// A datagram that does not read is a client fault; a silent link is not.
+    #[test]
+    fn a_datagram_that_does_not_read_is_malformed() {
+        assert!(PeerError::Carrier(nw_carrier::CarrierError::BadCompression).is_malformed());
+        assert!(!PeerError::Silent.is_malformed());
+        assert!(!PeerError::TooManyDatagrams.is_malformed());
     }
 
     #[test]

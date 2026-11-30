@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The doors of the open world's world events (door study 2026-11-12, [`nw_messages::door`]),
-//! checked against the content files: each runs as an open world encounter
-//! ([`super::dungeon_script`]), shows its root ([`super::encounter_roots`]) and spawns its door
-//! objects as encounter objects. Nothing here runs in the sim: it is the tests of that chain.
+//! The doors and objects of the open world's world events (door study 2026-11-12,
+//! [`nw_messages::door`]), checked against the content files: each runs as an open world
+//! encounter ([`super::dungeon_script`]), shows its root ([`super::encounter_roots`]) and spawns
+//! its door objects and supplies as encounter objects. Nothing here runs in the sim: it is the
+//! tests of that chain.
+//!
+//! **The Preiddeu Farms defence** ("Sneed's Revenge", `Enc_WorldEvent_LakesideFarm_LostAttack`;
+//! a shared retail capture of the event, record time 1781615888 s on, two runs): a player
+//! unloads the cart, `Wave 01 - Defend Three Destructible Supplies` spawns its three supplies
+//! (21.296 s, 575.492 s), its sub waves' Lost go for them and break them, and the wave fails
+//! when the third one goes (741.585 s); it is survived at its 180 s while one stands, and
+//! Farmer Sneed's death takes the whole ones down (206.589 s). The supplies' states are in
+//! [`super::encounter_roots`].
 //!
 //! **The holdout** (Observed, retail `99a_msq_01b_learnsoulwardens`; the slice
 //! `slices/pois/ancient/design/holdout/enc_worldevent_holdout_setup`): the spawn group
@@ -163,35 +172,346 @@ mod tests {
     /// Height steps within which a height is retail's.
     const HEIGHT_STEPS: u16 = 2;
 
-    /// The test sim: the guardians stand, the encounter objects are the table's.
+    /// The Preiddeu Farms defence on its real content (`--features local-data`).
+    #[cfg(feature = "local-data")]
+    mod lakeside {
+        use super::*;
+
+        /// A supply's position component (Observed).
+        const SUPPLY_POSITION_COMPONENT: u64 = 3;
+
+        /// The Preiddeu Farms defence ("Sneed's Revenge"; findings in the module text): its
+        /// encounter, the asset of its cart, its supplies' wave and the retail places of its three
+        /// supplies, of the first sub wave's risen and of Farmer Sneed (the shared retail capture,
+        /// 21.296 s, 31 s and 202.340 s).
+        const LAKESIDE: &str = "Enc_WorldEvent_LakesideFarm_LostAttack_Spawngroup";
+        const CART: &str = "4ea39ed7ca735506a1b3ceac7d7e5a6c";
+        const SUPPLIES_WAVE: &str = "Wave 01 - Defend Three Destructible Supplies";
+        const SUPPLY_PLACES: [[f32; 2]; 3] = [
+            [7575.751, 2_967.514_2],
+            [7591.327, 2_976.619_4],
+            [7614.606, 2_980.495_8],
+        ];
+        const FIRST_RISEN_AT: [f32; 2] = [7540.0, 2996.0];
+        const SNEED_AT: [f32; 2] = [7622.302, 2986.004];
+        /// The first sub wave's Lost come 10 s after the wave's start (Observed: 31 s).
+        const FIRST_LOST_MS: u64 = 10_000;
+        /// The wave's time (180 s) and Sneed's delay after it (1 s).
+        const SUPPLIES_WAVE_MS: u64 = 181_000;
+        /// A broken supply's delayed event (Observed: 3 s).
+        const SUPPLY_BREAK_MS: u64 = 3_000;
+        /// A Lost's hit on a supply (Observed: 210.463).
+        const LOST_HIT: u32 = 210;
+
+        /// The real Preiddeu Farms defence on the test host in its supplies' wave.
+        struct Lakeside {
+            run: DungeonRun,
+            /// The host with the real objects table.
+            host: Holdout,
+            roots: EncounterRoots,
+            /// The encounter's place, where the test player stands.
+            farm: Position,
+            /// When the wave started.
+            wave_ms: u64,
+            /// The wave's stage.
+            wave: usize,
+        }
+
+        impl Lakeside {
+            /// Ticks it from `from_ms` to `to_ms`.
+            fn run(&mut self, from_ms: u64, to_ms: u64) {
+                let view = view_at(self.farm);
+                run_until(
+                    &mut self.run,
+                    &mut self.host,
+                    &mut self.roots,
+                    &view,
+                    (from_ms, to_ms),
+                );
+            }
+
+            /// The client status of the supplies' wave.
+            fn wave_status(&self) -> u32 {
+                let (_, stages) = self.run.client_status(0).expect("status");
+                stages[self.wave]
+            }
+        }
+
+        /// The real Preiddeu Farms defence up to its supplies' wave: a player unloads its cart.
+        fn lakeside_wave() -> Lakeside {
+            use crate::world::encounter_roots::tests::SUPPLY_SLICE;
+            let layout = repo_layout();
+            let scripts = DungeonScripts::load(&layout).expect("scripts");
+            let encounter = scripts
+                .game_mode(OPEN_WORLD_LEVEL)
+                .expect("open world")
+                .encounters
+                .iter()
+                .find(|encounter| encounter.name == LAKESIDE)
+                .expect("the Preiddeu Farms defence")
+                .clone();
+            let objects_table = TownProps::load(&layout, ENCOUNTER_OBJECTS).expect("objects table");
+            let objects = EncounterObjects::build(&objects_table);
+            assert!(
+                objects.is_kind(SUPPLY_SLICE),
+                "the supplies are start objects"
+            );
+            let [x, y, z] = encounter.position;
+            let farm = Position { x, y, z };
+            let wave = encounter
+                .stages
+                .iter()
+                .position(|stage| stage.name == SUPPLIES_WAVE)
+                .expect("the supplies' wave");
+            let script = LevelScript {
+                level: OPEN_WORLD_LEVEL.to_owned(),
+                encounters: vec![encounter],
+                ..LevelScript::default()
+            };
+            let mut run = DungeonRun::of_open_world(script, RULES, &|slice| objects.is_kind(slice));
+            let mut host = Holdout::new(objects);
+            let mut roots = EncounterRoots::default();
+            let view = view_at(farm);
+            run_until(&mut run, &mut host, &mut roots, &view, (T0, T0 + TICK_MS));
+            let carts = objects_of(&host.objects, CART, farm);
+            assert_eq!(carts.len(), 1, "the cart stands");
+            // A player unloads the cart.
+            let unloaded_ms = T0 + 2 * TICK_MS;
+            host.objects.gathered(carts[0].0, unloaded_ms);
+            run_until(
+                &mut run,
+                &mut host,
+                &mut roots,
+                &view,
+                (unloaded_ms, unloaded_ms + TICK_MS),
+            );
+            Lakeside {
+                run,
+                host,
+                roots,
+                farm,
+                wave_ms: unloaded_ms + TICK_MS,
+                wave,
+            }
+        }
+
+        /// The standing supplies near `farm`, in the order of [`SUPPLY_PLACES`].
+        fn supplies(host: &Holdout, farm: Position) -> Vec<u64> {
+            use crate::world::encounter_roots::tests::SUPPLY_ASSET;
+            let mut found: Vec<(usize, u64)> = objects_of(&host.objects, SUPPLY_ASSET, farm)
+                .into_iter()
+                .map(|(number, group)| {
+                    let (x, y, _, _) = place_of(&group, SUPPLY_POSITION_COMPONENT);
+                    let index = SUPPLY_PLACES
+                        .iter()
+                        .position(|[px, py]| (x - px).abs() < PLACE_M && (y - py).abs() < PLACE_M)
+                        .unwrap_or_else(|| panic!("a supply at a retail place: {x} {y}"));
+                    (index, number)
+                })
+                .collect();
+            found.sort_unstable();
+            found.into_iter().map(|(_, number)| number).collect()
+        }
+
+        /// The mobs of the test host that spawned at `at`.
+        fn mobs_at(host: &Holdout, at: [f32; 2]) -> Vec<u64> {
+            host.places
+                .iter()
+                .filter(|(mob, place)| {
+                    host.mobs.contains_key(mob)
+                        && (place.x - at[0]).abs() < PLACE_M
+                        && (place.y - at[1]).abs() < PLACE_M
+                })
+                .map(|(mob, _)| *mob)
+                .collect()
+        }
+
+        /// The real Preiddeu Farms defence: its three supplies stand at their retail places with
+        /// their retail vitals when the wave starts, the first sub wave's Lost go for the nearest
+        /// supply, and the wave holds while one stands. The third one's break does not fail it at
+        /// once: it fails when that supply goes, after its delayed event (Observed: the third
+        /// supply at 0 at 738.582 s, its stop and the manager's failed status at 741.585 s), and the
+        /// encounter starts again with its cart, with no Farmer Sneed.
+        #[test]
+        fn the_real_preiddeu_farms_supplies_draw_the_lost_and_fail_their_wave_when_all_three_go() {
+            use crate::world::encounter_roots::tests::{SUPPLY_HEALTH, SUPPLY_LEVEL};
+            let mut lakeside = lakeside_wave();
+            let (farm, wave_ms) = (lakeside.farm, lakeside.wave_ms);
+            assert_eq!(lakeside.wave_status(), STATUS_IN_PROGRESS);
+            let supplies = supplies(&lakeside.host, farm);
+            assert_eq!(supplies.len(), SUPPLY_PLACES.len(), "three supplies");
+            for supply in &supplies {
+                let objects = &lakeside.host.objects;
+                assert_eq!(objects.defended_health(*supply), Some(SUPPLY_HEALTH));
+                assert_eq!(objects.defended_level(*supply), Some(SUPPLY_LEVEL));
+            }
+            let lost_ms = wave_ms + FIRST_LOST_MS + TICK_MS;
+            lakeside.run(wave_ms, lost_ms);
+            let first_lost = mobs_at(&lakeside.host, FIRST_RISEN_AT);
+            assert!(!first_lost.is_empty(), "the first sub wave's risen came");
+            for mob in &first_lost {
+                assert_eq!(
+                    lakeside.host.aimed.get(mob),
+                    Some(&Some(supplies[0])),
+                    "a risen goes for the nearest supply"
+                );
+            }
+            // A Lost's hit; then the first two break and go: the wave holds.
+            let objects = &mut lakeside.host.objects;
+            assert!(objects.hurt(supplies[0], LOST_HIT, lost_ms));
+            assert_eq!(
+                objects.defended_health(supplies[0]),
+                Some(SUPPLY_HEALTH - LOST_HIT)
+            );
+            for supply in &supplies[..2] {
+                assert!(objects.hurt(*supply, SUPPLY_HEALTH, lost_ms));
+            }
+            let gone_ms = lost_ms + SUPPLY_BREAK_MS + 2 * TICK_MS;
+            lakeside.run(lost_ms, gone_ms);
+            assert!(
+                supplies[..2]
+                    .iter()
+                    .all(|supply| !lakeside.host.objects.stands(*supply))
+            );
+            assert_eq!(lakeside.wave_status(), STATUS_IN_PROGRESS, "one stands");
+            for mob in &first_lost {
+                assert_eq!(
+                    lakeside.host.aimed.get(mob),
+                    Some(&Some(supplies[2])),
+                    "the last one"
+                );
+            }
+            // The third breaks: the wave runs on for its delay, then fails as it goes.
+            assert!(
+                lakeside
+                    .host
+                    .objects
+                    .hurt(supplies[2], SUPPLY_HEALTH, gone_ms)
+            );
+            let delay_end_ms = gone_ms + SUPPLY_BREAK_MS - TICK_MS;
+            lakeside.run(gone_ms, delay_end_ms);
+            assert!(lakeside.host.objects.stands(supplies[2]));
+            assert_eq!(lakeside.wave_status(), STATUS_IN_PROGRESS);
+            lakeside.run(delay_end_ms, delay_end_ms + 3 * TICK_MS);
+            assert!(!lakeside.host.objects.stands(supplies[2]));
+            assert!(
+                lakeside.host.mobs.is_empty(),
+                "the failed encounter took its Lost"
+            );
+            assert_eq!(
+                objects_of(&lakeside.host.objects, CART, farm).len(),
+                1,
+                "it starts again with its cart"
+            );
+        }
+
+        /// The real Preiddeu Farms defence with two supplies lost: the wave is survived at its
+        /// 180 s, Farmer Sneed comes, and his death breaks the whole supply, which goes 3 s later
+        /// (Observed: 206.589 to 209.623 s).
+        #[test]
+        fn the_real_preiddeu_farms_wave_holds_with_one_supply_and_sneed_s_death_breaks_it() {
+            let mut lakeside = lakeside_wave();
+            let (farm, wave_ms) = (lakeside.farm, lakeside.wave_ms);
+            let supplies = supplies(&lakeside.host, farm);
+            for supply in &supplies[..2] {
+                assert!(lakeside.host.objects.hurt(*supply, u32::MAX, wave_ms));
+            }
+            let sneed_ms = wave_ms + SUPPLIES_WAVE_MS + TICK_MS;
+            lakeside.run(wave_ms, sneed_ms);
+            let sneed = mobs_at(&lakeside.host, SNEED_AT);
+            assert_eq!(sneed.len(), 1, "Farmer Sneed came");
+            assert!(
+                lakeside.host.objects.defended_place(supplies[2]).is_some(),
+                "whole"
+            );
+            // The player kills Sneed.
+            lakeside.host.mobs.insert(sneed[0], 0);
+            let killed_ms = sneed_ms + 2 * TICK_MS;
+            lakeside.run(sneed_ms, killed_ms);
+            let objects = &lakeside.host.objects;
+            assert_eq!(objects.defended_health(supplies[2]), Some(0), "broken");
+            assert!(objects.stands(supplies[2]));
+            lakeside.run(killed_ms, killed_ms + SUPPLY_BREAK_MS + 2 * TICK_MS);
+            assert!(
+                !lakeside.host.objects.stands(supplies[2]),
+                "gone after its delay"
+            );
+        }
+    }
+
+    /// The test sim: the mobs stand where they spawn, the encounter objects are the table's.
     struct Holdout {
         objects: EncounterObjects,
         mobs: HashMap<u64, u32>,
         next_mob: u64,
+        /// Where each mob spawned.
+        places: HashMap<u64, Position>,
+        /// The attack objective each mob took last ([`ScriptHost::aim`]).
+        aimed: HashMap<u64, Option<u64>>,
+        /// The time of the tick.
+        now_ms: u64,
+    }
+
+    impl Holdout {
+        fn new(objects: EncounterObjects) -> Self {
+            Self {
+                objects,
+                mobs: HashMap::new(),
+                next_mob: 0,
+                places: HashMap::new(),
+                aimed: HashMap::new(),
+                now_ms: 0,
+            }
+        }
     }
 
     impl ScriptHost for Holdout {
         fn spawn(
             &mut self,
             _mob: &TargetMob,
-            _at: [f32; 3],
+            [x, y, z]: [f32; 3],
             _waypoints: Option<&PatrolPath>,
         ) -> Option<u64> {
             self.next_mob += 1;
             self.mobs.insert(self.next_mob, MOB_HEALTH);
+            self.places.insert(self.next_mob, Position { x, y, z });
             Some(self.next_mob)
         }
 
-        fn spawn_object(&mut self, slice: &str, at: [f32; 3], yaw_deg: f32) -> Option<u64> {
+        fn spawn_object(
+            &mut self,
+            (slice, _): (&str, Option<[u8; nw_world::slice_data::GUID_LEN]>),
+            at: [f32; 3],
+            yaw_deg: f32,
+        ) -> Option<u64> {
             self.objects.spawn(slice, at, yaw_deg)
+        }
+
+        fn is_start_object(&self, slice: &str) -> bool {
+            self.objects.is_kind(slice)
         }
 
         fn remove(&mut self, entity: u64) {
             if EncounterObjects::is_object(entity) {
-                self.objects.remove(entity);
+                self.objects.take_down(entity, self.now_ms);
             } else {
                 self.mobs.remove(&entity);
             }
+        }
+
+        fn defended_place(&self, entity: u64) -> Option<Position> {
+            self.objects.defended_place(entity)
+        }
+
+        fn aim(&mut self, mob: u64, objectives: &[(u64, Position)]) {
+            let Some(at) = self.places.get(&mob).copied() else {
+                return;
+            };
+            let nearest = objectives
+                .iter()
+                .min_by(|(_, a), (_, b)| a.distance(at).total_cmp(&b.distance(at)))
+                .map(|(object, _)| *object);
+            self.aimed.insert(mob, nearest);
         }
 
         // The holdout has no hazard objects: no player takes an area effect here.
@@ -333,7 +653,8 @@ mod tests {
     ) {
         let mut now = from_ms;
         while now <= to_ms {
-            host.objects.tick(now);
+            host.now_ms = now;
+            host.objects.tick(now, now);
             run.tick(host, view, &[true], now);
             if let Some((manager, stages)) = run.client_status(0) {
                 roots.set(0, true, manager, &stages);
@@ -374,11 +695,7 @@ mod tests {
             ..LevelScript::default()
         };
         let mut run = DungeonRun::of_open_world(script, RULES, &|slice| objects.is_kind(slice));
-        let mut host = Holdout {
-            objects,
-            mobs: HashMap::new(),
-            next_mob: 0,
-        };
+        let mut host = Holdout::new(objects);
         let door_at = Position {
             x: DOOR_X,
             y: DOOR_Y,
@@ -511,6 +828,10 @@ mod tests {
             (done_ms + TICK_MS, done_ms + RESPAWN_MS + TICK_MS),
         );
         assert!(!host.objects.stands(*door), "the door goes at the respawn");
+        assert!(
+            host.aimed.is_empty(),
+            "the holdout's guardians have no structure to attack"
+        );
     }
 
     /// The siren's retail task tree (`Playthrough_Part_18` 4870.045 to 5403.609 s): tasks
@@ -550,11 +871,7 @@ mod tests {
             ..LevelScript::default()
         };
         let mut run = DungeonRun::of_open_world(script, RULES, &|_| false);
-        let mut host = Holdout {
-            objects: EncounterObjects::default(),
-            mobs: HashMap::new(),
-            next_mob: 0,
-        };
+        let mut host = Holdout::new(EncounterObjects::default());
         let at = Position {
             x: SIREN_X,
             y: SIREN_Y,

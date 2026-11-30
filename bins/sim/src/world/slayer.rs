@@ -30,7 +30,7 @@ use nw_messages::{
 };
 use nw_sim_core::{Intent, Posture};
 
-use super::attack::counter_is_newer;
+use super::attack::{ONE_RECORD_SHARE, counter_is_newer, record_share};
 
 /// The value of a slot's state, sequence or marker that clears it (retail `19=00 21=00 48=00`).
 const CLEARED_SLOT: u64 = 0;
@@ -46,6 +46,9 @@ const ATTACK_RUN_RECORDS: u16 = 34;
 /// Input records from the last start of a first-slot chain to its end (Observed: retail's
 /// `48=0` came 932 ms, 28 records, after the last attack start at the median).
 const CHAIN_END_RECORDS: u16 = 28;
+/// How much less than its records an attack's hold may be in time, in
+/// [`super::attack::record_share`] units: half a 30 Hz record ([`SlayerTrack::reaches_hold`]).
+const HOLD_SHORT_SHARE: u64 = 500;
 /// The landing's slayer state (`13=0c`; Observed, 2026-11-17 study: the land followed 91 % of
 /// 13,882 retail falls and 79 % of 23,473 jumps).
 const LAND_STATE: u64 = 0x0c;
@@ -1604,6 +1607,9 @@ pub(super) struct SlayerTrack {
     /// The attack that plays (the server's last start or the client's last action), and the
     /// record that started it.
     running: Option<(RunningAttack, u16)>,
+    /// The frame time of the records since the start of [`SlayerTrack::running`], in
+    /// [`record_share`] units: its hold counts it ([`SlayerTrack::reaches_hold`]).
+    running_share: u64,
     /// The server opened the chain that runs with its marker (child 48) set; the chain's end
     /// clears it.
     chain_marked: bool,
@@ -1770,6 +1776,9 @@ impl SlayerTrack {
     /// the right-click and the draw change the upper slots.
     pub(super) fn record(&mut self, record: SlayerRecord, table: &PlayerSequences) {
         self.newest_frame_s = record.frame_s;
+        self.running_share = self
+            .running_share
+            .saturating_add(u64::from(record_share(record.frame_s)));
         self.newest_counter = record.counter;
         self.sequence_s += record.frame_s;
         self.upper_seconds.advance(record.frame_s);
@@ -2036,6 +2045,7 @@ impl SlayerTrack {
             // client names is none: the move goes on after it (live 2026-11-20: a controller
             // player's named stand held the move back as an attack for 1.1 s).
             self.running = Some((first_slot(input.sequence), record.counter));
+            self.running_share = 0;
             self.chain_state = Some(u64::from(input.state));
             match table.follow_up(input.sequence) {
                 Some(follow_up) if follow_up.at_release && !record.attack.released => {
@@ -2753,14 +2763,36 @@ impl SlayerTrack {
         // A hold follows the attack that started last, however long it runs: retail's great
         // sword started its second charged attack 60 records into the hold.
         if self.attack_down
-            && let Some((attack, started)) = self.running
+            && let Some((attack, _)) = self.running
             && let Some((next, records)) = stance.and_then(|stance| stance.hold_after(attack))
-            && counter.wrapping_sub(started) == records
+            && self.reaches_hold(record.frame_s, records)
         {
             self.press = None;
             return self.start_attack(next, counter, None);
         }
         None
+    }
+
+    /// Whether the newest record, of frame time `frame_s`, reaches the hold of `records` 30 Hz
+    /// records after the start of the attack that runs: the first record whose frame time since
+    /// that start passes the hold less half a record ([`HOLD_SHORT_SHARE`]). At 30 Hz that is
+    /// the record `records` after the start, as the table's mine counted; a throttled client's
+    /// 50 ms records reach it by the time.
+    ///
+    /// Observed (heavy hold study 2026-11-29, 1,220 retail ledgers): the hold `39` after the
+    /// press start `9840` came 19 records after it in 1,848 holds of 30 Hz records (633 ms) and
+    /// 13 after it in all 38 holds of 20 Hz records (650 ms; 12 records are 600 ms); after the
+    /// light `37` it came 14 records after it in 260 holds of 30 Hz records (467 ms) and 9 after
+    /// it in 6 of 9 holds of 20 Hz records (450 ms; Unknown: the 3 at 14 records). Ours counted
+    /// the records: a 20 Hz client's charge came 950 ms into the hold, and its heavy attacks
+    /// stopped.
+    fn reaches_hold(&self, frame_s: f32, records: u16) -> bool {
+        let hold =
+            (u64::from(records) * u64::from(ONE_RECORD_SHARE)).saturating_sub(HOLD_SHORT_SHARE);
+        let before = self
+            .running_share
+            .saturating_sub(u64::from(record_share(frame_s)));
+        before < hold && hold <= self.running_share
     }
 
     /// Ends the attack that runs, in record `counter`, when no start followed it. A first-slot
@@ -2812,6 +2844,7 @@ impl SlayerTrack {
         press: Option<AttackPress>,
     ) -> Option<Pending> {
         self.running = Some((attack, counter));
+        self.running_share = 0;
         let change = match (attack.slot, press) {
             (AttackSlot::First, Some(press)) => SlotsChange {
                 marker: Some(self.press_marker(press.marker)),
@@ -4852,6 +4885,44 @@ pub(crate) mod tests {
             .state
             .expect("the charge");
         assert_eq!(charge.sequence, CHARGE);
+    }
+
+    /// Heavy hold study 2026-11-29: retail starts the hold by its time; a throttled client's
+    /// records are 50 ms, and its hold of 19 records at 30 Hz came 13 records after the press.
+    #[test]
+    fn a_throttled_client_s_hold_starts_the_charge_by_its_time_with_keyboard_and_controller() {
+        const THROTTLED_FRAME_S: f32 = 0.05;
+        /// The records of 50 ms that pass the 19-record hold less half a record (616 ms).
+        const THROTTLED_HOLD_RECORDS: u16 = 13;
+        let table = table();
+        let still = Intent::default();
+        let throttled = |counter, attack| SlayerRecord {
+            frame_s: THROTTLED_FRAME_S,
+            ..keyed(counter, still, attack, GREATSWORD)
+        };
+        for (press, held) in [(PRESS, HELD), (PAD_HOLD, PAD_HOLD)] {
+            let mut track = spawned();
+            track.record(throttled(100, press), &table);
+            let started = own_state(&mut track, 100).state.expect("the press start");
+            assert_eq!(started.sequence, PRESS_START);
+            while own_state(&mut track, 100).state.is_some() {}
+            for counter in 101..100 + THROTTLED_HOLD_RECORDS {
+                track.record(throttled(counter, held), &table);
+            }
+            assert_eq!(
+                own_state(&mut track, 100 + THROTTLED_HOLD_RECORDS - 1).state,
+                None,
+                "600 ms: no charge yet"
+            );
+            track.record(throttled(100 + THROTTLED_HOLD_RECORDS, held), &table);
+            let charge = own_state(&mut track, 100 + THROTTLED_HOLD_RECORDS)
+                .state
+                .expect("the charge at 650 ms");
+            assert_eq!(
+                (charge.started, charge.sequence),
+                (Some(100 + THROTTLED_HOLD_RECORDS), CHARGE)
+            );
+        }
     }
 
     /// Live 2026-11-17: a controller player's block button set the attack press bit in its block

@@ -54,7 +54,7 @@ use nw_messages::seasons::{
 };
 use nw_sim_core::Dice;
 
-use super::gear::unix_ns;
+use super::gear::{ItemReason, unix_ns};
 use super::status_effects::GainKind;
 use super::tradeskill::ONE_FIRING;
 use super::{Player, SimWorld, Vitals};
@@ -884,7 +884,12 @@ impl SimWorld {
             );
         }
         if let Some(item) = item {
-            self.give_loot(number, vec![(item, ONE_ITEM)], self.last_now_ms);
+            self.give_loot(
+                number,
+                vec![(item, ONE_ITEM)],
+                ItemReason::GameEvent,
+                self.last_now_ms,
+            );
         }
         if matches!(call, SeasonsCall::Redeem { .. }) {
             let shown = self

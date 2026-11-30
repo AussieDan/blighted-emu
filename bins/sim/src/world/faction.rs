@@ -445,6 +445,7 @@ mod tests {
     use crate::player_content::{ObjectiveRow, QuestBook};
     use crate::trading_post::{Settlement, Settlements};
     use crate::world::QuestRefusal;
+    use crate::world::gear::ItemReason;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
 
     const PLAYER: u64 = 1;
@@ -850,10 +851,10 @@ mod tests {
         let cursed_coin_slot = {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let mut gear = crate::world::gear::tests::gear_with_staff();
-            assert!(gear.add(&item(COIN), COINS_HELD));
-            assert!(gear.add(&item(CURSED_COIN), CURSED_COINS));
-            assert!(gear.add(&item(KEEP), 1));
-            assert!(gear.add(&item(CURSED_HIDE), CURSED_HIDES));
+            assert!(gear.add(&item(COIN), COINS_HELD, ItemReason::GmGive));
+            assert!(gear.add(&item(CURSED_COIN), CURSED_COINS, ItemReason::GmGive));
+            assert!(gear.add(&item(KEEP), 1, ItemReason::GmGive));
+            assert!(gear.add(&item(CURSED_HIDE), CURSED_HIDES, ItemReason::GmGive));
             let slot = slot_of(&gear, CURSED_COIN);
             player.gear = Some(gear);
             player.territories = vec![FFA_AREA];

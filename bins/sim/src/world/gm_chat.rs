@@ -109,7 +109,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 32] = [
+const VERBS: [Verb; 34] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -301,6 +301,19 @@ const VERBS: [Verb; 32] = [
         },
     },
     Verb {
+        name: "questreset",
+        usage: "!questreset <objective id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Change {
+                target,
+                change: Change::ResetQuest {
+                    objective: words[0].to_owned(),
+                },
+            })
+        },
+    },
+    Verb {
         name: "queststate",
         usage: "!queststate <objective id> [player]",
         read: |words| {
@@ -470,6 +483,17 @@ const VERBS: [Verb; 32] = [
             _ => None,
         },
     },
+    Verb {
+        name: "schedule",
+        usage: "!schedule <schedule id> <hours>",
+        read: |words| match words {
+            [schedule, hours] => Some(Command::Schedule {
+                schedule: (*schedule).to_owned(),
+                hours: number::<u64>(hours)?,
+            }),
+            _ => None,
+        },
+    },
 ];
 
 /// What `!war` asks for ([`super::wars`]).
@@ -571,6 +595,12 @@ enum Command {
     Time {
         set: Option<(u64, u64)>,
     },
+    /// A game data schedule is open on this sim for so many hours from now; 0 takes the game
+    /// master's opening back ([`super::schedule_gate`]).
+    Schedule {
+        schedule: String,
+        hours: u64,
+    },
 }
 
 /// A command that changes one player: an admin action of that player.
@@ -606,6 +636,9 @@ enum Change {
     Quest {
         objective: String,
     },
+    ResetQuest {
+        objective: String,
+    },
 }
 
 impl Change {
@@ -637,6 +670,7 @@ impl Change {
             Self::Take { item } => AdminAction::TakeItem { entity, item },
             Self::GearUp => AdminAction::GearUp { entity },
             Self::Quest { objective } => AdminAction::StartQuest { entity, objective },
+            Self::ResetQuest { objective } => AdminAction::ResetQuest { entity, objective },
         }
     }
 }
@@ -881,6 +915,9 @@ impl SimWorld {
     fn quest_state_lines(&mut self, number: u64, objective: &str) -> Vec<String> {
         if let Some(mode) = super::run_plan::run_mode(objective) {
             return self.run_state_lines(number, objective, mode);
+        }
+        if let Some(name) = super::boss_plan::boss_encounter(objective) {
+            return self.boss_state_lines(number, objective, name);
         }
         if let Some(skill) = super::trade_plan::trade_skill(objective) {
             return self.trade_state_lines(number, objective, skill);
@@ -1203,6 +1240,9 @@ impl SimWorld {
                 }
             }
             Command::Time { set: None } => vec![self.time_line()],
+            Command::Schedule { schedule, hours } => {
+                vec![self.open_schedule(&schedule, hours, self.unix_now_ms())]
+            }
             Command::Time {
                 set: Some((hour, minute)),
             } => {
@@ -1447,6 +1487,19 @@ pub(super) mod tests {
                 target: Target::Named("Bob".to_owned()),
                 change: Change::Azoth(1_000),
             }))
+        );
+        assert_eq!(
+            read("!questreset 12A_MSQ_20_CollectCrown Bob"),
+            Some(Ok(Command::Change {
+                target: Target::Named("Bob".to_owned()),
+                change: Change::ResetQuest {
+                    objective: "12A_MSQ_20_CollectCrown".to_owned(),
+                },
+            }))
+        );
+        assert_eq!(
+            read("!questreset"),
+            Some(Err("Usage: !questreset <objective id> [player]".to_owned()))
         );
         assert_eq!(
             read("!mastery all 20"),
@@ -1775,6 +1828,24 @@ pub(super) mod tests {
             world.take_clock_jobs(NOW),
             Some(crate::world::day_night::ClockJob::Set { .. })
         ));
+    }
+
+    #[test]
+    fn schedule_opens_a_schedule_for_hours_and_answers_its_state() {
+        assert_eq!(
+            read("!schedule Admiral2 3"),
+            Some(Ok(Command::Schedule {
+                schedule: "Admiral2".to_owned(),
+                hours: 3
+            }))
+        );
+        let usage = Some(Err("Usage: !schedule <schedule id> <hours>".to_owned()));
+        assert_eq!(read("!schedule Admiral2"), usage);
+        assert_eq!(read("!schedule Admiral2 many"), usage);
+        let mut world = world();
+        chat(&mut world, GM, "!schedule Admiral2 3");
+        assert_eq!(answers(&mut world, GM).len(), 1, "its state");
+        assert!(world.schedule_open("admiral2", world.unix_now_ms()));
     }
 
     #[test]

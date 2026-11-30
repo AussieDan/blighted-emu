@@ -13,7 +13,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
-use super::gear::unix_ns;
+use super::gear::{ItemReason, unix_ns};
 use super::{Placement, Player, QuestRefusal, SimWorld};
 
 /// How far above a GM teleport's asked point a floor may be and still be the one it lands on
@@ -60,6 +60,15 @@ impl SimWorld {
             AdminAction::GearUp { entity } => self.gear_up(*entity),
             AdminAction::StartQuest { entity, objective } => {
                 match self.start_quest(*entity, objective, now_ms) {
+                    Ok(()) => AdminReply::Done,
+                    Err(QuestRefusal::NoPlayer) => AdminReply::NotMine,
+                    Err(refusal) => AdminReply::Failed {
+                        reason: refusal.to_string(),
+                    },
+                }
+            }
+            AdminAction::ResetQuest { entity, objective } => {
+                match self.reset_quest(*entity, objective) {
                     Ok(()) => AdminReply::Done,
                     Err(QuestRefusal::NoPlayer) => AdminReply::NotMine,
                     Err(refusal) => AdminReply::Failed {
@@ -126,6 +135,15 @@ impl SimWorld {
             .filter(|player| player.account == account)
             .map(|player| player.number)
             .collect()
+    }
+
+    /// The entity number of the player of character `character`, when it is here.
+    pub fn number_of_character(&mut self, character: uuid::Uuid) -> Option<u64> {
+        self.world
+            .query::<&Player>()
+            .iter(&self.world)
+            .find(|player| player.character == character)
+            .map(|player| player.number)
     }
 
     /// The connection of the player with entity number `entity`, when it is here.
@@ -279,7 +297,7 @@ impl SimWorld {
                 player
                     .gear
                     .as_mut()
-                    .is_some_and(|gear| gear.add(&item, quantity))
+                    .is_some_and(|gear| gear.add(&item, quantity, ItemReason::GmGive))
             });
         if given {
             AdminReply::Done
@@ -368,7 +386,7 @@ impl SimWorld {
                 player
                     .gear
                     .as_mut()
-                    .is_some_and(|gear| gear.remove(item_id, time_ns))
+                    .is_some_and(|gear| gear.remove(item_id, time_ns, ItemReason::GmGive))
             });
         if taken {
             AdminReply::Done
@@ -712,6 +730,19 @@ mod tests {
             }
         );
         assert_eq!(world.admin(&start(PLAYER + 1), NOW), AdminReply::NotMine);
+        let reset = |entity| {
+            command(AdminAction::ResetQuest {
+                entity,
+                objective: "NoSuchQuest".to_owned(),
+            })
+        };
+        assert_eq!(
+            world.admin(&reset(PLAYER), NOW),
+            AdminReply::Failed {
+                reason: QuestRefusal::NoQuest.to_string()
+            }
+        );
+        assert_eq!(world.admin(&reset(PLAYER + 1), NOW), AdminReply::NotMine);
     }
 
     #[test]

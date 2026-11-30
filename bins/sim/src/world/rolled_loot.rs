@@ -12,7 +12,7 @@ use nw_bus::ItemState;
 use nw_content::item_rolls::RolledItem;
 use nw_content::loot::DropGearScore;
 
-use super::gear::MovedStack;
+use super::gear::{ItemReason, MovedStack};
 use super::loot_bag::TakenItem;
 use super::{Player, SimWorld};
 use crate::objectives::Event;
@@ -69,7 +69,7 @@ impl SimWorld {
     }
 
     /// Player `number` gets `items`, each with its own values (`None`: a plain item), in a bag
-    /// change of sync reason `reason`, at `now_ms`: each into its bag, and its quest counts the
+    /// change of sync reason and item reason `reason`, at `now_ms`: each into its bag, and its quest counts the
     /// items that fit. What does not fit (a full bag) is not lost: it drops in a bag of dropped
     /// items at the player's feet, which it takes when it has room (Inferred: what retail does
     /// with a full bag is Unknown). Whether every item went into the bag (an item without a
@@ -78,7 +78,7 @@ impl SimWorld {
         &mut self,
         number: u64,
         items: Vec<RolledDrop>,
-        reason: u8,
+        reason: (u8, ItemReason),
         now_ms: u64,
     ) -> bool {
         let Some(entity) = self.player_by_number(number) else {

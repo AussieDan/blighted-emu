@@ -43,11 +43,13 @@ use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
 use content_tool::mob_prefabs::{
     DEFAULT_CAPTURE_ROOTS, LedgerSource, MobPrefabsError, PrefabTable, SourceList,
-    find_ledger_sources, run_workers, scan_ledger, vitals_names, worker_process, write_entries,
+    find_ledger_sources, keep_unseen, read_entries, run_workers, scan_ledger, vitals_names,
+    worker_process, write_entries,
 };
 use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
+use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::realm_pack::install::{TableOutcome, install_pack};
 use content_tool::realm_pack::make::make_pack;
@@ -67,8 +69,9 @@ use nw_content::layout::{
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
     LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
-    OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD,
-    ROADS, ROADS_LEVELS, STEPS, STORE, Step, StepLevels, StepSpec, WATER, WATER_LEVELS,
+    OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
+    QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, STEPS, STORE, Step,
+    StepLevels, StepSpec, WATER, WATER_LEVELS,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -292,6 +295,13 @@ enum Command {
         #[arg(default_values = LEVEL_DOORS_LEVELS)]
         levels: Vec<String>,
     },
+    /// Writes the quest volume file of each level: every entity with a quest trigger tag that
+    /// the level places as it loads, with its detection shape in the world, from the game paks.
+    QuestVolumes {
+        /// Levels to build.
+        #[arg(default_values = QUEST_VOLUMES_LEVELS)]
+        levels: Vec<String>,
+    },
     /// Writes the music chart file: the notes of every music sheet, from the game paks.
     MusicCharts,
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
@@ -430,7 +440,7 @@ fn print_roads(report: &RoadsReport) {
 
 fn print_collision(report: &CollisionReport, took: std::time::Duration) {
     println!(
-        "collision {}: {} placements ({} variant capitals, {} of an unknown variant, {} from region slice data of which {} without collision), {} slices, {} solid entities as the level loads (no shape named {}, query shape kind not read {}, inactive {}, mesh without physics geometry {}, mesh with physics geometry but no .rnr {}, asset missing {}), {} physics assets ({} shapes of kinds not read), {} shapes, {} bodies, {} deferred slices with {} bodies, {} quest volumes, {} placed triangles, {} file bytes, {} index bytes, {:.1} s -> {}",
+        "collision {}: {} placements ({} variant capitals, {} of an unknown variant, {} from region slice data of which {} without collision), {} slices, {} solid entities as the level loads (no shape named {}, query shape kind not read {}, inactive {}, mesh without physics geometry {}, mesh with physics geometry but no .rnr {}, asset missing {}), {} physics assets ({} shapes of kinds not read), {} shapes, {} bodies, {} deferred slices with {} bodies, {} placed triangles, {} file bytes, {} index bytes, {:.1} s -> {}",
         report.level,
         report.placements,
         report.variant_placements,
@@ -451,7 +461,6 @@ fn print_collision(report: &CollisionReport, took: std::time::Duration) {
         report.bodies,
         report.deferred_slices,
         report.deferred_bodies,
-        report.volumes,
         report.placed_triangles,
         report.file_bytes,
         report.index_bytes,
@@ -625,6 +634,13 @@ fn run_step(
                 print_level_doors(&build_level_doors(&index, &world, level, layout)?);
             }
             at_levels(LEVEL_DOORS)
+        }
+        Step::QuestVolumes => {
+            let index = paks()?;
+            for level in levels {
+                print_quest_volumes(&build_quest_volumes(&index, level, layout)?);
+            }
+            at_levels(QUEST_VOLUMES)
         }
         Step::PlayerAttacks => {
             let out = layout.file(PLAYER_ATTACKS);
@@ -839,6 +855,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Roads { levels } => at_levels(Step::Roads, &levels)?,
         Command::Water { levels } => at_levels(Step::Water, &levels)?,
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
+        Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
         Command::EffectAreas { levels } => at_levels(Step::EffectAreas, &levels)?,
         Command::Design { check } => {
             let mode = if check {
@@ -1093,6 +1110,19 @@ fn print_effect_areas(report: &EffectAreasReport) {
     );
 }
 
+fn print_quest_volumes(report: &QuestVolumesReport) {
+    println!(
+        "{}: {} placements, {} slices read, {} quest volumes of {} tags, {} tagged entities with no volume ({} tags with no volume)",
+        report.path.display(),
+        report.placements,
+        report.slices,
+        report.volumes,
+        report.tags,
+        report.unread,
+        report.tags_without_volume
+    );
+}
+
 fn print_level_doors(report: &LevelDoorsReport) {
     println!(
         "{}: {} capitals ({} slices not in the catalog), {} slices read, {} door slices, {} door capitals",
@@ -1139,10 +1169,11 @@ fn print_dungeon_scripts(report: &DungeonScriptsReport) {
         report.chests
     );
     println!(
-        "open world spawn groups: {} encounters; {} of alias spawners; {} encounters with spawner rules; {} detection volumes placed, {} of a shape not read",
+        "open world spawn groups: {} encounters; {} of alias spawners; {} encounters with spawner rules; {} with a schedule; {} detection volumes placed, {} of a shape not read",
         report.open_world_encounters,
         report.grouped_encounters,
         report.encounters_with_spawner_rules,
+        report.encounters_with_schedule,
         report.detectors,
         report.unread_detectors
     );
@@ -1333,10 +1364,18 @@ fn run_mob_prefabs(
         }
     }
     let names = vitals_names(&ContentBundle::load(layout)?.tables);
-    let entries = table.entries(&names);
+    let mut entries = table.entries(&names);
+    let kept = keep_unseen(&mut entries, read_entries(&out)?);
     write_entries(&out, &entries)?;
     let assets: HashSet<&str> = entries.iter().map(|entry| entry.asset.as_str()).collect();
     print_mob_prefabs(&list, &table, &failures);
+    println!(
+        "kept from the table before, in no ledger now: {}",
+        kept.iter()
+            .map(|entry| entry.vitals_name.as_deref().unwrap_or("?"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!(
         "entries: {}, distinct assets: {}, with a vitals name: {}, with a death: {} -> {}",
         entries.len(),

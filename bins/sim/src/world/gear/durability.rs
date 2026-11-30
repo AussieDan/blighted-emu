@@ -226,6 +226,7 @@ mod tests {
 
     use super::super::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
     use super::*;
+    use crate::world::gear::ItemReason;
 
     const SWORD_DURABILITY: u32 = 375;
     const DEATH_SHARE: f64 = 0.12;
@@ -308,7 +309,7 @@ mod tests {
     fn an_upgrade_names_its_item_by_its_gear_score() {
         let mut gear = gear();
         let flint = kits().item(FLINT).expect("flint").clone();
-        assert!(gear.add(&flint, 1));
+        assert!(gear.add(&flint, 1, ItemReason::GmGive));
         let (bag_slot, gear_score, instance) = gear
             .bag
             .iter()

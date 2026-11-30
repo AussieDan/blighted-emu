@@ -75,6 +75,7 @@ use super::crafting::{Station, dynamic_ref};
 use super::land_claims::CLAIM_POSITIONS;
 use super::war_fight::claim_ownership;
 use super::{Body, Player, SimWorld};
+use crate::objectives::Event;
 
 /// The bytes of the claims' list (Observed: 29 in every retail 3086).
 pub(super) const CONTROL_POINT_BYTES: usize = 29;
@@ -382,6 +383,15 @@ impl SimWorld {
         forts.chain(towers).collect()
     }
 
+    /// The territory of a faction control point: one of `territory` when it has a point, else
+    /// `None`; the first point's without a `territory`.
+    pub(super) fn control_point_territory(&self, territory: Option<u32>) -> Option<u32> {
+        self.control_point_shapes()
+            .into_iter()
+            .map(|(_, of, _)| u32::from(of))
+            .find(|of| territory.is_none_or(|wanted| wanted == *of))
+    }
+
     /// Whether a war of `territory` waits, runs or ended less than an hour ago at Unix ms
     /// `now_ms`.
     fn war_holds_fort(&self, territory: u16, now_ms: u64) -> bool {
@@ -424,14 +434,20 @@ impl SimWorld {
         }
         self.faction_control.next_tick_ms = now_ms + CAPTURE_TICK_MS;
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        let flagged: Vec<(u8, Position)> = query
+        let flagged: Vec<(u8, Position, u64)> = query
             .iter(&self.world)
             .filter(|(player, _, vitals)| {
                 player.pvp_flagged
                     && !vitals.health.is_dead()
                     && player.faction.faction != NO_FACTION
             })
-            .map(|(player, body, _)| (player.faction.faction, body.motion.position()))
+            .map(|(player, body, _)| {
+                (
+                    player.faction.faction,
+                    body.motion.position(),
+                    player.number,
+                )
+            })
             .collect();
         for (entry, territory, shape) in self.control_point_shapes() {
             if self.owns_position(shape.place) {
@@ -476,13 +492,15 @@ impl SimWorld {
         }
     }
 
-    /// One capture tick of point `entry` of `territory`, with the flagged players `flagged`.
+    /// One capture tick of point `entry` of `territory`, with the flagged players `flagged`
+    /// (faction, place, player number). A take is a quest event of each player of the taking
+    /// faction in the shape ([`Event::ControlPointTaken`]).
     fn capture_point(
         &mut self,
         entry: u8,
         territory: u16,
         shape: &Shape,
-        flagged: &[(u8, Position)],
+        flagged: &[(u8, Position, u64)],
         now_ms: u64,
     ) {
         let (owner, active, _) = self.point_status(entry, territory, now_ms);
@@ -492,7 +510,7 @@ impl SimWorld {
             return;
         }
         let mut counts = [0; 3];
-        for (faction, at) in flagged {
+        for (faction, at, _) in flagged {
             if shape.holds(*at)
                 && let Some(count) = usize::from(*faction)
                     .checked_sub(1)
@@ -533,6 +551,14 @@ impl SimWorld {
                 capturing: NO_FACTION,
                 locked_until_ms,
             });
+            let taken = Event::ControlPointTaken {
+                territory: u32::from(territory),
+            };
+            for (faction, at, number) in flagged {
+                if *faction == run.faction && shape.holds(*at) {
+                    self.quest_event(*number, taken, self.last_now_ms);
+                }
+            }
             return;
         }
         self.faction_control.runs.insert(entry, run);
@@ -950,6 +976,56 @@ mod tests {
         assert!(world.territories.control().has_writes());
         let fort = &world.faction_control.forts[&CLAIM];
         assert_eq!(fort.cold.kind, KIND_LOCKED);
+    }
+
+    /// Content bundle 25810808: mission `FM_02_PVP_Control_Point_Covenant_quest` runs
+    /// `FM_task_PVP_control_point_C` (`TaskControlPoint`) in the territory of its
+    /// `TerritoryIDOverride`.
+    #[test]
+    fn a_fort_take_ends_the_control_point_step_of_its_capturer() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
+        const QUEST: &str = "q_control_point";
+        const STEP: &str = "t_control_point";
+        let territory = CLAIM_KEYS[usize::from(CLAIM)];
+        let mut world = world_with_player_at(CLAIM_POSITIONS[usize::from(CLAIM)]);
+        world.content = Arc::new(PlayerContent {
+            quests: QuestBook::build(
+                [ObjectiveRow {
+                    id: QUEST.to_owned(),
+                    root: "t_root".to_owned(),
+                    turn_in: Some("Test_Giver".to_owned()),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(vec![
+                    TaskRow {
+                        task_id: "t_root".to_owned(),
+                        kind: "ConsecutiveTaskContainer".to_owned(),
+                        sub_tasks: vec![STEP.to_owned()],
+                        ..TaskRow::default()
+                    },
+                    TaskRow {
+                        task_id: STEP.to_owned(),
+                        kind: "TaskControlPoint".to_owned(),
+                        territory_id: Some(u32::from(territory)),
+                        target_qty: Some(1),
+                        ..TaskRow::default()
+                    },
+                ]),
+            ),
+            ..(*world.content).clone()
+        });
+        world.start_quest(PLAYER, QUEST, NOW).expect("start");
+        let step_done = |world: &SimWorld| world.quests_of_player(PLAYER)[0].run.is_done(STEP);
+        assert_eq!(
+            world.control_point_territory(Some(u32::from(territory))),
+            Some(u32::from(territory))
+        );
+        run_seconds(&mut world, 1);
+        assert!(!step_done(&world), "the capture runs");
+        run_seconds(&mut world, FORT_CAPTURE_MS / CAPTURE_TICK_MS + 1);
+        assert_eq!(world.territories.control().points[&CLAIM].owner, CAPTURER);
+        assert!(step_done(&world), "the take counted for the capturer");
     }
 
     #[test]

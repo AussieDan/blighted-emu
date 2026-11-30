@@ -24,6 +24,7 @@ use nw_messages::{
     PointPool, PoolCategory, ProgressionPointState,
 };
 
+use super::wallet::CoinReason;
 use super::{Player, SimWorld};
 
 /// The most coins a save keeps (the database column is a signed 64-bit number).
@@ -435,7 +436,7 @@ impl Masteries {
     /// Adds `amount` to the total experience of `mastery` (any categorical progression), at
     /// most its top.
     pub(super) fn gain(&mut self, mastery: &Mastery, amount: u32) {
-        let experience = self.experience(mastery).saturating_add(amount);
+        let experience = mastery.gained(self.experience(mastery), amount);
         self.set(mastery, experience);
     }
 
@@ -674,6 +675,18 @@ impl Masteries {
     pub(super) fn experience(&self, mastery: &Mastery) -> u32 {
         self.position(mastery)
             .map_or(0, |index| self.entries[index].1)
+    }
+
+    /// The points of `mastery` a payment is taken from: a currency's balance, a faction's
+    /// tokens at the rank they have ([`Mastery::checked_points`]).
+    pub(super) fn balance(&self, mastery: &Mastery) -> u32 {
+        mastery.checked_points(self.experience(mastery))
+    }
+
+    /// Sets the points of `mastery` to `points` after a payment ([`Mastery::with_points`]).
+    pub(super) fn set_balance(&mut self, mastery: &Mastery, points: u32) {
+        let experience = mastery.with_points(self.experience(mastery), points);
+        self.set(mastery, experience);
     }
 
     /// Sets the total experience of `mastery` to `experience`, at most its top rank's.
@@ -967,8 +980,7 @@ impl SimWorld {
     /// Sets the coins of the player `entity`, at most what a save keeps.
     pub(super) fn set_coins(&mut self, entity: u64, coins: u64) -> AdminReply {
         self.with_player(entity, |player| {
-            player.coins = coins.min(MAX_COINS);
-            player.coins_changed = true;
+            player.set_coins(coins.min(MAX_COINS), CoinReason::GmSet);
             AdminReply::Done
         })
     }
@@ -1073,6 +1085,34 @@ mod tests {
             [(TERRITORY_POOL, 300, None)],
             [GAIN_STANDING, GAIN_STORAGE, PURCHASE_HOUSE],
         )
+    }
+
+    /// Retail `98_c_01b_fenredemption`: `CovenantTokens` at rank 1 holds up to 30,000 (rank 0:
+    /// 15,000). A payment takes points and keeps the rank.
+    #[test]
+    fn faction_tokens_of_a_rank_hold_its_cap_and_a_payment_keeps_the_rank() {
+        const TOKENS: &str = "CovenantTokens";
+        const TOP_RANK: i64 = 5;
+        const PRICE: u32 = 5_000;
+        let progression = Progression::default()
+            .with_progressions([ProgressionSource {
+                id: TOKENS.to_owned(),
+                max_level: 4,
+                auto_rank_up: false,
+                ranks: vec![(0, 15_000), (1, 30_000), (2, 45_000)],
+            }])
+            .with_reputations([(TOKENS.to_owned(), TOP_RANK)]);
+        let tokens = progression.categorical(TOKENS).expect("tokens").clone();
+        let mut masteries = Masteries::default();
+        masteries.gain(&tokens, 20_000);
+        assert_eq!(masteries.balance(&tokens), 15_000, "the cap of rank 0");
+        let ranked = tokens.at_rank(masteries.experience(&tokens), 1);
+        masteries.set(&tokens, ranked);
+        masteries.gain(&tokens, 20_000);
+        assert_eq!(tokens.rank_of(masteries.experience(&tokens)), (1, 30_000));
+        let left = masteries.balance(&tokens) - PRICE;
+        masteries.set_balance(&tokens, left);
+        assert_eq!(tokens.rank_of(masteries.experience(&tokens)), (1, 25_000));
     }
 
     #[test]

@@ -80,6 +80,9 @@ pub enum InteractionAnswer {
     Ended,
 }
 
+/// A card the bot saw: its slice asset and the members (component, class) of its group.
+pub type NewCard = ([u8; ASSET_ID_LEN], std::collections::BTreeSet<(u64, u64)>);
+
 /// One world message, read.
 enum Read {
     /// Not a world message.
@@ -371,6 +374,9 @@ pub struct CombatView {
     interactions: Vec<InteractionAnswer>,
     /// The id of the newest card seen of each slice asset.
     cards: BTreeMap<[u8; ASSET_ID_LEN], [u8; RAW_ID_LEN]>,
+    /// The cards seen since the last [`CombatView::take_new_cards`]: each slice asset and the
+    /// members (component, class) of its group.
+    new_cards: Vec<NewCard>,
     /// The ids of the loot bags seen ([`LOOT_BAG_ASSET`] cards), oldest first.
     bags: Vec<[u8; RAW_ID_LEN]>,
     /// The bot's own fishing steps seen, by sequence (each listing repeats the steps the client
@@ -461,6 +467,14 @@ impl CombatView {
                         update.card.and_then(|card| card.asset.zip(card.gde_ref))
                     {
                         self.cards.insert(asset.id, gde_ref);
+                        self.new_cards.push((
+                            asset.id,
+                            update
+                                .members
+                                .iter()
+                                .map(|member| (member.component, member.state.type_index()))
+                                .collect(),
+                        ));
                         if asset == LOOT_BAG_ASSET {
                             self.bags.push(gde_ref);
                         }
@@ -560,6 +574,12 @@ impl CombatView {
         assets
             .iter()
             .find_map(|asset| self.cards.get(asset).copied())
+    }
+
+    /// The cards seen since the last call, oldest first: each slice asset and the members
+    /// (component, class) of its group.
+    pub fn take_new_cards(&mut self) -> Vec<NewCard> {
+        std::mem::take(&mut self.new_cards)
     }
 
     /// The answers to the bot's interactions since the last call, oldest first.
@@ -941,6 +961,10 @@ pub struct Matchmaking {
     pub queuing: Vec<u32>,
     /// `matchmakingServiceActivity`: the activity of the queue (7 for a random expedition).
     pub activity: Option<u8>,
+    /// `queueEligibility`: each game mode (CRC-32 of its lowercase `GameModeId`) whose queue
+    /// bars the player, and the Unix ns from which it may queue again (a leaver of a running
+    /// match: 30 minutes, retail 1800.5 s and 1799 s).
+    pub barred: Vec<(u32, u64)>,
 }
 
 impl Matchmaking {
@@ -964,6 +988,18 @@ impl Matchmaking {
         if let Some(activity) = state.service.activity {
             self.activity = Some(activity);
         }
+        if let Some(eligible) = &state.eligible {
+            self.barred.clone_from(&eligible.elements);
+        }
+    }
+
+    /// The Unix ns from which the queue of game mode `mode` takes the player again, when it bars
+    /// the player.
+    pub fn barred_until(&self, mode: u32) -> Option<u64> {
+        self.barred
+            .iter()
+            .find(|(barred, _)| *barred == mode)
+            .map(|(_, until)| *until)
     }
 }
 
@@ -1379,6 +1415,26 @@ mod tests {
     use nw_reflect::{Envelope, TypeId};
 
     use super::*;
+
+    /// The own participant state's queue eligibility bars the queue of its game mode until its
+    /// time: a leaver of a running match (retail 30 minutes).
+    #[test]
+    fn the_queue_eligibility_bars_the_queue_of_its_mode() {
+        const MODE: u32 = 0x1fad_9d42;
+        const UNTIL_NS: u64 = 1_796_014_022_000_000_000;
+        let mut matchmaking = Matchmaking::default();
+        matchmaking.read(&GameModeParticipantState::default());
+        assert_eq!(matchmaking.barred_until(MODE), None);
+        matchmaking.read(&GameModeParticipantState {
+            eligible: Some(nw_messages::items::FullList {
+                version: Some(1),
+                elements: vec![(MODE, UNTIL_NS)],
+            }),
+            ..GameModeParticipantState::default()
+        });
+        assert_eq!(matchmaking.barred_until(MODE), Some(UNTIL_NS));
+        assert_eq!(matchmaking.barred_until(MODE + 1), None);
+    }
 
     /// The faction state reader reads back what the sim writes: the `ffaFlag` of the public
     /// slot after every owner child, and none when the public slot leaves it out.

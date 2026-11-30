@@ -226,6 +226,7 @@ use nw_sim_core::{Ground, Position};
 
 use super::attack::Vitals;
 use super::crafting::{Station, dynamic_ref};
+use super::gear::ItemReason;
 use super::projectile::AimLine;
 use super::shot_entity::{BODY_HIT_VOLUME, ProjectileSpawn, velocity};
 use super::siege_areas::{AreaSource, LEVEL_SIDE, level_ownership, rotation_of};
@@ -1297,7 +1298,7 @@ impl SimWorld {
             return false;
         };
         if let Some(refill) = refill.filter(|_| lacks_ammo)
-            && gear.take_as(AMMO_KIT, KIT_COST, SYNC_CRAFT_USED)
+            && gear.take_as(AMMO_KIT, (KIT_COST, SYNC_CRAFT_USED), ItemReason::Pvp)
         {
             run.ammo = run.ammo.saturating_add(refill).min(run.kind.max_ammo);
             let partial = run
@@ -1310,7 +1311,7 @@ impl SimWorld {
             self.sync_turret(run, partial);
             return true;
         }
-        if lacks_health && gear.take_as(REPAIR_KIT, KIT_COST, SYNC_CRAFT_USED) {
+        if lacks_health && gear.take_as(REPAIR_KIT, (KIT_COST, SYNC_CRAFT_USED), ItemReason::Pvp) {
             let partial = run.body.repair(run.kind.repair_health);
             self.sync_turret(run, partial);
             return true;
@@ -3209,7 +3210,13 @@ pub(crate) mod tests {
     pub(crate) fn give(world: &mut SimWorld, entity: Entity, item_id: &str, quantity: u32) {
         let item = world.content.kits.item(item_id).cloned().expect("kit item");
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        assert!(player.gear.as_mut().expect("gear").add(&item, quantity));
+        assert!(
+            player
+                .gear
+                .as_mut()
+                .expect("gear")
+                .add(&item, quantity, ItemReason::GmGive)
+        );
     }
 
     pub(crate) fn bag_count(world: &SimWorld, entity: Entity, item_id: &str) -> u32 {
